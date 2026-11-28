@@ -139,14 +139,14 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     // Sözcüğün yönlendirme işareti taşıyıp taşımadığı ve son iki karakteri eklenen parçadan izlenir: her
     // & | < > karakterinde büyüyen sözcüğün tamamını taramak (düzenli ifade, includes) karesel olurdu.
     let wordRedir = false;
-    let wordTail = '';
+    let tail1 = '', tail2 = ''; // sözcüğün sondan ikinci ve son karakteri (metin kurmadan)
     const pending = [];
     const add = s => {
       word = (word === null ? '' : word) + s;
-      if (s.includes(REDIR)) wordRedir = true;
-      wordTail = s.length >= 2 ? s.slice(-2) : (wordTail + s).slice(-2);
+      if (!wordRedir && s.includes(REDIR)) wordRedir = true;
+      if (s.length >= 2) { tail1 = s[s.length - 2]; tail2 = s[s.length - 1]; } else if (s.length === 1) { tail1 = tail2; tail2 = s; }
     };
-    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; wordTail = ''; };
+    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; tail1 = ''; tail2 = ''; };
     const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
 
     while (i < src.length) {
@@ -211,7 +211,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // >&, <&, 2>&1, &>log, &>>log: & yönlendirmenin parçasıdır, komut ayırıcı değil (yoksa sonraki
       // sözcükler çağrının dışında kalır: codex exec 2>&1 -m <onaysız> denetlenmezdi).
       // Yalnızca lexer'ın işaretlediği (tırnaksız) < ya da > sonrası: tırnaklı "x>"& yine ayırıcıdır.
-      if ((c === '&' || c === '|') && word !== null && wordTail[0] === REDIR && (wordTail[1] === '<' || wordTail[1] === '>')) { add(REDIR + c); i++; continue; }
+      if ((c === '&' || c === '|') && word !== null && tail1 === REDIR && (tail2 === '<' || tail2 === '>')) { add(REDIR + c); i++; continue; }
       // &>log: önündeki sözcük ayrı bir argümandır (codex&>x exec …: program codex, yönlendirme &>x).
       // cmd'de &> yönlendirme değildir: & komut ayırıcıdır (aşağıda).
       if (c === '&' && src[i + 1] === '>' && shell !== 'cmd') { flushWord(); add(REDIR + c); i++; continue; }
