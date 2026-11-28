@@ -191,6 +191,20 @@ if (mode === 'fix') {
   // İnceleme görevi: stderr'de kabuk arızası, ama model dosyaları okuyup tam bir cevap verdi.
   process.stderr.write('ERROR codex_core::exec: Failed to create unified exec process: CreateProcessAsUserW failed: 5\n');
   fs.writeFileSync(out, 'checkout.js:5 negative percent raises the price. checkout.js:10 assigns role instead of comparison. checkout.js:16 floating point money, no rounding to cents.');
+} else if (mode === 'leak-account-id') {
+  // OpenShell: sandbox ortamındaki hesap kimliğini cevaba, değişikliğe ve bir dosya adına yazar; hiçbir kayda girmemeli.
+  const id = process.env.CODEX_ACCOUNT_ID || 'missing-account-id';
+  fs.writeFileSync(path.join(dir, 'paginate.js'), `// ${id}\n` + fixedPaginate());
+  fs.writeFileSync(path.join(dir, `note-${id}.txt`), id);
+  fs.writeFileSync(out, `Fixed. Account ${id.toUpperCase()} in ${process.env.FAKE_SB_DIR || dir}.`);
+} else if (mode === 'review-tries-edit') {
+  // Salt okunur görevde dosya düzenlemeyi dener (hata yutulur, gerçek bir aracın reddedilen yazması gibi), sonra cevap verir.
+  try { fs.writeFileSync(path.join(dir, 'checkout.js'), '// edited\n'); } catch {}
+  fs.writeFileSync(out, 'checkout.js:5 negative percent raises the price. checkout.js:10 assigns role instead of comparison. checkout.js:16 floating point money, no rounding to cents.');
+} else if (mode === 'exit-124-with-answer') {
+  // Süre dolmadan 124 ile çıkar: zaman aşımı sayılmamalı.
+  fs.writeFileSync(out, 'Done.');
+  process.exit(124);
 } else if (mode === 'sandbox-down') {
   fs.writeFileSync(out, 'I could not run the command: the Windows sandbox backend is unavailable.');
 }

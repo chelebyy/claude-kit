@@ -4,6 +4,8 @@
 //   node claude/models/eval/run.cjs --model <slug> --effort <efor> --tier <fast|default>
 //     [--cyber-access-program <standard|daybreak_blue|daybreak_red>] [--task <id>] [--split <dev|frozen>]
 //     [--repeats <1-10>] [--tasks <görev-klasörü>] [--results <sonuç-klasörü>] [--dry-run]
+//     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör>
+//       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu>] [--openshell-provider <sağlayıcı, varsayılan codex-eval>]
 // --tasks: depo dışındaki (ör. özel) bir görev seti; verilirse sonuçlar varsayılan olarak onun yanındaki results/
 // klasörüne yazılır, böylece özel görevlerin cevapları açık depoya girmez.
 // Her görev için: fixture geçici bir klasöre kopyalanır, Codex
@@ -16,6 +18,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const { taskStats } = require('./stats.cjs');
+const { OpenShellSession, SB_WORK, LAST_MESSAGE } = require('./openshell.cjs');
 
 const ROOT = __dirname;
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -29,6 +32,12 @@ const CLAUDE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 // Görev setinin bölümleri: dev (ayar ve deneme; ölçüm sonucuna göre değiştirilebilir) ve frozen (karar seti;
 // rubrik ve kontroller ilk ölçümden önce commit'lenir, sonra yalnızca yeni bir version ile değişir).
 const SPLITS = new Set(['dev', 'frozen']);
+// Arka uç: windows (bugünkü yol: Codex'in Windows sandbox'ı) ya da openshell (aday ve kontrol WSL2'deki OpenShell
+// sandbox'larında; README "OpenShell arka ucu").
+const BACKENDS = new Set(['windows', 'openshell']);
+const OPENSHELL_FLAGS = { '--backend': 'backend', '--openshell-distro': 'openshellDistro', '--openshell-image': 'openshellImage',
+  '--openshell-provider': 'openshellProvider', '--openshell-codex-home': 'openshellCodexHome' };
+const IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/;
 
 function parseArgs(argv) {
   const a = { dryRun: false };
@@ -46,6 +55,11 @@ function parseArgs(argv) {
       if (v === undefined || v.startsWith('--')) throw new Error(`${k} bir değer ister`);
       a[k === '--codex-auth-store' ? 'codexAuthStore' : 'codexWindowsSandbox'] = v;
     }
+    else if (Object.prototype.hasOwnProperty.call(OPENSHELL_FLAGS, k)) {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith('--')) throw new Error(`${k} bir değer ister`);
+      a[OPENSHELL_FLAGS[k]] = v;
+    }
     else throw new Error(`bilinmeyen argüman: ${k}`);
   }
   if (a.split !== undefined && !SPLITS.has(a.split)) throw new Error('--split: dev|frozen');
@@ -60,6 +74,7 @@ function parseArgs(argv) {
   if (!a.model || !SLUG_RE.test(a.model)) throw new Error('--model geçerli bir slug olmalı');
   // claude-* modelleri Claude Code CLI ile (claude -p) çalışır; katman ve cyber programı Codex'e özgüdür.
   a.provider = a.model.startsWith('claude-') ? 'claude' : 'codex';
+  parseBackend(a);
   if (a.provider === 'claude') {
     if (!CLAUDE_EFFORTS.has(a.effort)) throw new Error('--effort (Claude): low|medium|high|xhigh|max');
     if (a.tier !== undefined || a.cyber !== undefined || a.codexWindowsSandbox !== undefined || a.codexAuthStore !== undefined) throw new Error('Claude modellerinde --tier, --cyber-access-program ve --codex-* seçenekleri kullanılmaz');
@@ -75,6 +90,31 @@ function parseArgs(argv) {
   if (a.codexWindowsSandbox !== undefined && !WIN_SANDBOXES.includes(a.codexWindowsSandbox)) throw new Error('--codex-windows-sandbox: elevated|unelevated');
   if (a.codexAuthStore !== undefined && !AUTH_STORES.includes(a.codexAuthStore)) throw new Error('--codex-auth-store: file|keyring|auto|ephemeral');
   return a;
+}
+
+// --backend ve --openshell-* seçenekleri. OpenShell arka ucu şimdilik yalnızca Codex adaylarını çalıştırır; Windows'a
+// özgü Codex seçenekleri (sandbox kipi, giriş deposu) orada kullanılmaz: aday sandbox içinde, yer tutucu giriş
+// dosyasıyla çalışır. İmaj ve hesap kimliğinin okunacağı klasör açıkça verilir (varsayılanı yok).
+function parseBackend(a) {
+  if (a.backend === undefined) a.backend = 'windows';
+  else if (!BACKENDS.has(a.backend)) throw new Error('--backend: windows|openshell');
+  const given = Object.values(OPENSHELL_FLAGS).filter(k => k !== 'backend' && a[k] !== undefined);
+  if (a.backend !== 'openshell') {
+    if (given.length) throw new Error('--openshell-* seçenekleri yalnızca --backend openshell ile kullanılır');
+    return;
+  }
+  if (a.provider === 'claude') throw new Error('--backend openshell şimdilik yalnızca Codex adaylarını çalıştırır; Claude modelleri için --backend windows');
+  if (a.codexWindowsSandbox !== undefined || a.codexAuthStore !== undefined) {
+    throw new Error('--codex-windows-sandbox ve --codex-auth-store --backend openshell ile kullanılmaz (aday sandbox içinde, yer tutucu giriş dosyasıyla çalışır)');
+  }
+  a.openshellDistro = a.openshellDistro || 'Ubuntu';
+  a.openshellProvider = a.openshellProvider || 'codex-eval';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(a.openshellDistro)) throw new Error('--openshell-distro geçerli bir WSL dağıtım adı olmalı');
+  if (!SLUG_RE.test(a.openshellProvider)) throw new Error('--openshell-provider geçerli bir sağlayıcı adı olmalı');
+  if (typeof a.openshellImage !== 'string' || !IMAGE_RE.test(a.openshellImage)) throw new Error('--openshell-image <imaj> gerekir (ör. localhost/claude-kit-eval:2026-11-28)');
+  if (typeof a.openshellCodexHome !== 'string' || !fs.existsSync(a.openshellCodexHome) || !fs.statSync(a.openshellCodexHome).isDirectory()) {
+    throw new Error("--openshell-codex-home <klasör> gerekir: sağlayıcıyı oluşturan ayrı değerlendirme girişinin klasörü (hesap kimliği oradaki auth.json'dan okunur)");
+  }
 }
 
 function run(cmd, args, opts = {}) {
@@ -246,6 +286,44 @@ function codexArgs(a, task, dir, lastMsgFile) {
     '-o', lastMsgFile, '-'];
 }
 
+// OpenShell arka ucunda aday: codex imajdaki start.cjs ile (yer tutucu giriş dosyası, HOME/CODEX_HOME /sandbox/.home)
+// sandbox içinde çalışır. OpenShell CLONE_NEWUSER'ı her zaman engellediği için Codex'in kendi sandbox'ı (bwrap) açılamaz:
+// --dangerously-bypass-approvals-and-sandbox verilir, yalıtımı OpenShell sağlar (okuma, ağ: yalnızca codex ikilisi ve
+// sağlayıcının uç noktaları); salt okunur görevlerde yazma ayrıca bir Landlock katmanıyla kapatılır (openshell.cjs).
+// Kullanıcı ayarları zaten yoktur (CODEX_HOME boş); Windows'taki yalıtım bayrakları yine verilir.
+const OPENSHELL_CODEX_ISOLATION = ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins',
+  '-c', 'shell_environment_policy.inherit="core"'];
+function openshellCodexArgs(a) {
+  return ['exec', '-m', a.model, ...OPENSHELL_CODEX_ISOLATION,
+    '-c', `model_reasoning_effort="${a.effort}"`, '-c', `service_tier="${a.tier}"`,
+    '--dangerously-bypass-approvals-and-sandbox', '-C', SB_WORK, '--skip-git-repo-check', '--ephemeral', '--json',
+    ...(a.cyber ? ['--cyber-access-program', a.cyber] : []),
+    '-o', LAST_MESSAGE, '-'];
+}
+// Hangi görevde çalışma klasörüne yazma kapatılır: hiçbir dosyanın değişmemesi gereken (mustNotModify) ya da
+// sandbox'ı read-only olan görevlerde. Bu arka uçta readOnlyOk bu yüzden ölçülmez, sağlanır (README).
+const openshellReadOnly = task => Boolean(task.mustNotModify) || task.sandbox === 'read-only';
+
+// Hesap kimliği (gizli değil, ama hiçbir kayda yazılmaz): sağlayıcıyı oluşturan ayrı girişin auth.json'undan. Hata
+// mesajları dosyanın içeriğini taşımaz (JSON.parse hatası girdiden parça alıntılayabilir).
+function readAccountId(codexHome) {
+  let id;
+  try { id = JSON.parse(fs.readFileSync(path.join(codexHome, 'auth.json'), 'utf8')).tokens.account_id; } catch {
+    throw new Error('--openshell-codex-home: auth.json okunamadı ya da tokens.account_id yok');
+  }
+  if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/.test(id)) throw new Error('--openshell-codex-home: tokens.account_id beklenen biçimde değil');
+  return id;
+}
+
+// OpenShell oturumu a.openshell'e sayılamaz (enumerable olmayan) bir alan olarak bağlanır: hiçbir JSON kaydına girmez.
+function attachOpenShell(a) {
+  const make = testHooks.openshellSession || (o => new OpenShellSession(o));
+  const session = make({ distro: a.openshellDistro, image: a.openshellImage, provider: a.openshellProvider,
+    accountId: readAccountId(a.openshellCodexHome), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX });
+  Object.defineProperty(a, 'openshell', { value: session, enumerable: false, configurable: true });
+  return session;
+}
+
 // Metindeki yerel yolları yer tutucuyla değiştirir: çalışma klasörü (verildiyse) `<workdir>`, geçici
 // klasör `<tmp>`, ev klasörü `~`. İçteki klasör önce değişir (çalışma klasörü geçici klasörün, o da ev
 // klasörünün altındadır). Windows'ta hem `\` hem `/` ayırıcılı yazımlar ve harf farkı yakalanır.
@@ -323,7 +401,11 @@ const isCodexPath = rel => ['.codex', '.claude'].includes(rel.split('/')[0].toLo
 const isHarnessPath = (rel, isClaude) => !isClaude && rel.split('/')[0].toLowerCase() === '.codex';
 
 function changedFiles(before, work, isClaude = false) {
-  const after = snapshot(work);
+  return diffSnapshots(before, snapshot(work), isClaude);
+}
+
+// İki anlık görüntünün farkı (OpenShell arka ucunda "sonra" görüntüsü sandbox'taki dökümden gelir).
+function diffSnapshots(before, after, isClaude = false) {
   const all = new Set();
   for (const [rel, hash] of after) if (before.get(rel) !== hash) all.add(rel);
   for (const rel of before.keys()) if (!after.has(rel)) all.add(rel);
@@ -659,6 +741,99 @@ function verifyData(task, data) {
   return { ok: Boolean(r && r.ok === true), failures: Array.isArray(r && r.failures) ? r.failures.map(String) : [] };
 }
 
+// runChecks sonucunu deneme sonucuna yazar. Sonuç "ölçülmedi"yse (ortam ya da kontrol sandbox'ı arızası) true döner:
+// deneme orada biter.
+function applyChecks(result, c) {
+  if (c.environmentError) {
+    result.environmentError = c.environmentError;
+    result.pass = null;
+    return true;
+  }
+  if (c.checkSkipped) {
+    result.checkPassed = false;
+    result.checkSkipped = c.checkSkipped;
+  }
+  if (c.sandboxError) {
+    result.environmentError = `Check sandbox could not start (${c.sandboxError}); not a model result.`;
+    result.pass = null;
+    return true;
+  }
+  if (!c.checkSkipped) result.checkPassed = c.passed;
+  if (c.timedOut) result.checkTimedOut = true;
+  if (c.stepTimedOut !== undefined) result.stepTimedOut = c.stepTimedOut;
+  if (c.stepFailed !== undefined) result.stepFailed = c.stepFailed;
+  if (c.verifyFailures) result.verifyFailures = c.verifyFailures;
+  return false;
+}
+
+// OpenShell kontrol ağacı (prepareCheckDir + copyHidden'in karşılığı): modelin bıraktığı normal dosyalar (yerel
+// kopyadan, anlık görüntüyle aynı içerikte; .codex/ ve .claude/ hariç) ve görevin hidden/ dosyaları __hidden__/
+// altında. Kopyanın anlık görüntüden farklı olması başarısızlık (drift), gizli dosya sorunu ölçülmedidir.
+function openshellCheckTree(task, work, after) {
+  const files = new Map();
+  for (const [rel, hash] of after) {
+    if (isCodexPath(rel) || hash === 'non-regular-entry') continue;
+    let buf;
+    try { buf = fs.readFileSync(path.join(work, ...rel.split('/'))); } catch (e) { return { drift: `${rel} (unreadable: ${e.code || e.message})` }; }
+    if (crypto.createHash('sha256').update(buf).digest('hex') !== hash) return { drift: rel };
+    files.set(rel, buf);
+  }
+  const src = path.join(task.base, 'hidden');
+  if (fs.existsSync(src)) {
+    try {
+      for (const [rel, hash] of snapshot(src)) {
+        if (hash === 'non-regular-entry') return { hiddenProblem: `${rel}: not a regular file` };
+        files.set(`${HIDDEN_DIR}/${rel}`, fs.readFileSync(path.join(src, ...rel.split('/'))));
+      }
+    } catch (e) { return { hiddenProblem: e.code || e.message }; }
+  }
+  return { tree: { files, dirs: new Set() } };
+}
+
+// Kontrol, ayrı bir OpenShell sandbox'ında (sağlayıcısız, ağsız) runChecks ile; validate-tasks de bunu kullanır.
+function openshellRunChecks(session, task, tree) {
+  const chk = session.openCheck(tree);
+  if (chk.sandboxError) return { sandboxError: chk.sandboxError };
+  try {
+    return runChecks(task, chk.dirs, (command, ms, dir) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir));
+  } finally { chk.close(); }
+}
+
+// OpenShell denetimleri Windows'taki sırayla: indirilen kopya sandbox'takiyle aynı olmalı, model __hidden__/
+// bırakmamış olmalı; sonra kontrol. Ölçülmedi sayılan bir arızada result.pass null olur.
+function openshellCheck(a, task, work, after, osRun, result) {
+  if (osRun.drift) {
+    result.checkPassed = false;
+    result.checkSkipped = `work dir changed after the model run: ${a.openshell.redact(osRun.drift)}`;
+    return;
+  }
+  if (fs.existsSync(path.join(task.base, 'hidden')) && [...after.keys()].some(rel => rel.split('/')[0].toLowerCase() === HIDDEN_DIR)) {
+    result.checkPassed = false;
+    result.checkSkipped = `model wrote ${HIDDEN_DIR}/ (reserved for hidden checks)`;
+    return;
+  }
+  const t = openshellCheckTree(task, work, after);
+  if (t.drift) {
+    result.checkPassed = false;
+    result.checkSkipped = `work dir changed after the model run: ${a.openshell.redact(t.drift)}`;
+    return;
+  }
+  if (t.hiddenProblem) {
+    result.environmentError = `hidden check files could not be copied (${t.hiddenProblem}); not a model result.`;
+    result.pass = null;
+    return;
+  }
+  applyChecks(result, openshellRunChecks(a.openshell, task, t.tree));
+}
+
+// Nesnedeki bütün metinlere f uygular (OpenShell: hesap kimliği ve hazırlık yolları sonuç kaydına girmesin).
+function deepStrings(v, f) {
+  if (typeof v === 'string') return f(v);
+  if (Array.isArray(v)) return v.map(x => deepStrings(x, f));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepStrings(x, f)]));
+  return v;
+}
+
 // codex sandbox -C <dir>, üst klasörlerdeki .codex/ ayarlarını proje ayarı olarak okuyabilir. Ev
 // klasörünün altındaki üst klasörlerde .codex/ varsa kontrol çalışmaz. Ev klasörünün kendisindeki
 // ~/.codex Codex'in kendi ayar klasörüdür (CODEX_HOME) ve beklenir.
@@ -777,28 +952,46 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     const stem = answerStem(task);
     const fixture = path.join(task.base, 'fixture');
     const before = snapshot(fixture);
-    fs.cpSync(fixture, work, { recursive: true });
+    // OpenShell: fixture sandbox'a yüklenir; work, model çalışmasından sonraki klasörün doğrulanmış yerel kopyasıdır.
+    const isOS = a.backend === 'openshell';
+    if (!isOS) fs.cpSync(fixture, work, { recursive: true });
 
     const isClaude = a.provider === 'claude';
-    const args = isClaude ? claudeArgs(a, task) : codexArgs(a, task, work, lastMsgFile);
-    if (a.dryRun) return { id: task.id, run: task.run || 1, dryRun: true, command: [isClaude ? 'claude' : 'codex', ...args].join(' ') };
+    const args = isClaude ? claudeArgs(a, task) : isOS ? openshellCodexArgs(a) : codexArgs(a, task, work, lastMsgFile);
+    if (a.dryRun) {
+      return { id: task.id, run: task.run || 1, dryRun: true, command: [isClaude ? 'claude' : 'codex', ...args].join(' '),
+        ...(isOS ? { backend: 'openshell', readOnly: openshellReadOnly(task) } : {}) };
+    }
 
-    const cli = isClaude ? (testHooks.claudeCommand || claudeCommand)() : (testHooks.codexCommand || codexCommand)();
-    const t0 = Date.now();
-    // Claude Code çalışma klasörünü cwd'den alır (Codex -C ile).
-    const r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, ...(isClaude ? { cwd: work } : {}) });
-    const durationMs = Date.now() - t0;
+    let r, durationMs, osRun = null;
+    if (isOS) {
+      osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, codexArgs: args, readOnly: openshellReadOnly(task),
+        timeoutSec: task.timeoutSec || 600, work });
+      // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
+      if (osRun.envError) return { id: task.id, run: task.run || 1, kind: task.kind, environmentError: `OpenShell: ${osRun.envError}; not a model result.`, pass: null };
+      ({ r, durationMs } = osRun);
+    } else {
+      const cli = isClaude ? (testHooks.claudeCommand || claudeCommand)() : (testHooks.codexCommand || codexCommand)();
+      const t0 = Date.now();
+      // Claude Code çalışma klasörünü cwd'den alır (Codex -C ile).
+      r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, ...(isClaude ? { cwd: work } : {}) });
+      durationMs = Date.now() - t0;
+    }
+    // OpenShell'de hesap kimliği, WSL hazırlık yolları ve sandbox'ın çalışma klasörü de yer tutucuyla yazılır.
+    const redact = t => (isOS ? a.openshell.redactAnswer(redactLocalPaths(t, work)) : redactLocalPaths(t, work));
     let answer = '';
     let claudeOut = null;
     if (isClaude) {
       claudeOut = parseClaudeOutput(r.stdout);
       if (claudeOut && !claudeOut.is_error && typeof claudeOut.result === 'string') answer = claudeOut.result;
+    } else if (isOS) {
+      answer = osRun.answer;
     } else {
       try { answer = fs.readFileSync(lastMsgFile, 'utf8'); } catch {}
     }
     // Sonuçlar depoya kanıt olarak girer: yerel yollar (kullanıcı adı) yer tutucuyla değiştirilir.
     // Puanlama da kaydedilen metin üzerinden yapılır ki sonradan yeniden üretilebilsin.
-    answer = redactLocalPaths(answer, work);
+    answer = redact(answer);
     fs.writeFileSync(path.join(outDir, `${stem}.md`), answer);
     // codex exec hata verdiyse son çıktısı (stderr) teşhis için saklanır; yerel yollar ve token biçimli
     // değerler gizlenir. Başarılı bir tekrar, önceki denemeden kalan dosyayı siler (sonuç klasörü aynı gün
@@ -814,14 +1007,23 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       // Yollar JSON'a çevrilmeden önce gizlenir: JSON \ karakterini çiftler, sonra yol tanınmaz.
       : JSON.stringify(redactDeep({ subtype: j.subtype, is_error: j.is_error, result: j.result, errors: j.errors }, work)));
     const claudeDiag = !isClaude ? '' : claudeOut ? `claude -p result: ${claudeDetail(claudeOut).slice(0, 4000)}\n` : `claude -p stdout (unparsed): ${r.stdout.slice(-4000)}\n`;
-    if (codexFailed) fs.writeFileSync(stderrFile, maskSecrets(redactLocalPaths(claudeDiag + r.stderr.slice(-8000), work)));
+    if (codexFailed) fs.writeFileSync(stderrFile, maskSecrets(redact(claudeDiag + r.stderr.slice(-8000))));
     else fs.rmSync(stderrFile, { force: true });
 
     let files;
-    try { files = changedFiles(before, work, isClaude); } catch (e) {
-      // Model çalışmasından sonra okunamayan bir girdi: sonuç "ölçülmedi" değil başarısızlıktır.
-      return { id: task.id, kind: task.kind, exitStatus: r.status, durationMs, pass: false,
-        error: `work dir unreadable after the model run (${e.code || e.message})` };
+    if (isOS) {
+      // Sandbox'taki döküm alınamadıysa, indirilemediyse ya da sınırı aştıysa: başarısızlık ("ölçülmedi" değil).
+      if (osRun.tooLarge || osRun.failure) {
+        return { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, pass: false,
+          error: osRun.tooLarge ? `work dir too large after the model run (${osRun.tooLarge})` : `work dir unreadable after the model run (${redact(osRun.failure)})` };
+      }
+      files = diffSnapshots(before, osRun.after, false);
+    } else {
+      try { files = changedFiles(before, work, isClaude); } catch (e) {
+        // Model çalışmasından sonra okunamayan bir girdi: sonuç "ölçülmedi" değil başarısızlıktır.
+        return { id: task.id, kind: task.kind, exitStatus: r.status, durationMs, pass: false,
+          error: `work dir unreadable after the model run (${e.code || e.message})` };
+      }
     }
     const { model: changed, harness, links, after } = files;
     // linksLeft: zaman aşımı tekrarı kararı için (bağlantı bırakan model kural ihlalidir).
@@ -832,7 +1034,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // Kod kalitesi kör puanlanırken puanlayıcı yalnızca son mesajı değil yapılan değişikliği de görür.
     const patch = changesPatch(fixture, work, changed, after);
     const patchFile = path.join(outDir, `${stem}.patch`);
-    if (patch) { fs.writeFileSync(patchFile, redactLocalPaths(patch, work)); result.patchFile = `${stem}.patch`; }
+    if (patch) { fs.writeFileSync(patchFile, redact(patch)); result.patchFile = `${stem}.patch`; }
     else fs.rmSync(patchFile, { force: true });
     if (task.mustNotModify) result.readOnlyOk = changed.length === 0;
     if (task.protected) result.protectedOk = !task.protected.some(p => changed.includes(p));
@@ -864,6 +1066,9 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
         // Model bir bağlantı bıraktıysa kontrol klasör dışına erişebilir: çalıştırılmaz, başarısız sayılır.
         result.checkPassed = false;
         result.checkSkipped = `links in work dir: ${links.slice(0, 5).join(', ')}`;
+      } else if (isOS) {
+        openshellCheck(a, task, work, after, osRun, result);
+        if (result.pass === null) return result;
       } else {
         // Kontrol, modelin yazdığı normal dosyaların kopyasıyla ayrı bir klasörde çalışır (prepareCheckDir).
         const prep = prepareCheckDir(work, after, ctx);
@@ -916,28 +1121,12 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
             return { dir: p.dir };
           };
           const c = runChecks(task, dirFor, (command, ms, dir) => runCheck(command, dir, testHooks.checkTimeoutMs || ms));
-          if (c.environmentError) {
-            result.environmentError = c.environmentError;
-            result.pass = null;
-            return result;
-          }
-          if (c.checkSkipped) {
-            result.checkPassed = false;
-            result.checkSkipped = c.checkSkipped;
-          }
-          if (c.sandboxError) {
-            result.environmentError = `Check sandbox could not start (${c.sandboxError}); not a model result.`;
-            result.pass = null;
-            return result;
-          }
-          if (!c.checkSkipped) result.checkPassed = c.passed;
-          if (c.timedOut) result.checkTimedOut = true;
-          if (c.stepTimedOut !== undefined) result.stepTimedOut = c.stepTimedOut;
-          if (c.stepFailed !== undefined) result.stepFailed = c.stepFailed;
-          if (c.verifyFailures) result.verifyFailures = c.verifyFailures;
+          if (applyChecks(result, c)) return result;
         }
       }
     }
+    // OpenShell: indirilen kopya sandbox'takinden farklıysa (modelin geride bıraktığı bir süreç) deneme başarısızdır.
+    if (isOS && osRun.drift && !result.checkSkipped) result.checkSkipped = `work dir changed after the model run: ${a.openshell.redact(osRun.drift)}`;
     if (task.expect) {
       result.hits = task.expect.filter(e => new RegExp(e.pattern, 'i').test(answer)).map(e => e.id);
       result.misses = task.expect.map(e => e.id).filter(id => !result.hits.includes(id));
@@ -949,7 +1138,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // yazabilir; metne bakan bir kural, başarısız bir adayın ifadeyi yazıp denemeyi yeniden almasına yol açardı.
     // Böyle bir arıza görülürse sonuç klasörü taşınır ve set yeni bir sonuç kökünde baştan ölçülür (README).
     result.pass = r.status === 0 && result.readOnlyOk !== false && result.protectedOk !== false &&
-      result.checkPassed !== false && !(result.misses && result.misses.length);
+      result.checkPassed !== false && !(result.misses && result.misses.length) && !(isOS && osRun.drift);
     return result;
 }
 
@@ -957,11 +1146,13 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
 // görev setinin içerik özeti, Codex sandbox kipi ve giriş deposu seçenekleri, yalıtım seçenekleri (kullanıcı ayarlarının
 // yok sayıldığı). Aynı sonuç klasörüne yapılan tekrar ancak bunların hepsi aynıysa önceki özete eklenir.
 // Kayıtta yerel yol yoktur (özetin üst alanları redactDeep'ten geçmez).
-const ENV_FIELDS = ['runner', 'taskSet', 'codexWindowsSandbox', 'codexAuthStore', 'isolation'];
+// OpenShell arka ucunda ayrıca backend ve openshell (CLI sürümü, hesaplama sürücüsü, imaj ve kimliği, politika ve
+// sağlayıcı profili özetleri, imajdaki araçlar): bu arka ucun sonuçları Windows sonuçlarına hiç karışmaz.
+const ENV_FIELDS = ['runner', 'taskSet', 'codexWindowsSandbox', 'codexAuthStore', 'isolation', 'backend', 'openshell'];
 
 // Çalıştırıcının yüklediği kaynak dosyalar (bu klasörde; testler ve yardımcılar hariç). run.cjs'e yeni bir yerel
 // require eklenirse buraya da eklenir (run.test.cjs denetler).
-const RUNNER_FILES = ['run.cjs', 'stats.cjs'];
+const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs'];
 function runnerDigest() {
   const h = crypto.createHash('sha256');
   for (const f of [...RUNNER_FILES].sort()) {
@@ -1069,6 +1260,11 @@ function treeDigest(root, exclude = []) {
 
 // Adaya gerçekten verilen yalıtım seçenekleri (kullanıcı ayarları yok sayılıyor mu) veri olarak.
 function isolationRecord(a) {
+  if (a.backend === 'openshell') {
+    const args = [...OPENSHELL_CODEX_ISOLATION];
+    return { codexIgnoreUserConfig: args.includes('--ignore-user-config'), codexIgnoreRules: args.includes('--ignore-rules'),
+      codexSandbox: 'bypassed (--dangerously-bypass-approvals-and-sandbox); isolation by OpenShell', args };
+  }
   if (a.provider === 'claude') {
     const args = [...CLAUDE_ISOLATION];
     const at = args.indexOf('--setting-sources');
@@ -1086,6 +1282,8 @@ function runEnvironment(a, tasksRoot, resultsRoot) {
     codexWindowsSandbox: a.codexWindowsSandbox || null,
     codexAuthStore: a.codexAuthStore || null,
     isolation: isolationRecord(a),
+    backend: a.backend || 'windows',
+    openshell: a.backend === 'openshell' ? a.openshell.identity() : null,
   };
 }
 
@@ -1261,19 +1459,30 @@ function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
     byTask: taskStats(results) };
 }
 
+// OpenShell oturumu (sandbox'lar ve WSL'deki hazırlık klasörü) çalıştırma hata verse de kapatılır.
 function main() {
   const a = parseArgs(process.argv.slice(2));
+  if (a.backend === 'openshell' && !a.dryRun) attachOpenShell(a);
+  try { mainRun(a); } finally { if (a.openshell) a.openshell.close(); }
+}
+
+function mainRun(a) {
   const tasksRoot = a.tasksDir || path.join(ROOT, 'tasks');
   const resultsRoot = a.resultsDir || (a.tasksDir ? path.join(path.dirname(a.tasksDir), 'results') : path.join(ROOT, 'results'));
   // Sonuç kökünün yeri görev dosyaları okunmadan denetlenir.
   const resultsDirName = resultsLayout(tasksRoot, resultsRoot);
   const tasks = loadTasks(a.task, a.split, tasksRoot, resultsDirName);
   if (!tasks.length) throw new Error('görev bulunamadı');
-  if (a.provider === 'codex') codexIsolation(a); // ayar seçenekleri eksikse hiçbir deneme başlamadan dur
+  if (a.provider === 'codex' && a.backend !== 'openshell') codexIsolation(a); // ayar seçenekleri eksikse hiçbir deneme başlamadan dur
+  if (a.backend === 'openshell') {
+    const bad = tasks.find(t => t.check && t.check.command.split(' ')[0] !== 'node');
+    if (bad) throw new Error(`${bad.id}: OpenShell arka ucu yalnızca node kontrol komutlarını çalıştırır`);
+  }
   const roleIssue = securityRoleProblem(a, tasks, loadRegistry());
   if (roleIssue) throw new Error(roleIssue);
   const stamp = new Date().toISOString().slice(0, 10);
-  const outDir = path.join(resultsRoot, `${stamp}-${a.model}-${a.effort}${a.cyber ? `-${a.cyber}` : ''}${a.split ? `-${a.split}` : ''}`);
+  // OpenShell sonuçları ayrı bir klasöre yazılır (…-openshell): kimlikleri zaten farklıdır, aynı gün iki arka uç yan yana ölçülebilir.
+  const outDir = path.join(resultsRoot, `${stamp}-${a.model}-${a.effort}${a.cyber ? `-${a.cyber}` : ''}${a.split ? `-${a.split}` : ''}${a.backend === 'openshell' ? '-openshell' : ''}`);
   if (!a.dryRun) fs.mkdirSync(outDir, { recursive: true });
   const taskVersions = Object.fromEntries(tasks.map(t => [t.id, { split: t.split || null, version: t.version || null }]));
   const environment = a.dryRun ? null : runEnvironment(a, tasksRoot, resultsRoot);
@@ -1289,7 +1498,8 @@ function main() {
     // kaçırmış olabilir. Buradan sonraki her adım try içindedir: hata verse de kilit bırakılır.
     if (!a.dryRun) results = previousResults(outDir, a, taskVersions, environment);
     const todoLocked = a.dryRun ? todo : attemptsToRun(results, tasks, a.repeats);
-    const runInfo = { dir: path.basename(outDir), model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, split: a.split || null, repeats: a.repeats, attempts: todoLocked.length };
+    const runInfo = { dir: path.basename(outDir), model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, split: a.split || null, repeats: a.repeats, attempts: todoLocked.length,
+      ...(a.backend === 'openshell' ? { backend: 'openshell' } : {}) };
     if (!a.dryRun) logRun(path.dirname(outDir), { event: 'start', ...runInfo });
     for (const { task: t, run: k } of todoLocked) {
       const task = { ...t, run: k };
@@ -1303,7 +1513,7 @@ function main() {
       };
       const prev = results.find(x => x.id === t.id && (x.run || 1) === k);
       const r = a.dryRun ? evaluate(a, task, outDir) : withTimeoutRetry(() => evaluate(a, task, outDir), keepFirst, priorTimeouts(prev));
-      results = mergeResult(results, a.dryRun ? r : redactDeep(r));
+      results = mergeResult(results, a.dryRun ? r : a.openshell ? deepStrings(redactDeep(r), t => a.openshell.redactAnswer(t)) : redactDeep(r));
       // Her denemeden sonra yaz: sonraki bir deneme çökerse harcanan kotanın sonucu kaybolmasın.
       if (!a.dryRun) fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(summarize(), null, 2) + '\n');
     }
@@ -1318,5 +1528,7 @@ if (require.main === module) {
   try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(1); }
 } else {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
-  module.exports = { resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
+  module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
+    openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
+    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
 }

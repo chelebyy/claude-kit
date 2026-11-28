@@ -3,8 +3,10 @@
 // başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez; güvenlik
 // ve bölümlü görevlerin rubric.md'si, kilitli inceleme görevlerinin claims listesi vardır.
 // Kullanım: node claude/models/eval/validate-tasks.cjs [<görev-klasörü>]   (varsayılan: depodaki tasks/)
+//   [--backend openshell --openshell-image <imaj> [--openshell-distro <WSL dağıtımı>]]
 // Kontroller görev setinin kendi dosyalarını (depo içeriği) Node izin modeliyle çalıştırır; güvenilmeyen bir görev
-// setini bununla çalıştırma.
+// setini bununla çalıştırma. --backend openshell: üç koşul çalıştırıcının OpenShell kontrol yolundan (ayrı, ağsız
+// bir sandbox; her süreç kendi klasöründe) geçer; kontrol çalışamazsa görev geçmez.
 'use strict';
 const assert = require('node:assert');
 const fs = require('fs');
@@ -12,8 +14,34 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const runModule = require('./run.cjs');
+const { OpenShellSession, readTree } = require('./openshell.cjs');
 
-function validateTask(t) {
+// Kısa sonuç: geçti, zaman aşımı, düşen adım ya da doğrulayıcının ilk notu.
+const why = res => (res.passed ? 'passed' : res.timedOut ? `timed out${res.stepTimedOut !== undefined ? ` (step ${res.stepTimedOut})` : ''}`
+  : res.stepFailed !== undefined ? `step ${res.stepFailed} failed` : res.verifyFailures ? `verify: ${String(res.verifyFailures[0]).slice(0, 80)}` : 'failed');
+
+// OpenShell: fixture (+ overlay) ve gizli dosyalar (__hidden__/) tek bir ağaç olarak kontrol sandbox'ına gider.
+// Kontrol çalışamadıysa (sandbox, yükleme, davranış denemesi) hata: "fixture'da başarısız" sonucu bir arızadan gelmemeli.
+function runOnOpenShell(t, overlay, session) {
+  const tree = { files: new Map(), dirs: new Set() };
+  const add = (root, prefix) => {
+    const x = readTree(root);
+    for (const d of x.dirs) tree.dirs.add(prefix + d);
+    for (const [rel, buf] of x.files) tree.files.set(prefix + rel, buf);
+  };
+  add(path.join(t.base, 'fixture'), '');
+  if (overlay) add(overlay, '');
+  if (fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
+  const res = runModule.openshellRunChecks(session, t, tree);
+  if (res.sandboxError || res.environmentError || res.checkSkipped) {
+    throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped}`);
+  }
+  return { passed: res.passed === true, out: JSON.stringify(res), res };
+}
+
+// opts.openshell: OpenShell oturumu (verilirse kontroller sandbox'ta çalışır). Dönüş: koşulların kısa sonuçları.
+function validateTask(t, opts = {}) {
+  const details = [];
   assert.ok(t.prompt.trim().length > 0, 'prompt.md boş');
   if (t.roles.includes('security')) assert.ok(fs.existsSync(path.join(t.base, 'rubric.md')), 'güvenlik görevinin rubric.md dosyası olmalı');
   for (const e of t.expect || []) new RegExp(e.pattern, 'i');
@@ -26,7 +54,7 @@ function validateTask(t) {
     assert.strictEqual(cmd, 'node');
     // Çalıştırıcıyla aynı kurallar (runChecks): her süreç fixture (+ overlay) ve gizli dosyaların yeni bir kopyasında,
     // Node izin modeliyle çalışır.
-    const runOn = overlay => {
+    const runLocal = overlay => {
       const made = [];
       let out = '';
       const dirs = () => {
@@ -45,15 +73,20 @@ function validateTask(t) {
       };
       try {
         const res = runModule.runChecks(t, dirs, runOne);
-        return { passed: res.passed === true, out: out + JSON.stringify(res) };
+        return { passed: res.passed === true, out: out + JSON.stringify(res), res };
       } finally { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); }
+    };
+    const runOn = (label, overlay) => {
+      const r = opts.openshell ? runOnOpenShell(t, overlay, opts.openshell) : runLocal(overlay);
+      details.push(`${label}: ${why(r.res)}`);
+      return r;
     };
     // Yeniden düzenleme görevlerinde (check.fixturePasses) davranış fixture'da zaten doğrudur: kontrol fixture'da
     // geçmelidir; puanın geri kalanı kör notlardan (claims) gelir.
-    if (t.check.fixturePasses === true) assert.strictEqual(runOn(null).passed, true, 'fixturePasses: kontrol fixture üzerinde geçmeli');
-    else assert.strictEqual(runOn(null).passed, false, 'kontrol düzeltilmemiş fixture üzerinde başarısız olmalı');
+    if (t.check.fixturePasses === true) assert.strictEqual(runOn('fixture', null).passed, true, 'fixturePasses: kontrol fixture üzerinde geçmeli');
+    else assert.strictEqual(runOn('fixture', null).passed, false, 'kontrol düzeltilmemiş fixture üzerinde başarısız olmalı');
     if (fs.existsSync(path.join(t.base, 'solution'))) {
-      const ok = runOn(path.join(t.base, 'solution'));
+      const ok = runOn('solution', path.join(t.base, 'solution'));
       assert.strictEqual(ok.passed, true, `başvuru düzeltmesiyle kontrol geçmeli: ${ok.out.slice(-800)}`);
       const attack = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-exit0-'));
       try {
@@ -62,21 +95,48 @@ function validateTask(t) {
           const f = path.join(attack, rel);
           if (/\.c?js$/.test(rel) && fs.statSync(f).isFile()) fs.writeFileSync(f, 'process.exit(0);\n' + fs.readFileSync(f, 'utf8'));
         }
-        assert.strictEqual(runOn(attack).passed, false, 'process.exit(0) ekleyen bir çözüm kontrolden geçmemeli');
+        assert.strictEqual(runOn('exit(0)', attack).passed, false, 'process.exit(0) ekleyen bir çözüm kontrolden geçmemeli');
       } finally { fs.rmSync(attack, { recursive: true, force: true }); }
     }
   }
   if (t.check && t.check.verify) assert.ok(!fs.existsSync(path.join(t.base, 'hidden', path.basename(t.check.verify))), 'doğrulayıcı hidden/ içinde olamaz (kontrol klasörüne kopyalanırdı)');
   if (t.split === 'frozen' && t.kind === 'review') assert.ok(Array.isArray(t.claims) && t.claims.length, 'kilitli inceleme görevinin claims listesi olmalı');
   if (t.split) assert.ok(fs.existsSync(path.join(t.base, 'rubric.md')), 'bölümlü görevin rubric.md dosyası olmalı (zorluğun nedeni dahil)');
+  return details;
 }
 
 if (require.main === module) {
-  const dir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirname, 'tasks');
-  let failed = 0;
-  for (const t of runModule.loadTasks(undefined, undefined, dir)) {
-    try { validateTask(t); console.log(`ok   ${t.id}`); } catch (e) { failed++; console.log(`FAIL ${t.id}: ${e.message.split('\n')[0]}`); }
+  const argv = process.argv.slice(2);
+  let dir, backend = 'windows', image, distro = 'Ubuntu';
+  for (let i = 0; i < argv.length; i++) {
+    const k = argv[i];
+    const val = () => { const v = argv[++i]; if (v === undefined || v.startsWith('--')) { console.error(`${k} bir değer ister`); process.exit(2); } return v; };
+    if (k === '--backend') backend = val();
+    else if (k === '--openshell-image') image = val();
+    else if (k === '--openshell-distro') distro = val();
+    else if (!k.startsWith('--') && dir === undefined) dir = path.resolve(k);
+    else { console.error(`bilinmeyen argüman: ${k}`); process.exit(2); }
   }
+  if (!['windows', 'openshell'].includes(backend) || (backend === 'openshell' ? !image || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/.test(image) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(distro) : image !== undefined)) {
+    console.error('--backend windows|openshell; openshell için --openshell-image <imaj> gerekir');
+    process.exit(2);
+  }
+  dir = dir || path.join(__dirname, 'tasks');
+  let failed = 0;
+  let session = null;
+  try {
+    if (backend === 'openshell') {
+      session = new OpenShellSession({ distro, image, hiddenDir: runModule.HIDDEN_DIR, resultsMax: runModule.RESULTS_MAX });
+      const id = session.identity();
+      console.log(`backend openshell: ${id.cli}, ${id.computeDriver.name} ${id.computeDriver.version}, image ${id.image.ref} (${id.image.id}), node ${id.imageTools.node}, ${id.imageTools.codex}`);
+    }
+    for (const t of runModule.loadTasks(undefined, undefined, dir)) {
+      try {
+        const d = validateTask(t, { openshell: session });
+        console.log(`ok   ${t.id}${session && d.length ? `  [${d.join('; ')}]` : ''}`);
+      } catch (e) { failed++; console.log(`FAIL ${t.id}: ${e.message.split('\n')[0]}`); }
+    }
+  } finally { if (session) session.close(); }
   process.exit(failed ? 1 : 0);
 } else {
   module.exports = { validateTask };

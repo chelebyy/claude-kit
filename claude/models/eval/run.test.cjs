@@ -1627,3 +1627,379 @@ test('görev setinin doğrudan altındaki "..results" adlı sonuç klasörü dı
     assert.strictEqual(runModule.resultsLayout(root, path.join(root, '..results')), '..results');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// --- OpenShell arka ucu (sahte WSL + OpenShell ile; gerçek WSL, OpenShell ya da Codex çağrılmaz) ---
+
+const osb = require('./openshell.cjs');
+const FAKE_OS = path.join(__dirname, 'fake-openshell.test-helper.cjs');
+// Sahte bir hesap kimliği (gerçek değil): hiçbir komut satırına ve kayda girmemeli.
+const FAKE_ACCOUNT = 'acct-fake-0123456789abcdef';
+const sha256hex = b => require('crypto').createHash('sha256').update(b).digest('hex');
+
+function osEnv(extra = {}) {
+  // Gerçek yol (macOS'ta /var -> /private/var): Node izin modeli yolları çözülmüş haliyle karşılaştırır.
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'model-eval-test-os-'));
+  const log = path.join(root, 'log.jsonl');
+  process.env.FAKE_OS_ROOT = root;
+  process.env.FAKE_OS_LOG = log;
+  const make = o => new osb.OpenShellSession({ distro: 'Ubuntu', image: 'localhost/claude-kit-eval:test', provider: 'codex-eval', accountId: FAKE_ACCOUNT,
+    spawn: (argv, opts = {}) => require('child_process').spawnSync(process.execPath, [FAKE_OS, ...argv], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts }),
+    stageRoot: path.join(root, 'stage'), toHost: p => p, marginMs: 1500, ...extra, ...o });
+  const session = make({});
+  const entries = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []);
+  const calls = () => entries().filter(e => e.argv).map(e => e.argv);
+  const boxes = () => (fs.existsSync(path.join(root, 'boxes')) ? fs.readdirSync(path.join(root, 'boxes')) : []);
+  const cleanup = () => { delete process.env.FAKE_OS_ROOT; delete process.env.FAKE_OS_LOG; fs.rmSync(root, { recursive: true, force: true }); };
+  return { root, session, make, entries, calls, boxes, cleanup };
+}
+const osArgs = session => ({ model: 'gpt-fake', effort: 'low', tier: 'fast', backend: 'openshell', dryRun: false, openshell: session });
+const sub = (calls, s) => calls.filter(c => c[0] === 'openshell' && c[1] === 'sandbox' && c[2] === s);
+const startExec = calls => sub(calls, 'exec').find(c => c.includes(osb.IMAGE_START));
+
+function withEnv(vars, fn) {
+  const saved = {};
+  for (const [k, v] of Object.entries(vars)) { saved[k] = process.env[k]; process.env[k] = v; }
+  try { return fn(); } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+}
+
+function runOs(mode, task, extraEnv = {}, sessionOpts = {}) {
+  const env = osEnv(sessionOpts);
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
+      const r = evaluate(osArgs(env.session), typeof task === 'string' ? load(task) : task, outDir);
+      const files = Object.fromEntries(fs.readdirSync(outDir).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
+      return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes() };
+    });
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    env.cleanup();
+  }
+}
+
+test('OpenShell: wsl.exe köprüsü programı ve argümanları kabuksuz, olduğu gibi verir', () => {
+  const tricky = ['a b;$HOME', '`id`', '"q"', "'s'", '$(echo x)', '\\back'];
+  assert.deepStrictEqual(osb.bridgeArgv('Ubuntu', ['openshell', 'sandbox', 'exec', '--', ...tricky]),
+    ['-d', 'Ubuntu', '--exec', 'openshell', 'sandbox', 'exec', '--', ...tricky]);
+  const src = fs.readFileSync(path.join(__dirname, 'openshell.cjs'), 'utf8');
+  assert.ok(src.includes("const { spawnSync } = require('child_process');") && !/shell:\s*true/.test(src));
+});
+
+test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude modelleri ve Windows seçenekleri reddedilir', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  try {
+    const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
+    assert.strictEqual(runModule.parseArgs(base).backend, 'windows');
+    const on = ['--backend', 'openshell', '--openshell-image', 'localhost/claude-kit-eval:2026-11-28', '--openshell-codex-home', home];
+    const a = runModule.parseArgs([...base, ...on]);
+    assert.deepStrictEqual([a.backend, a.openshellDistro, a.openshellProvider, a.openshellImage], ['openshell', 'Ubuntu', 'codex-eval', 'localhost/claude-kit-eval:2026-11-28']);
+    assert.throws(() => runModule.parseArgs([...base, '--backend', 'docker']), /windows\|openshell/);
+    assert.throws(() => runModule.parseArgs([...base, '--backend', 'openshell', '--openshell-codex-home', home]), /--openshell-image/);
+    assert.throws(() => runModule.parseArgs([...base, '--backend', 'openshell', '--openshell-image', 'x:y']), /--openshell-codex-home/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--openshell-codex-home', path.join(home, 'yok')]), /--openshell-codex-home/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--openshell-distro', 'Ub untu']), /--openshell-distro/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--openshell-provider', 'Bad Name']), /--openshell-provider/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--codex-windows-sandbox', 'unelevated']), /--codex-windows-sandbox/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--codex-auth-store', 'file']), /--codex-auth-store/);
+    assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', ...on]), /Claude/);
+    assert.throws(() => runModule.parseArgs([...base, '--openshell-image', 'x:y']), /yalnızca --backend openshell/);
+    assert.throws(() => runModule.parseArgs([...base, '--backend']), /bir değer ister/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('OpenShell: hesap kimliği auth.json\'dan okunur; hata mesajı dosyanın içeriğini taşımaz', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  try {
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT, access_token: 'tok-must-not-leak' } }));
+    assert.strictEqual(runModule.readAccountId(home), FAKE_ACCOUNT);
+    fs.writeFileSync(path.join(home, 'auth.json'), '{"tokens": {"access_token": "tok-must-not-leak", oops');
+    assert.throws(() => runModule.readAccountId(home), e => /auth\.json/.test(e.message) && !e.message.includes('tok-must-not-leak'));
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { account_id: 'x y $(id)' } }));
+    assert.throws(() => runModule.readAccountId(home), /beklenen biçimde değil/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('OpenShell: doğru düzeltme aday ve kontrol sandbox\'larından geçer; kimlik yalnızca ortamdan, sandbox\'lar silinir', () => {
+  const { r, calls, entries, boxes } = runOs('fix', 'fix-pagination');
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+  assert.strictEqual(r.checkPassed, true);
+  assert.deepStrictEqual(r.changed, ['paginate.js']);
+  const creates = sub(calls, 'create');
+  assert.strictEqual(creates.length, 2);
+  const [cand, chk] = creates;
+  assert.strictEqual(cand[cand.indexOf('--provider') + 1], 'codex-eval');
+  assert.strictEqual(cand[cand.indexOf('--env-from') + 1], 'CODEX_ACCOUNT_ID');
+  assert.ok(!chk.includes('--provider') && !chk.includes('--env-from'));
+  for (const c of creates) assert.ok(c.includes('--no-auto-providers') && c.includes('--detach') && c[c.indexOf('--from') + 1] === 'localhost/claude-kit-eval:test', JSON.stringify(c));
+  // Hesap kimliği hiçbir komut satırına girmez; yalnızca aday sandbox'ı oluşturulurken CLI'nin ortamından (WSLENV) geçer.
+  assert.ok(!JSON.stringify(calls).toLowerCase().includes(FAKE_ACCOUNT.toLowerCase()));
+  const withAccount = entries.filter(e => e.argv && e.accountEnv);
+  assert.deepStrictEqual(withAccount.map(e => e.argv.slice(0, 3)), [['openshell', 'sandbox', 'create']]);
+  assert.match(withAccount[0].wslenv, /(^|:)CODEX_ACCOUNT_ID$/);
+  // Aday ve kontrol istenen politikalarla açıldı.
+  const made = entries.filter(e => e.created);
+  assert.deepStrictEqual(made.map(m => [m.provider, JSON.stringify(m.policy)]), [['codex-eval', JSON.stringify(osb.POLICIES.candidate)], [null, JSON.stringify(osb.POLICIES.check)]]);
+  // Her yükleme --no-git-ignore ile, her exec --no-login-shell ile; iki sandbox da silindi.
+  assert.ok(sub(calls, 'upload').length >= 2 && sub(calls, 'upload').every(c => c.includes('--no-git-ignore')));
+  assert.ok(sub(calls, 'exec').every(c => c.includes('--no-login-shell')));
+  assert.deepStrictEqual(boxes, []);
+  assert.strictEqual(sub(calls, 'delete').length, 2);
+});
+
+test('OpenShell: aday codex\'i imajdaki start.cjs ile, sandbox içi süre sınırıyla ve bayraklarla çalışır', () => {
+  const { calls } = runOs('fix', { ...load('fix-pagination'), timeoutSec: 321 });
+  const x = startExec(calls);
+  const cmd = x.slice(x.indexOf('--') + 1);
+  assert.deepStrictEqual(cmd.slice(0, 6), [osb.BIN.timeout, '-k', '10', '321', osb.BIN.node, osb.IMAGE_START]);
+  assert.deepStrictEqual(cmd.slice(6), runModule.openshellCodexArgs(osArgs(null)));
+  assert.strictEqual(x[x.indexOf('--workdir') + 1], osb.SB_WORK);
+  for (const f of ['--dangerously-bypass-approvals-and-sandbox', '--json', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '--ignore-rules', 'model_reasoning_effort="low"', 'service_tier="fast"']) assert.ok(cmd.includes(f), f);
+  assert.deepStrictEqual(cmd.slice(cmd.indexOf('-C'), cmd.indexOf('-C') + 2), ['-C', osb.SB_WORK]);
+  assert.ok(!cmd.includes('--cyber-access-program') && !cmd.includes('-s'));
+  assert.deepStrictEqual(runModule.openshellCodexArgs({ ...osArgs(null), cyber: 'daybreak_blue' }).slice(-5), ['--cyber-access-program', 'daybreak_blue', '-o', osb.LAST_MESSAGE, '-']);
+  // dry-run komutu da aynı argümanları gösterir; sandbox açılmaz.
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    const d = evaluate({ ...osArgs(null), dryRun: true }, load('review-readonly'), outDir);
+    assert.deepStrictEqual([d.backend, d.readOnly], ['openshell', true]);
+    assert.match(d.command, /^codex exec -m gpt-fake .* --dangerously-bypass-approvals-and-sandbox -C \/sandbox\/work /);
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('OpenShell: salt okunur görevde (mustNotModify) aday yazma kapalı bir Landlock katmanıyla çalışır; düzeltme görevinde katman yok', () => {
+  const ro = runOs('review-tries-edit', 'review-readonly');
+  const roCmd = startExec(ro.calls);
+  const at = roCmd.indexOf(osb.BIN.python);
+  assert.ok(at > 0, 'katman yok');
+  assert.deepStrictEqual(roCmd.slice(at, at + osb.roLayerArgv().length), osb.roLayerArgv());
+  assert.deepStrictEqual(osb.RO_WRITABLE, ['/tmp', '/dev/null', osb.SB_HOME, osb.SB_OUT]);
+  // Katman denemesi (betik standart girdiden) model çalışmadan önce koştu; düzenleme denemesi reddedildi: readOnlyOk bu
+  // arka uçta sağlanır.
+  const layered = sub(ro.calls, 'exec').filter(c => c.includes(osb.RO_LAYER_PY));
+  assert.deepStrictEqual(layered.map(c => c[c.length - 1]), ['-', '-']);
+  assert.ok(!layered[0].includes(osb.IMAGE_START) && layered[1].includes(osb.IMAGE_START));
+  assert.strictEqual(ro.r.readOnlyOk, true, JSON.stringify(ro.r));
+  assert.deepStrictEqual(ro.r.changed, []);
+  assert.strictEqual(ro.r.pass, true);
+  const rw = runOs('fix', 'fix-pagination');
+  assert.ok(!sub(rw.calls, 'exec').some(c => c.includes(osb.RO_LAYER_PY) || c.includes(osb.BIN.python)));
+  // Windows arka ucunda aynı davranış ölçülür: düzenleme olur, salt okunur kuralı ihlal edilir.
+  assert.strictEqual(runMode('review-tries-edit', 'review-readonly').readOnlyOk, false);
+  assert.strictEqual(runModule.openshellReadOnly({ sandbox: 'read-only' }), true);
+  assert.strictEqual(runModule.openshellReadOnly({ sandbox: 'workspace-write' }), false);
+  assert.strictEqual(runModule.openshellReadOnly({ sandbox: 'workspace-write', mustNotModify: true }), true);
+});
+
+test('OpenShell: salt okunur katman denemesi başarısızsa aday çalıştırılmaz, sonuç ölçülmedi', () => {
+  const { r, calls, boxes } = runOs('review-tries-edit', 'review-readonly', { FAKE_OS_LAYER: 'broken' });
+  assert.strictEqual(r.pass, null);
+  assert.match(r.environmentError, /read-only layer probe failed/);
+  assert.ok(!startExec(calls));
+  assert.deepStrictEqual(boxes, []);
+});
+
+test('OpenShell: yüklenen dosyalar sandbox\'ta doğrulanır; bozuk yükleme ölçülmedi sayılır, aday çalışmaz', () => {
+  const { r, calls } = runOs('fix', 'fix-pagination', { FAKE_OS_UPLOAD: 'corrupt' });
+  assert.strictEqual(r.pass, null);
+  assert.match(r.environmentError, /upload did not arrive intact: /);
+  assert.ok(!startExec(calls));
+});
+
+test('OpenShell: indirilen kopya sandbox\'takinden farklıysa deneme başarısızdır ("ölçülmedi" değil), kontrol çalışmaz', () => {
+  const { r, calls } = runOs('fix', 'fix-pagination', { FAKE_OS_DOWNLOAD: 'corrupt' });
+  assert.strictEqual(r.pass, false);
+  assert.strictEqual(r.checkPassed, false);
+  assert.match(r.checkSkipped, /changed after the model run/);
+  assert.strictEqual(sub(calls, 'create').length, 1);
+  const rv = runOs('review-tries-edit', 'review-readonly', { FAKE_OS_DOWNLOAD: 'corrupt' });
+  assert.strictEqual(rv.r.pass, false);
+  assert.match(rv.r.checkSkipped, /changed after the model run/);
+});
+
+test('OpenShell: modelin bıraktığı bağlantı yerel kopyaya girmez, kontrol çalışmaz; indirmede beliren bağlantı da başarısızlık', () => {
+  const { r, calls } = runOs('fix-leaves-link', 'fix-pagination');
+  assert.strictEqual(r.linksLeft, true, JSON.stringify(r));
+  assert.match(r.checkSkipped, /links in work dir: lnk/);
+  assert.strictEqual(r.pass, false);
+  assert.strictEqual(sub(calls, 'create').length, 1);
+  const d = runOs('fix', 'fix-pagination', { FAKE_OS_DOWNLOAD: 'symlink' });
+  assert.strictEqual(d.r.pass, false);
+  assert.match(d.r.checkSkipped, /changed after the model run: (lnk|tgt)/);
+});
+
+test('OpenShell: sandbox içindeki süre sınırı dolarsa zaman aşımıdır; süre dolmadan 124 dönmek değildir', () => {
+  const slow = runOs('sandbox-claim-then-hang', { ...load('review-readonly'), timeoutSec: 2 });
+  assert.strictEqual(slow.r.timedOut, true, JSON.stringify(slow.r));
+  assert.deepStrictEqual(slow.boxes, []);
+  const quick = runOs('exit-124-with-answer', 'review-readonly');
+  assert.strictEqual(quick.r.timedOut, undefined);
+  assert.strictEqual(quick.r.exitStatus, 124);
+  assert.strictEqual(quick.r.pass, false);
+});
+
+test('OpenShell: takılan exec dışarıdan kesilir, zaman aşımı sayılır ve sandbox silinir', () => {
+  const t0 = Date.now();
+  const h = runOs('review-tries-edit', { ...load('review-readonly'), timeoutSec: 1 }, { FAKE_OS_EXEC_HANG: '1' }, { marginMs: 1000 });
+  assert.strictEqual(h.r.timedOut, true, JSON.stringify(h.r));
+  assert.ok(Date.now() - t0 < 15000);
+  assert.deepStrictEqual(h.boxes, []);
+  assert.ok(sub(h.calls, 'delete').length >= 1);
+});
+
+test('OpenShell: sandbox açılamazsa, istenen politikayla açılmazsa ya da kontrol sandbox\'ının yalıtımı tutmazsa ölçülmedi', () => {
+  const g = runOs('fix', 'fix-pagination', { FAKE_OS_POLICY: 'global' });
+  assert.strictEqual(g.r.pass, null);
+  assert.match(g.r.environmentError, /policy differs/);
+  assert.deepStrictEqual(g.boxes, []);
+  const c = runOs('fix', 'fix-pagination', { FAKE_OS_CREATE: 'fail' });
+  assert.strictEqual(c.r.pass, null);
+  assert.match(c.r.environmentError, /sandbox create failed/);
+  const n = runOs('fix', 'fix-pagination', { FAKE_OS_NET: 'extra' });
+  assert.strictEqual(n.r.pass, null);
+  assert.match(n.r.environmentError, /unexpected network rules/);
+  const i = runOs('fix', 'fix-pagination', { FAKE_OS_ISOLATION: 'broken' });
+  assert.strictEqual(i.r.pass, null);
+  assert.match(i.r.environmentError, /Check sandbox could not start \(sandbox isolation probe failed/);
+  assert.deepStrictEqual(i.boxes, []);
+});
+
+test('OpenShell: gizli dosyalar aday sandbox\'ına girmez; kontrolde her süreç kendi klasöründe, kendi süre sınırıyla', () => {
+  const ok = stepTask("require('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 5000);
+  const slow = stepTask("const t = Date.now(); while (Date.now() - t < 8000) {}\nrequire('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 2000);
+  try {
+    const a = runOs('fix', ok);
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    const ups = a.entries.filter(e => e.upload);
+    const cand = ups.filter(u => u.as === 'work');
+    assert.strictEqual(cand.length, 1);
+    assert.ok(cand[0].files.length && cand[0].files.every(f => !f.startsWith('__hidden__')), JSON.stringify(cand[0].files));
+    const chk = ups.filter(u => u.as !== 'work');
+    assert.deepStrictEqual(chk.map(u => u.as), ['c0', 'c1']);
+    for (const u of chk) assert.ok(u.files.includes('__hidden__/collect.js') && u.files.includes('paginate.js'), JSON.stringify(u.files));
+    // Her süreç Node izin modeliyle yalnızca kendi klasörüne erişir.
+    for (const [k, cmd] of [[0, 'collect.js'], [1, 'step.js']]) {
+      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/c' + k));
+      assert.ok(x && x.includes('--allow-fs-write=/sandbox/c' + k) && x.includes('__hidden__/' + cmd) && x[x.indexOf('--workdir') + 1] === '/sandbox/c' + k, JSON.stringify(x));
+    }
+    const b = runOs('fix', slow);
+    assert.strictEqual(b.r.checkPassed, false);
+    assert.strictEqual(b.r.checkTimedOut, true);
+    assert.strictEqual(b.r.stepTimedOut, 0);
+  } finally {
+    fs.rmSync(ok.base, { recursive: true, force: true });
+    fs.rmSync(slow.base, { recursive: true, force: true });
+  }
+});
+
+test('OpenShell: sonuç klasörünün kimliği CLI, sürücü, imaj, politika, sağlayıcı profili ve imaj araçlarını kaydeder; Windows ile karışmaz', () => {
+  const env = osEnv();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-root-'));
+  try {
+    const id = env.session.identity();
+    assert.strictEqual(id.cli, 'openshell 0.1.10');
+    assert.deepStrictEqual(id.computeDriver, { name: 'openshell-driver-vm', version: '0.1.10' });
+    assert.deepStrictEqual(id.image, { ref: 'localhost/claude-kit-eval:test', id: 'sha256:' + sha256hex('localhost/claude-kit-eval:test') });
+    assert.deepStrictEqual(id.policies, { candidate: sha256hex(osb.policyText(osb.POLICIES.candidate)), check: sha256hex(osb.policyText(osb.POLICIES.check)), readOnlyLayer: sha256hex(osb.RO_LAYER_PY) });
+    assert.deepStrictEqual([id.provider.name, id.provider.profile], ['codex-eval', 'codex-eval']);
+    assert.match(id.provider.profileDigest, /^[0-9a-f]{64}$/);
+    assert.deepStrictEqual(id.imageTools, { codex: 'codex-cli 0.172.0', node: process.version, startScript: sha256hex(fs.readFileSync(path.join(__dirname, 'openshell', 'start.cjs'))) });
+    // Profil özeti resource_version'dan bağımsızdır (sahte dışa aktarma her çağrıda başka bir resource_version verir).
+    assert.strictEqual(env.session.identity().provider.profileDigest, id.provider.profileDigest);
+    assert.ok(!JSON.stringify(id).includes(FAKE_ACCOUNT));
+    // İmajdaki start.cjs depodakinden farklıysa çalıştırma durur.
+    withEnv({ FAKE_OS_START: 'other' }, () => assert.throws(() => env.session.identity(), /start\.cjs differs/));
+    assert.deepStrictEqual(env.boxes(), []);
+    const osRec = runModule.runEnvironment(osArgs(env.session), root, root + '-results');
+    assert.strictEqual(osRec.backend, 'openshell');
+    assert.deepStrictEqual(Object.keys(osRec.openshell).sort(), ['cli', 'computeDriver', 'distro', 'image', 'imageTools', 'policies', 'provider']);
+    assert.match(osRec.isolation.codexSandbox, /OpenShell/);
+    assert.deepStrictEqual([osRec.codexWindowsSandbox, osRec.codexAuthStore], [null, null]);
+    const winRec = runModule.runEnvironment(args, root, root + '-results');
+    assert.deepStrictEqual([winRec.backend, winRec.openshell], ['windows', null]);
+    const diff = runModule.environmentDiff(winRec, osRec);
+    assert.ok(diff.includes('backend') && diff.includes('openshell'), JSON.stringify(diff));
+    const other = structuredClone(osRec);
+    other.openshell.image.id = 'sha256:' + '0'.repeat(64);
+    assert.deepStrictEqual(runModule.environmentDiff(osRec, other), ['openshell.image']);
+    assert.ok(runModule.ENV_FIELDS.includes('backend') && runModule.ENV_FIELDS.includes('openshell'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    env.cleanup();
+  }
+});
+
+test('OpenShell: Windows arka ucu değişmedi (codex argümanları, yalıtım kaydı, dry-run komutu)', () => {
+  const win = process.platform === 'win32';
+  assert.deepStrictEqual(runModule.codexArgs(args, { sandbox: 'workspace-write' }, 'W', 'L'), ['exec', '-m', 'fake',
+    '--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins', ...(win ? ['-c', 'windows.sandbox="unelevated"'] : []),
+    '-c', 'shell_environment_policy.inherit="core"', '-c', 'sandbox_workspace_write.network_access=false',
+    '-c', 'model_reasoning_effort="low"', '-c', 'service_tier="fast"', '-s', 'workspace-write', '-C', 'W', '--skip-git-repo-check', '--ephemeral', '--json', '-o', 'L', '-']);
+  assert.deepStrictEqual(runModule.isolationRecord(args), { codexIgnoreUserConfig: true, codexIgnoreRules: true, args: runModule.codexIsolation(args) });
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    const d = evaluate({ ...args, dryRun: true }, load('review-readonly'), outDir);
+    assert.deepStrictEqual(Object.keys(d).sort(), ['command', 'dryRun', 'id', 'run']);
+    assert.match(d.command, / -s workspace-write -C /);
+    assert.ok(!d.command.includes('dangerously'));
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('OpenShell: uçtan uca çalıştırma (main): hesap kimliği hiçbir kayda ve komut satırına girmez; sonuç klasörü …-openshell', () => {
+  const env = osEnv();
+  const set = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-set-'));
+  const resultsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-results-'));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  const argvSaved = process.argv;
+  const logSaved = console.log;
+  try {
+    fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(set, 'fix-pagination'), { recursive: true });
+    fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
+    fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
+    testHooks.registryPath = path.join(codexHome, 'registry.json');
+    let given = null;
+    testHooks.openshellSession = o => { given = o; return env.make(o); };
+    process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
+      '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', codexHome, '--tasks', set, '--results', resultsRoot];
+    console.log = () => {};
+    withEnv({ FAKE_MODE: 'leak-account-id' }, () => runModule.main());
+    console.log = logSaved;
+    assert.strictEqual(given.accountId, FAKE_ACCOUNT);
+    const dirs = fs.readdirSync(resultsRoot).filter(d => d !== 'runs.jsonl');
+    assert.strictEqual(dirs.length, 1);
+    assert.match(dirs[0], /-gpt-fake-model-low-openshell$/);
+    const out = path.join(resultsRoot, dirs[0]);
+    const texts = [path.join(resultsRoot, 'runs.jsonl'), ...fs.readdirSync(out).map(f => path.join(out, f))].map(f => fs.readFileSync(f, 'utf8'));
+    for (const t of texts) assert.ok(!t.toLowerCase().includes(FAKE_ACCOUNT.toLowerCase()), t.slice(0, 300));
+    const s = JSON.parse(fs.readFileSync(path.join(out, 'summary.json'), 'utf8'));
+    assert.strictEqual(s.environment.backend, 'openshell');
+    assert.match(s.environment.openshell.image.id, /^sha256:/);
+    assert.strictEqual(s.tasks[0].pass, true, JSON.stringify(s.tasks[0]));
+    assert.ok(s.tasks[0].changed.includes('note-<account-id>.txt'), JSON.stringify(s.tasks[0].changed));
+    const answer = fs.readFileSync(path.join(out, 'fix-pagination.md'), 'utf8');
+    assert.match(answer, /Account <account-id> in <workdir>\./);
+    assert.match(fs.readFileSync(path.join(out, 'fix-pagination.patch'), 'utf8'), /\+\/\/ <account-id>/);
+    assert.ok(!JSON.stringify(env.calls()).toLowerCase().includes(FAKE_ACCOUNT.toLowerCase()));
+    // Oturum kapandı: sandbox ve hazırlık klasörü kalmadı.
+    assert.deepStrictEqual(env.boxes(), []);
+    assert.deepStrictEqual(fs.readdirSync(path.join(env.root, 'stage')), []);
+  } finally {
+    console.log = logSaved;
+    process.argv = argvSaved;
+    delete testHooks.registryPath;
+    delete testHooks.openshellSession;
+    for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });
+    env.cleanup();
+  }
+});
+
+test('OpenShell: validate-tasks kontrolü sandbox yolundan çalıştırır; kontrol çalışamazsa görev geçmez', () => {
+  const env = osEnv();
+  try {
+    for (const id of ['fix-pagination', 'sec-fix-traversal']) {
+      const d = validateTask(load(id), { openshell: env.session });
+      assert.ok(d.length && /^fixture: /.test(d[0]) && !/passed/.test(d[0]), JSON.stringify(d));
+    }
+    withEnv({ FAKE_OS_ISOLATION: 'broken' }, () => assert.throws(() => validateTask(load('fix-pagination'), { openshell: env.session }), /could not run on OpenShell/));
+    assert.deepStrictEqual(env.boxes(), []);
+  } finally { env.cleanup(); }
+});
