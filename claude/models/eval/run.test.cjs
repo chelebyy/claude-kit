@@ -1580,8 +1580,8 @@ test('görev setinin doğrudan altındaki sonuç klasörü (tasks/results) göre
   const results = path.join(tasks, 'results');
   try {
     fs.mkdirSync(results);
-    const dry = runCli('--tasks', tasks, '--results', results);
-    assert.strictEqual(dry.status, 0, dry.stderr);
+    // Düzen denetimi bu yerleşimi kabul eder (gerçek CLI kayıt dosyası istediği için temiz CI makinesinde çağrılmaz).
+    assert.strictEqual(runModule.resultsLayout(tasks, results), 'results');
     assert.deepStrictEqual(runModule.loadTasks(undefined, undefined, tasks, 'results').map(t => t.id), ['fix-pagination']);
     const env1 = runModule.runEnvironment(args, tasks, results);
     // Çalıştırıcının yazdıkları (çalıştırma klasörü, özet, runs.jsonl) görev setinin kimliğini değiştirmez.
