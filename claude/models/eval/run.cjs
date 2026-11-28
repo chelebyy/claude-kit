@@ -791,17 +791,33 @@ function openshellCheckTree(task, work, after) {
 }
 
 // Kontrol, ayrı bir OpenShell sandbox'ında (sağlayıcısız, ağsız) runChecks ile; validate-tasks de bunu kullanır.
+// Kontrol sandbox'ı silindiği doğrulanamazsa sonuca cleanupError eklenir.
 function openshellRunChecks(session, task, tree) {
   const chk = session.openCheck(tree);
-  if (chk.sandboxError) return { sandboxError: chk.sandboxError };
+  if (chk.sandboxError) return { sandboxError: chk.sandboxError, ...(chk.cleanupError ? { cleanupError: chk.cleanupError } : {}) };
+  let c, err = null;
   try {
-    return runChecks(task, chk.dirs, (command, ms, dir) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir));
-  } finally { chk.close(); }
+    c = runChecks(task, chk.dirs, (command, ms, dir) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir));
+  } finally { err = chk.close(); }
+  return err ? { ...c, cleanupError: err } : c;
+}
+
+// OpenShell: bir sandbox'ın silindiği doğrulanamadıysa (cleanupError) deneme, bütünlük arızası (kural ihlali, drift,
+// güvensiz ad, okunamayan ya da sınırı aşan klasör) yoksa "ölçülmedi" sayılır: geride çalışan bir aday sandbox'ı
+// varken sonuca güvenilmez. Bütünlük arızası her zaman başarısızlık kalır.
+function markCleanup(result, errs) {
+  result.cleanupError = errs.join('; ');
+  const integrity = isRuleViolation(result) || (result.pass === false && Boolean(result.error));
+  if (result.pass !== null && !integrity) {
+    result.environmentError = `OpenShell sandbox could not be confirmed deleted (${result.cleanupError}); not a model result.`;
+    result.pass = null;
+  }
+  return result;
 }
 
 // OpenShell denetimleri Windows'taki sırayla: indirilen kopya sandbox'takiyle aynı olmalı, model __hidden__/
 // bırakmamış olmalı; sonra kontrol. Ölçülmedi sayılan bir arızada result.pass null olur.
-function openshellCheck(a, task, work, after, osRun, result) {
+function openshellCheck(a, task, work, after, osRun, result, ctx) {
   if (osRun.drift) {
     result.checkPassed = false;
     result.checkSkipped = `work dir changed after the model run: ${a.openshell.redact(osRun.drift)}`;
@@ -823,7 +839,9 @@ function openshellCheck(a, task, work, after, osRun, result) {
     result.pass = null;
     return;
   }
-  applyChecks(result, openshellRunChecks(a.openshell, task, t.tree));
+  const c = openshellRunChecks(a.openshell, task, t.tree);
+  if (c.cleanupError) (ctx.osCleanup || (ctx.osCleanup = [])).push(c.cleanupError);
+  applyChecks(result, c);
 }
 
 // Nesnedeki bütün metinlere f uygular (OpenShell: hesap kimliği ve hazırlık yolları sonuç kaydına girmesin).
@@ -934,6 +952,7 @@ function evaluate(a, task, outDir) {
   } catch (e) {
     result = { id: task.id, run: task.run || 1, error: String(e && e.message), pass: null };
   }
+  if (ctx.osCleanup && ctx.osCleanup.length) markCleanup(result, ctx.osCleanup);
   // Zaman aşımından sonra codex'in alt süreci klasörü bir süre tutabilir (Windows'ta EBUSY).
   // rmSync bağlantıları izlemez: bağlantının kendisini siler, hedefini değil.
   try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch { result.leftoverDir = work; }
@@ -968,6 +987,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, codexArgs: args, readOnly: openshellReadOnly(task),
         timeoutSec: task.timeoutSec || 600, work });
       // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
+      if (osRun.cleanupError) ctx.osCleanup = [osRun.cleanupError];
       if (osRun.envError) return { id: task.id, run: task.run || 1, kind: task.kind, environmentError: `OpenShell: ${osRun.envError}; not a model result.`, pass: null };
       ({ r, durationMs } = osRun);
     } else {
@@ -1013,6 +1033,12 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     let files;
     if (isOS) {
       // Sandbox'taki döküm alınamadıysa, indirilemediyse ya da sınırı aştıysa: başarısızlık ("ölçülmedi" değil).
+      // Yerel bir yola güvenle çevrilemeyen bir ad (ters bölü, ':', aygıt adı, '..' …) da başarısızlıktır ve kural
+      // ihlali sayılır (checkSkipped); bu adlarla hiçbir yerel yol işlemi yapılmaz (değişiklik kaydı da yazılmaz).
+      if (osRun.unsafe) {
+        return { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, pass: false, ...(task.check ? { checkPassed: false } : {}),
+          checkSkipped: `work dir has a name the host cannot store safely: ${redact(osRun.unsafe)}` };
+      }
       if (osRun.tooLarge || osRun.failure) {
         return { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, pass: false,
           error: osRun.tooLarge ? `work dir too large after the model run (${osRun.tooLarge})` : `work dir unreadable after the model run (${redact(osRun.failure)})` };
@@ -1043,7 +1069,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // ilk zaman aşımını "ölçülmedi" sayıp denemeyi bir kez yineleyen kural withTimeoutRetry'dadır. Kural ihlali (salt okunur ya da korunan dosya, bırakılan bağlantı) varsa da sonuç
     // başarısızlıktır.
     if (r.error && r.error.code === 'ETIMEDOUT') result.timedOut = true;
-    else if (codexFailed && !answer.trim() && result.readOnlyOk !== false && result.protectedOk !== false && !links.length) {
+    // OpenShell: indirilen kopyanın sandbox'takinden farklı olması (drift) da bütünlük arızasıdır, "ölçülmedi"nin önüne geçer.
+    else if (codexFailed && !answer.trim() && result.readOnlyOk !== false && result.protectedOk !== false && !links.length && !(isOS && osRun.drift)) {
       const how = r.error ? `failed (${r.error.code || r.error.message})` : `exited ${r.status}`;
       const cliName = isClaude ? 'claude -p' : 'codex exec';
       const claudeErr = isClaude && claudeOut && claudeOut.is_error ? ' (is_error)' : '';
@@ -1067,7 +1094,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
         result.checkPassed = false;
         result.checkSkipped = `links in work dir: ${links.slice(0, 5).join(', ')}`;
       } else if (isOS) {
-        openshellCheck(a, task, work, after, osRun, result);
+        openshellCheck(a, task, work, after, osRun, result, ctx);
         if (result.pass === null) return result;
       } else {
         // Kontrol, modelin yazdığı normal dosyaların kopyasıyla ayrı bir klasörde çalışır (prepareCheckDir).
@@ -1460,10 +1487,17 @@ function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
 }
 
 // OpenShell oturumu (sandbox'lar ve WSL'deki hazırlık klasörü) çalıştırma hata verse de kapatılır.
+// Kapatma hatası (silindiği doğrulanamayan sandbox) çalıştırmanın kendi hatasını gizlemez; tek başına da çalıştırmayı
+// hatayla bitirir.
 function main() {
   const a = parseArgs(process.argv.slice(2));
   if (a.backend === 'openshell' && !a.dryRun) attachOpenShell(a);
-  try { mainRun(a); } finally { if (a.openshell) a.openshell.close(); }
+  let failure = null;
+  try { mainRun(a); } catch (e) { failure = e; }
+  if (a.openshell) {
+    try { a.openshell.close(); } catch (e) { if (failure) console.error(`model-eval: ${e.message}`); else failure = e; }
+  }
+  if (failure) throw failure;
 }
 
 function mainRun(a) {
@@ -1516,6 +1550,8 @@ function mainRun(a) {
       results = mergeResult(results, a.dryRun ? r : a.openshell ? deepStrings(redactDeep(r), t => a.openshell.redactAnswer(t)) : redactDeep(r));
       // Her denemeden sonra yaz: sonraki bir deneme çökerse harcanan kotanın sonucu kaybolmasın.
       if (!a.dryRun) fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(summarize(), null, 2) + '\n');
+      // OpenShell: sağlayıcılı bir aday sandbox'ının silindiği doğrulanamadıysa çalıştırma durur (yeni sandbox açılmaz).
+      if (a.openshell && a.openshell.halted) throw new Error(`OpenShell: ${a.openshell.halted}; the run stopped. Delete the sandbox (openshell sandbox list) and rerun.`);
     }
     if (!a.dryRun) logRun(path.dirname(outDir), { event: 'end', ...runInfo, passed: results.filter(r => r.pass === true).length, notMeasured: results.filter(r => r.pass === null).length });
   } finally {

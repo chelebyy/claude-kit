@@ -4,8 +4,11 @@
 // Sandbox'lar FAKE_OS_ROOT/boxes/<ad>/ altında klasördür (/sandbox -> <kutu>/sandbox). Gerçek yalıtım taklit edilmez;
 // salt okunur Landlock katmanı Node izin modeliyle (yalnızca izinli yollara yazma) taklit edilir. Her çağrının argv'si
 // FAKE_OS_LOG'a eklenir (hesap kimliğinin değeri değil, yalnızca ortamda olup olmadığı).
-// Arıza taklitleri: FAKE_OS_CREATE=fail, FAKE_OS_POLICY=global, FAKE_OS_UPLOAD=corrupt, FAKE_OS_DOWNLOAD=corrupt|symlink,
-// FAKE_OS_EXEC_HANG=1 (aday komutu takılır), FAKE_OS_LAYER=broken, FAKE_OS_ISOLATION=broken, FAKE_OS_START=other.
+// Arıza taklitleri: FAKE_OS_CREATE=fail, FAKE_OS_POLICY=global, FAKE_OS_UPLOAD=corrupt, FAKE_OS_DOWNLOAD=corrupt|dir|hardlink
+// (çalışma klasöründen indirilen dosya bozulur, yerine bir klasör ya da aynı içerikte bir sabit bağlantı gelir), FAKE_OS_EXEC_HANG=1 (aday komutu takılır),
+// FAKE_OS_LAYER=broken, FAKE_OS_ISOLATION=broken, FAKE_OS_START=other, FAKE_OS_DELETE=fail|fail-candidate (silme
+// başarısız, sandbox kalır), FAKE_OS_ALIAS=<ad>|<göreli dosya> (find çıktısına, o dosyanın kopyası gibi görünen ve
+// Linux'ta geçerli bir ad ekler: ör. ters bölü içeren bir ad).
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -58,6 +61,21 @@ function find(a, map) {
   const root = map(shown);
   if (!fs.existsSync(root)) die('find: no such directory');
   const list = walk(root);
+  // Takma ad yalnızca çalışma klasörünün kendisinde görünür (sandbox'taki /sandbox/work ya da bütün olarak indirilmiş bir
+  // work/ kopyası); tek dosyalık indirme klasörlerinde değil.
+  if (process.env.FAKE_OS_ALIAS && (shown === osb.SB_WORK || path.basename(root) === 'work')) {
+    const [alias, src] = process.env.FAKE_OS_ALIAS.split('|');
+    const e = list.find(x => x.r === src && x.type === 'f');
+    if (e) {
+      // Takma adın üst klasörleri de (gerçek bir Linux ağacındaki gibi) klasör olarak listelenir.
+      const parts = alias.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        const d = parts.slice(0, i).join('/');
+        if (!list.some(x => x.r === d)) list.push({ r: d, abs: root, st: fs.lstatSync(root), type: 'd' });
+      }
+      list.push({ ...e, r: alias });
+    }
+  }
   if (a.includes('-printf')) { out(list.map(e => e.type + '\t' + e.st.nlink + '\t' + (e.type === 'f' ? e.st.size : 0) + '\t' + e.r + '\0').join('')); return 0; }
   if (a.includes('-exec')) { out(list.filter(e => e.type === 'f').map(e => sha(fs.readFileSync(e.abs)) + '  ' + shown + '/' + e.r + '\0').join('')); return 0; }
   die('find: unsupported');
@@ -101,7 +119,18 @@ function resolve(a, name, env) {
   if (prog === 'sha256sum' && a[1] === osb.IMAGE_START) {
     return { builtin: () => { const b = fs.readFileSync(path.join(__dirname, 'openshell', 'start.cjs')); out(sha(process.env.FAKE_OS_START === 'other' ? Buffer.concat([b, Buffer.from('x')]) : b) + '  ' + osb.IMAGE_START + '\n'); return 0; } };
   }
-  if (prog === 'find') return { builtin: () => find(a.slice(1), map) };
+  if (prog === 'find') {
+    // FAKE_OS_RELIST_EXTRA=<ad>: /sandbox/work'ün üçüncü ve sonraki dökümünde (yükleme doğrulaması ve model çalışmasından
+    // sonraki dökümden sonra) fazladan bir girdi: kopyalama sırasında değişen klasör (geride kalan bir süreç).
+    const extra = process.env.FAKE_OS_RELIST_EXTRA;
+    if (extra && a[1] === osb.SB_WORK && a.includes('-printf')) {
+      const counter = path.join(boxDir(name), 'listings');
+      const n = (fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0) + 1;
+      fs.writeFileSync(counter, String(n));
+      if (n >= 3) return { builtin: () => { const c = find(a.slice(1), map); out('f\t1\t0\t' + extra + '\0'); return c; } };
+    }
+    return { builtin: () => find(a.slice(1), map) };
+  }
   if (prog === 'mkdir') return { builtin: () => { for (const p of a.slice(1).filter(x => !x.startsWith('-'))) fs.mkdirSync(map(p), { recursive: true }); return 0; } };
   return { builtin: () => { process.stderr.write(prog + ': not found\n'); return 127; } };
 }
@@ -137,7 +166,7 @@ function sandbox(a) {
       label: flag(a, '--label'), account: envFrom ? process.env[envFrom] || null : null, command: a.slice(sep + 1) };
     fs.mkdirSync(path.join(boxDir(name), 'sandbox'), { recursive: true });
     fs.writeFileSync(path.join(boxDir(name), 'meta.json'), JSON.stringify(m));
-    note({ created: name, policy: m.policy, provider: m.provider, command: m.command });
+    note({ created: name, from: m.image, policy: m.policy, provider: m.provider, command: m.command });
     out('Created sandbox: ' + name + '\n');
     return 0;
   }
@@ -177,7 +206,17 @@ function sandbox(a) {
       if (process.env.FAKE_OS_DOWNLOAD === 'symlink') { fs.mkdirSync(path.join(dest, 'tgt'), { recursive: true }); fs.symlinkSync(path.join(dest, 'tgt'), path.join(dest, 'lnk'), 'junction'); }
     } else {
       fs.mkdirSync(dest, { recursive: true });
-      fs.copyFileSync(s, path.join(dest, path.basename(s)));
+      // Çalışma klasöründen gelen dosyalar (doğrudan ya da nötr adlı aktarma klasöründen).
+      const fromWork = /^\/sandbox\/(work\/|\.xfer-)/.test(src);
+      const out = path.join(dest, path.basename(s));
+      note({ download: name, file: src });
+      if (fromWork && process.env.FAKE_OS_DOWNLOAD === 'dir') fs.mkdirSync(out);
+      // Arşivden sabit bağlantı olarak çıkan bir dosya (içerik aynı, ama WSL'de başka bir yola bağlı).
+      else if (fromWork && process.env.FAKE_OS_DOWNLOAD === 'hardlink') fs.linkSync(s, out);
+      else {
+        fs.copyFileSync(s, out);
+        if (fromWork && process.env.FAKE_OS_DOWNLOAD === 'corrupt') fs.appendFileSync(out, 'x');
+      }
     }
     process.stderr.write('Download complete\n');
     return 0;
@@ -189,15 +228,21 @@ function sandbox(a) {
     if (!a.includes('--no-login-shell')) die('fake: exec without --no-login-shell');
     const cmd = a.slice(a.indexOf('--') + 1);
     if (process.env.FAKE_OS_EXEC_HANG === '1' && cmd.includes(osb.IMAGE_START)) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); return 0; }
-    const env = { ...process.env, ...(m.provider ? { CODEX_AUTH_ACCESS_TOKEN: 'openshell:resolve:env:CODEX_AUTH_ACCESS_TOKEN' } : {}), ...(m.account ? { CODEX_ACCOUNT_ID: m.account } : {}) };
-    if (!m.account) delete env.CODEX_ACCOUNT_ID;
-    if (!m.provider) delete env.CODEX_AUTH_ACCESS_TOKEN;
+    // Sağlayıcının yer tutucuları (gerçek gateway'deki biçimde) ve --env-from ile verilen hesap kimliği.
+    const env = { ...process.env, ...(m.provider ? { CODEX_AUTH_ACCESS_TOKEN: 'openshell:resolve:env:s0fake_CODEX_AUTH_ACCESS_TOKEN', CODEX_AUTH_ACCOUNT_ID: 'openshell:resolve:env:v1_CODEX_AUTH_ACCOUNT_ID' } : {}) };
+    delete env.CODEX_ACCOUNT_ID;
+    if (m.account) env.CODEX_ACCOUNT_ID = m.account;
+    if (!m.provider) { delete env.CODEX_AUTH_ACCESS_TOKEN; delete env.CODEX_AUTH_ACCOUNT_ID; }
     const wd = flag(a, '--workdir');
     const cwd = wd ? mapper(name)(wd) : path.join(boxDir(name), 'sandbox');
     return runSpec(resolve(cmd, name, env), cwd, env);
   }
   if (sub === 'delete') {
-    for (const n of a.slice(1)) fs.rmSync(boxDir(n), { recursive: true, force: true });
+    for (const n of a.slice(1)) {
+      const m = meta(n);
+      if (m && (process.env.FAKE_OS_DELETE === 'fail' || (process.env.FAKE_OS_DELETE === 'fail-candidate' && m.provider))) die('delete failed');
+      fs.rmSync(boxDir(n), { recursive: true, force: true });
+    }
     out('Deleted\n');
     return 0;
   }

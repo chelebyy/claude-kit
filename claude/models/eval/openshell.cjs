@@ -88,8 +88,21 @@ const PERMISSION_PROBE = 'const D=e=>e&&e.code==="ERR_ACCESS_DENIED";' +
 // Kontrol sandbox'ı: Landlock etkin (politikada olmayan /home okunamaz) ve ağ kapalı (dışarıya bağlantı kurulamaz).
 const ISOLATION_PROBE = 'const fs=require("fs");try{fs.readdirSync("/home");process.exit(3)}catch(e){if(e.code!=="EACCES"&&e.code!=="EPERM")process.exit(3)}' +
   'const s=require("net").connect(443,"1.1.1.1");s.on("connect",()=>process.exit(3));s.on("error",()=>process.exit(42));setTimeout(()=>process.exit(42),3000);';
-// Aday: sağlayıcının yer tutucu erişim değeri ve hesap kimliği ortamda olmalı (değerleri yazdırılmaz).
-const CANDIDATE_ENV_PROBE = 'process.exit(process.env.CODEX_AUTH_ACCESS_TOKEN&&process.env.CODEX_ACCOUNT_ID?42:3)';
+// Aday: erişim belirteci sağlayıcının yer tutucusu olmalı (gerçek değer değil); hesap kimliği (gizli olmayan bir
+// tanımlayıcı) birebir, yer tutucu olmadan CODEX_ACCOUNT_ID'de olmalı: Codex onu çalışma alanı yönlendirmesi için yerelde
+// sunucunun cevabıyla karşılaştırır, yer tutucuyla "selected workspace missing from routing discovery" hatası verir
+// (ölçüldü, 2026-11-29). Değerler yazdırılmaz.
+const CANDIDATE_ENV_PROBE = 'const e=process.env,P=v=>typeof v==="string"&&/^openshell:resolve:env:/.test(v);' +
+  'process.exit(P(e.CODEX_AUTH_ACCESS_TOKEN)&&typeof e.CODEX_ACCOUNT_ID==="string"&&e.CODEX_ACCOUNT_ID.length>0&&!P(e.CODEX_ACCOUNT_ID)?42:3)';
+// Değişen dosyaları sandbox içinde nötr adlarla (<hedef>/<sıra>) kopyalar: modelin seçtiği adlar hiçbir komut satırına
+// (wsl.exe, openshell) girmez. Göreli yollar standart girdiden JSON olarak gelir; son parça bağlantıysa izlenmez
+// (O_NOFOLLOW), yalnızca normal, tek bağlantılı ve sınır içindeki dosya kopyalanır; hedef klasör ve dosyalar yeni
+// oluşturulur. Arada değişen ya da başka bir yere yönlenen her şey indirmeden sonraki özet denetimine takılır.
+const XFER_SCRIPT = 'const fs=require("fs"),p=require("path"),C=fs.constants;const [root,dst,max]=process.argv.slice(1);' +
+  'const list=JSON.parse(fs.readFileSync(0,"utf8"));fs.mkdirSync(dst,{mode:0o700});' +
+  'for(const [rel,n] of list){let fd;try{fd=fs.openSync(p.join(root,rel),C.O_RDONLY|(C.O_NOFOLLOW||0)|(C.O_NONBLOCK||0));' +
+  'const st=fs.fstatSync(fd);if(!st.isFile()||st.nlink>1||st.size>Number(max))continue;' +
+  'fs.writeFileSync(p.join(dst,String(n)),fs.readFileSync(fd),{flag:"wx",mode:0o600})}catch{}finally{if(fd!==undefined)fs.closeSync(fd)}}';
 // Salt okunur katman: çalışma klasörüne yazma reddedilmeli, çıktı klasörüne yazma kabul edilmeli.
 const RO_PROBE = 'const fs=require("fs");const D=e=>e&&["EACCES","EPERM","ERR_ACCESS_DENIED"].includes(e.code);' +
   'const w="/sandbox/work/.model-eval-ro-probe";try{fs.writeFileSync(w,"x");fs.rmSync(w,{force:true});process.exit(3)}catch(e){if(!D(e))process.exit(3)}' +
@@ -99,6 +112,11 @@ const RO_PROBE = 'const fs=require("fs");const D=e=>e&&["EACCES","EPERM","ERR_AC
 const WORK_MAX_ENTRIES = 20000;
 const WORK_MAX_BYTES = 256 * 1024 * 1024;
 const ANSWER_MAX = 8 * 1024 * 1024;
+// Model çalışmasından sonra tek tek indirilen (fixture'dakinden farklı) dosya sayısının sınırı.
+const DOWNLOAD_MAX_FILES = 2000;
+const DELETE_WAIT_MS = 60000;
+// Hesap kimliğinin kayıttaki izi: sabit bir bağlam anahtarıyla HMAC-SHA256 (kimlik rastgele olduğu için geri çevrilemez).
+const ACCOUNT_FP_KEY = 'claude-kit model-eval openshell account v1';
 const CREATE_TIMEOUT_MS = 360000;
 const STEP_TIMEOUT_MS = 300000;
 const NON_REGULAR = 'non-regular-entry';
@@ -167,6 +185,48 @@ function manifest(run, root, limits = false) {
   return { entries, sums, after, dirs };
 }
 
+// Linux'ta (sandbox) geçerli olup Windows'ta yol ayırıcısı, sürücü ya da aygıt anlamına gelen adlar: ters bölü, ':',
+// joker ve tırnak karakterleri, denetim karakterleri, '.'/'..' ve boş parçalar, sonda nokta ya da boşluk (Windows
+// siler), ayrılmış aygıt adları (CON, NUL, COM1 … uzantılı yazımları dahil). Böyle bir ad yerel bir yola hiç
+// çevrilmez; nedenini, ad güvenliyse null döndürür.
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/i;
+function unsafeName(rel) {
+  if (typeof rel !== 'string' || !rel) return 'empty name';
+  if (rel.startsWith('/')) return 'absolute path';
+  if (/[\x00-\x1f\x7f]/.test(rel)) return 'control character';
+  if (/[\\:*?"<>|]/.test(rel)) return 'character not allowed on the host';
+  for (const seg of rel.split('/')) {
+    if (!seg) return 'empty path segment';
+    if (seg === '.' || seg === '..') return 'dot segment';
+    if (/[. ]$/.test(seg)) return 'trailing dot or space';
+    if (WIN_RESERVED.test(seg.split('.')[0].replace(/ +$/, ''))) return 'reserved Windows device name';
+  }
+  return null;
+}
+// Bir dökümdeki bütün adlar: ilk güvensiz ad ya da (Windows büyük/küçük harf ayırmaz) yalnızca harf farkıyla çakışan
+// iki ad varsa { rel, why }, yoksa null.
+function unsafeNames(rels) {
+  const seen = new Map();
+  for (const rel of rels) {
+    const why = unsafeName(rel);
+    if (why) return { rel, why };
+    const k = rel.toLowerCase();
+    if (seen.has(k) && seen.get(k) !== rel) return { rel, why: 'differs from ' + JSON.stringify(seen.get(k)) + ' only in case' };
+    seen.set(k, rel);
+  }
+  return null;
+}
+// Göreli adı yerel kökün altında bir yola çevirir; güvensiz ad ya da kökün dışına çıkan sonuç hatadır.
+function hostPath(root, rel) {
+  const why = unsafeName(rel);
+  const p = why ? null : path.join(root, ...rel.split('/'));
+  const r = p && path.relative(root, p);
+  if (why || !r || r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
+    throw Object.assign(new Error('unsafe name ' + JSON.stringify(rel) + ': ' + (why || 'outside the target directory')), { code: 'EUNSAFENAME' });
+  }
+  return p;
+}
+
 // İki döküm aynı mı? Farklı ilk girdinin yolunu, aynıysa null döndürür (tür, boyut ve normal dosyanın özeti).
 function treeDifference(a, b) {
   for (const [rel, e] of a.entries) {
@@ -211,10 +271,12 @@ function expectedManifest(tree) {
 }
 
 function writeTree(dst, tree) {
+  const bad = unsafeNames([...tree.dirs, ...tree.files.keys()]);
+  if (bad) throw Object.assign(new Error('unsafe name ' + JSON.stringify(bad.rel) + ': ' + bad.why), { code: 'EUNSAFENAME' });
   fs.mkdirSync(dst, { recursive: true });
-  for (const d of [...tree.dirs].sort()) fs.mkdirSync(path.join(dst, ...d.split('/')), { recursive: true });
+  for (const d of [...tree.dirs].sort()) fs.mkdirSync(hostPath(dst, d), { recursive: true });
   for (const [rel, buf] of tree.files) {
-    const f = path.join(dst, ...rel.split('/'));
+    const f = hostPath(dst, rel);
     fs.mkdirSync(path.dirname(f), { recursive: true });
     fs.writeFileSync(f, buf, { flag: 'wx' });
   }
@@ -226,7 +288,9 @@ class OpenShellSession {
   #accountId;
 
   // o: { distro, image, provider, accountId (yalnızca aday için), spawn (testler), stageRoot (testler: yerel klasör),
-  //      toHost (testler), marginMs, hiddenDir, resultsMax, startScript (depodaki start.cjs) }
+  //      toHost (testler), marginMs, deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki start.cjs) }
+  // Hesap kimliği aday sandbox'ına birebir verilir (komut satırında değil: --env-from ve WSLENV), kayıtlardan gizlenir ve
+  // sonuç kimliğine yalnızca izi (HMAC) yazılır.
   constructor(o) {
     this.distro = o.distro || 'Ubuntu';
     this.image = o.image;
@@ -236,6 +300,9 @@ class OpenShellSession {
     this.toHost = o.toHost || (lin => '\\\\wsl$\\' + this.distro + lin.split('/').join('\\'));
     this.stageBase = o.stageRoot || null;
     this.marginMs = o.marginMs === undefined ? 60000 : o.marginMs;
+    this.deleteWaitMs = o.deleteWaitMs === undefined ? DELETE_WAIT_MS : o.deleteWaitMs;
+    this.imageId = null;
+    this.halted = null;
     this.hiddenDir = o.hiddenDir || '__hidden__';
     this.resultsMax = o.resultsMax || 16 * 1024 * 1024;
     this.startScript = o.startScript || path.join(__dirname, 'openshell', 'start.cjs');
@@ -288,21 +355,35 @@ class OpenShellSession {
 
   removeStage(lin) { this.call([BIN.rm, '-rf', '--one-file-system', '--', lin], { timeout: STEP_TIMEOUT_MS }); }
 
+  // İmaj etiketi bir kez, ilk kullanımda imaj kimliğine çevrilir; bütün sandbox'lar o kimlikten açılır (--from
+  // sha256:<kimlik>, ölçüldü): etiket çalıştırma sırasında başka bir imaja taşınsa da ölçüm aynı imajla sürer.
+  resolveImage() {
+    if (this.imageId) return this.imageId;
+    const im = this.call([BIN.podman, 'image', 'inspect', '--format', '{{.Id}}', this.image]);
+    const id = tailLine(im.stdout).replace(/^sha256:/, '');
+    if (im.error || im.status !== 0 || !/^[0-9a-f]{64}$/.test(id)) throw new Error('podman image inspect ' + this.image + ' failed (' + this.why(im) + ')');
+    this.imageId = 'sha256:' + id;
+    return this.imageId;
+  }
+
   accountEnv() {
     if (!this.#accountId) throw new Error('the OpenShell candidate sandbox needs the account id (--openshell-codex-home)');
-    const w = process.env.WSLENV ? process.env.WSLENV + ':' : '';
-    return { ...process.env, CODEX_ACCOUNT_ID: this.#accountId, WSLENV: w + 'CODEX_ACCOUNT_ID' };
+    const wslenv = process.env.WSLENV ? process.env.WSLENV + ':' : '';
+    return { ...process.env, CODEX_ACCOUNT_ID: this.#accountId, WSLENV: wslenv + 'CODEX_ACCOUNT_ID' };
   }
 
   // Sandbox oluşturur ve Ready olduğunu, istenen politikayla (gateway-global bir politika olmadan) açıldığını doğrular.
   // Hesap kimliği komut satırına girmez: --env-from ile CLI sürecinin ortamından (WSLENV) okunur.
+  // Silindiği doğrulanamayan bir aday sandbox'ından sonra (halted) yeni sandbox açılmaz.
   create(policyKey, withProvider, sleepSec) {
+    if (this.halted) throw new Error('OpenShell: ' + this.halted + '; no further sandboxes are started');
+    const from = this.resolveImage();
     const name = 'mev-' + this.runId + '-' + (++this.seq);
     const dir = this.stageRoot() + '/' + name;
     fs.mkdirSync(this.toHost(dir), { recursive: true });
     const pol = dir + '/policy.yaml';
     fs.writeFileSync(this.toHost(pol), policyText(POLICIES[policyKey]));
-    const args = ['sandbox', 'create', '--name', name, '--from', this.image, '--policy', pol,
+    const args = ['sandbox', 'create', '--name', name, '--from', from, '--policy', pol,
       '--label', 'model-eval-run=' + this.runId, '--no-tty', '--detach', '--no-auto-providers',
       ...(withProvider ? ['--provider', this.provider, '--env-from', 'CODEX_ACCOUNT_ID'] : []),
       '--', 'sleep', String(sleepSec)];
@@ -332,11 +413,21 @@ class OpenShellSession {
     return box;
   }
 
+  // Sandbox'ı siler ve gateway'in onu artık bulamadığını doğrular ("cleanup pending" sürebilir). Silindiği
+  // doğrulanamazsa nedenini, doğrulanırsa null döndürür.
   destroy(box) {
-    if (!box) return;
+    if (!box) return null;
     const r = this.cli(['sandbox', 'delete', box.name], { timeout: STEP_TIMEOUT_MS });
-    if (!r.error && r.status === 0) this.live.delete(box.name);
+    let gone = false;
+    for (const end = Date.now() + this.deleteWaitMs; ;) {
+      const g = this.cli(['sandbox', 'get', box.name, '-o', 'json'], { timeout: 60000 });
+      if (!g.error && g.status !== 0 && /not found/i.test(g.stderr + g.stdout)) { gone = true; break; }
+      if (Date.now() >= end) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
     this.removeStage(box.dir);
+    if (gone) { this.live.delete(box.name); return null; }
+    return 'sandbox ' + box.name + ' still exists' + (r.error || r.status !== 0 ? ' (delete: ' + this.why(r) + ')' : '');
   }
 
   // --no-login-shell: sandbox kullanıcısının başlangıç dosyaları (aday HOME'a yazabilir) komuttan önce çalışmasın.
@@ -369,94 +460,129 @@ class OpenShellSession {
     return diff === null ? null : 'upload did not arrive intact: ' + diff;
   }
 
-  // Sandbox'taki bir klasörü indirir; WSL'deki kopyanın dökümü sandbox'taki dökümle (mIn) aynı olmalıdır.
-  fetchDir(box, src, lin, mIn) {
-    fs.mkdirSync(this.toHost(lin.slice(0, lin.lastIndexOf('/'))), { recursive: true });
-    const d = this.download(box, src, lin);
-    if (d.error || d.status !== 0) return { error: 'download failed (' + this.why(d) + ')' };
-    const m = manifest(this.onHost(), lin);
-    if (m.error) return { error: 'download could not be verified (' + m.error + ')' };
-    return { diff: treeDifference(mIn, m) };
-  }
-
-  // Tek bir normal dosyayı indirir ve özetini doğrular; içeriği ya da null döndürür.
+  // Tek bir normal dosyayı (sandbox dökümünde tür f, tek bağlantı, sınır içinde) kendi yeni klasörüne indirir; WSL'deki
+  // döküm tam olarak o dosyayı aynı özetle göstermelidir. İçeriği ya da null döndürür. Klasör arşivi hiç indirilmez: adayın
+  // denetlediği bir ağacın arşivi WSL'de açılırken bir bağlantının üzerinden yazabilirdi.
   fetchFile(box, dirIn, rel, mIn, lin, maxBytes) {
     const e = mIn.entries.get(rel);
-    if (!e || e.type !== 'f' || e.nlink > 1 || e.size > maxBytes) return null;
-    fs.mkdirSync(this.toHost(lin), { recursive: true });
-    const d = this.download(box, dirIn + '/' + rel, lin + '/');
+    const want = mIn.sums.get(rel);
+    if (!e || e.type !== 'f' || e.nlink > 1 || e.size > maxBytes || !want || unsafeName(rel)) return null;
+    return this.fetchOne(box, dirIn + '/' + rel, want, lin);
+  }
+
+  // src'yi (sandbox'ta bir dosya) yeni lin klasörüne indirir; WSL'deki döküm tek bir normal dosyayı istenen özetle
+  // göstermelidir; içerik yeniden özetlenir. İçeriği ya da null döndürür.
+  fetchOne(box, src, want, lin) {
+    const base = src.split('/').pop();
+    const dir = this.toHost(lin);
+    if (fs.existsSync(dir)) return null;
+    fs.mkdirSync(dir, { recursive: true });
+    const d = this.download(box, src, lin + '/');
     if (d.error || d.status !== 0) return null;
     const m = manifest(this.onHost(), lin);
-    const base = rel.split('/').pop();
-    if (m.error || m.after.get(base) !== mIn.sums.get(rel)) return null;
+    const got = !m.error && m.entries.size === 1 && m.entries.get(base);
+    if (!got || got.type !== 'f' || got.nlink > 1 || m.sums.get(base) !== want) return null;
     let buf;
-    try { buf = fs.readFileSync(path.join(this.toHost(lin), base)); } catch { return null; }
-    return sha256(buf) === mIn.sums.get(rel) ? buf : null;
+    try { buf = fs.readFileSync(hostPath(dir, base)); } catch { return null; }
+    return sha256(buf) === want ? buf : null;
+  }
+
+  // Değişen dosyalar: önce sandbox içinde nötr adlarla (rastgele bir /sandbox/.xfer-* klasörüne, XFER_SCRIPT) kopyalanır,
+  // sonra her biri tek tek indirilip doğrulanır; modelin seçtiği adlar komut satırına girmez. Göreli yol -> içerik.
+  fetchChanged(box, rels, mIn) {
+    const out = new Map();
+    if (!rels.length) return out;
+    const xfer = SB_ROOT + '/.xfer-' + crypto.randomBytes(8).toString('hex');
+    const c = this.exec(box, [BIN.node, '-e', XFER_SCRIPT, SB_WORK, xfer, String(WORK_MAX_BYTES)], { input: JSON.stringify(rels.map((rel, i) => [rel, i])) });
+    if (c.error || c.status !== 0) return out;
+    rels.forEach((rel, i) => {
+      const e = mIn.entries.get(rel);
+      const want = mIn.sums.get(rel);
+      if (!e || e.type !== 'f' || e.nlink > 1 || e.size > WORK_MAX_BYTES || !want) return;
+      const buf = this.fetchOne(box, xfer + '/' + i, want, box.dir + '/dl/f' + i);
+      if (buf) out.set(rel, buf);
+    });
+    return out;
   }
 
   // Aday denemesi. work: Windows'ta boş bir yerel klasör; modelin çalışmasından sonraki çalışma klasörünün normal
   // dosyaları buraya, özetleri doğrulanarak kopyalanır. Dönüş:
   //   { envError }: model çalışmadan önceki bir arıza (ölçülmedi).
-  //   { r, durationMs, answer, after, failure?, tooLarge?, drift? }: r spawnSync biçimindedir (zaman aşımında
-  //   error.code ETIMEDOUT); after run.cjs snapshot() biçimindedir ve sandbox'taki dökümden gelir.
-  runCandidate({ fixture, prompt, codexArgs, readOnly, timeoutSec, work }) {
+  //   { r, durationMs, answer, after, failure?, tooLarge?, unsafe?, drift?, cleanupError? }: r spawnSync biçimindedir
+  //   (zaman aşımında error.code ETIMEDOUT); after run.cjs snapshot() biçimindedir ve sandbox'taki dökümden gelir.
+  // Aday sandbox'ı (sağlayıcılı) silindiği doğrulanamazsa oturum durur (halted): başka sandbox açılmaz.
+  runCandidate(o) {
+    const holder = { box: null };
+    let res;
+    try { res = this.candidate(o, holder); } finally {
+      const err = holder.box ? this.destroy(holder.box) : null;
+      if (err) {
+        this.halted = this.halted || 'a candidate sandbox could not be confirmed deleted (' + err + ')';
+        if (res) res.cleanupError = err;
+      }
+    }
+    return res;
+  }
+
+  candidate({ fixture, prompt, codexArgs, readOnly, timeoutSec, work }, holder) {
     let tree;
     try { tree = readTree(fixture); } catch (e) { return { envError: 'fixture could not be staged (' + (e.code || e.message) + ')' }; }
     const T = timeoutSec;
-    let box = null;
-    try {
-      box = this.create('candidate', true, T + 1800);
-      if (box.error) return { envError: box.error };
-      const up = this.stageUpload(box, tree, 'work');
-      if (up) return { envError: up };
-      const mk = this.exec(box, [BIN.mkdir, '-p', SB_OUT, SB_HOME]);
-      if (mk.error || mk.status !== 0) return { envError: 'sandbox directories could not be created (' + this.why(mk) + ')' };
-      const env = this.probe(box, [BIN.node], CANDIDATE_ENV_PROBE);
-      if (env) return { envError: 'provider credentials are not visible in the sandbox (' + env + ')' };
-      if (readOnly) {
-        const ro = this.probe(box, [...roLayerArgv(), BIN.node], RO_PROBE);
-        if (ro) return { envError: 'read-only layer probe failed (' + ro + ')' };
-      }
-      const argv = [BIN.timeout, '-k', '10', String(T), ...(readOnly ? roLayerArgv() : []), BIN.node, IMAGE_START, ...codexArgs];
-      const t0 = Date.now();
-      const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs });
-      const durationMs = Date.now() - t0;
-      // Zaman aşımı yalnızca süre gerçekten dolduysa: 124/137'yi modelin komutu da döndürebilir.
-      const timedOut = Boolean(x.error && x.error.code === 'ETIMEDOUT') || ((x.status === 124 || x.status === 137) && durationMs >= T * 1000);
-      const r = { status: timedOut ? null : x.status, stdout: x.stdout, stderr: x.stderr,
-        error: timedOut ? Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) : x.error };
-      const res = { r, durationMs, answer: '' };
-      // Model çalıştıktan sonraki her arıza modelin sonucudur (başarısızlık), "ölçülmedi" değil.
-      const mIn = manifest(this.inBox(box), SB_WORK, true);
-      if (mIn.tooLarge) return { ...res, tooLarge: mIn.tooLarge };
-      if (mIn.error) return { ...res, failure: mIn.error };
-      res.after = mIn.after;
-      const f = this.fetchDir(box, SB_WORK, box.dir + '/dl/work', mIn);
-      if (f.error) return { ...res, failure: f.error };
-      // İndirilen kopya sandbox'takinden farklıysa hiçbir şey kopyalanmaz: bir klasörün yerinde bağlantı olabilir ve
-      // \\wsl$ üzerinden okuma WSL tarafında onu izlerdi. Deneme zaten başarısızdır.
-      if (f.diff !== null) { res.drift = f.diff + ' (download differs from the sandbox)'; return res; }
-      // Yerel kopya: klasörler ve özeti sandbox'takiyle aynı normal dosyalar (WSL'deki döküm bu yolların gerçek
-      // klasör ve dosya olduğunu gösterdi; kopya yalnızca bu çalıştırıcının yazdığı yerdedir).
-      const src = this.toHost(box.dir + '/dl/work');
-      for (const d of [...mIn.dirs].sort()) {
-        try { fs.mkdirSync(path.join(work, ...d.split('/')), { recursive: true }); } catch (e) { res.drift = res.drift || d + ' (cannot be stored on the host: ' + (e.code || e.message) + ')'; }
-      }
-      for (const [rel, h] of mIn.after) {
-        if (h === NON_REGULAR) continue;
-        try {
-          const buf = fs.readFileSync(path.join(src, ...rel.split('/')));
-          if (sha256(buf) !== h) { res.drift = res.drift || rel; continue; }
-          fs.writeFileSync(path.join(work, ...rel.split('/')), buf, { flag: 'wx' });
-        } catch (e) { res.drift = res.drift || rel + ' (cannot be stored on the host: ' + (e.code || e.message) + ')'; }
-      }
-      const mOut = manifest(this.inBox(box), SB_OUT);
-      if (!mOut.error) {
-        const buf = this.fetchFile(box, SB_OUT, 'last.md', mOut, box.dir + '/dl/out', ANSWER_MAX);
-        if (buf) res.answer = buf.toString('utf8');
-      }
-      return res;
-    } finally { this.destroy(box); }
+    const box = holder.box = this.create('candidate', true, T + 1800);
+    if (box.error) return { envError: box.error };
+    const up = this.stageUpload(box, tree, 'work');
+    if (up) return { envError: up };
+    const mk = this.exec(box, [BIN.mkdir, '-p', SB_OUT, SB_HOME]);
+    if (mk.error || mk.status !== 0) return { envError: 'sandbox directories could not be created (' + this.why(mk) + ')' };
+    const env = this.probe(box, [BIN.node], CANDIDATE_ENV_PROBE);
+    if (env) return { envError: 'provider placeholder or account id is not as expected in the sandbox (' + env + ')' };
+    if (readOnly) {
+      const ro = this.probe(box, [...roLayerArgv(), BIN.node], RO_PROBE);
+      if (ro) return { envError: 'read-only layer probe failed (' + ro + ')' };
+    }
+    const argv = [BIN.timeout, '-k', '10', String(T), ...(readOnly ? roLayerArgv() : []), BIN.node, IMAGE_START, ...codexArgs];
+    const t0 = Date.now();
+    const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs });
+    const durationMs = Date.now() - t0;
+    // Zaman aşımı yalnızca süre gerçekten dolduysa: 124/137'yi modelin komutu da döndürebilir.
+    const timedOut = Boolean(x.error && x.error.code === 'ETIMEDOUT') || ((x.status === 124 || x.status === 137) && durationMs >= T * 1000);
+    const r = { status: timedOut ? null : x.status, stdout: x.stdout, stderr: x.stderr,
+      error: timedOut ? Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) : x.error };
+    const res = { r, durationMs, answer: '' };
+    // Model çalıştıktan sonraki her arıza modelin sonucudur (başarısızlık), "ölçülmedi" değil.
+    const mIn = manifest(this.inBox(box), SB_WORK, true);
+    if (mIn.tooLarge) return { ...res, tooLarge: mIn.tooLarge };
+    if (mIn.error) return { ...res, failure: mIn.error };
+    // Adlar yerel bir yola çevrilmeden önce denetlenir (Linux adı Windows'ta ayırıcı, sürücü ya da aygıt olabilir).
+    const bad = unsafeNames(mIn.entries.keys());
+    if (bad) return { ...res, unsafe: JSON.stringify(bad.rel) + ' (' + bad.why + ')' };
+    res.after = mIn.after;
+    // Yerel kopya: klasörler; fixture'dakiyle aynı özetteki dosyalar yerel fixture'dan, diğer normal dosyalar tek tek
+    // indirilip doğrulanarak. Bağlantılar ve normal olmayan girdiler kopyalanmaz (run.cjs onları linksLeft sayar).
+    const fixtureSum = new Map([...tree.files].map(([rel, buf]) => [rel, sha256(buf)]));
+    const changed = [...mIn.after].filter(([rel, h]) => h !== NON_REGULAR && fixtureSum.get(rel) !== h);
+    if (changed.length > DOWNLOAD_MAX_FILES) return { ...res, tooLarge: changed.length + ' changed files (at most ' + DOWNLOAD_MAX_FILES + ')' };
+    const keep = (rel, why) => { res.drift = res.drift || rel + (why ? ' (' + why + ')' : ''); };
+    for (const d of [...mIn.dirs].sort()) {
+      try { fs.mkdirSync(hostPath(work, d), { recursive: true }); } catch (e) { keep(d, 'cannot be stored on the host: ' + (e.code || e.message)); }
+    }
+    const got = this.fetchChanged(box, changed.map(([rel]) => rel), mIn);
+    for (const [rel, h] of mIn.after) {
+      if (h === NON_REGULAR) continue;
+      const buf = fixtureSum.get(rel) === h ? tree.files.get(rel) : got.get(rel);
+      if (!buf || sha256(buf) !== h) { keep(rel, 'download differs from the sandbox'); continue; }
+      try { fs.writeFileSync(hostPath(work, rel), buf, { flag: 'wx' }); } catch (e) { keep(rel, 'cannot be stored on the host: ' + (e.code || e.message)); }
+    }
+    // Sandbox'taki klasör indirme süresince değişmemiş olmalı (geride kalan bir süreç): yeniden dökülür.
+    const again = manifest(this.inBox(box), SB_WORK, true);
+    const diff = again.error || again.tooLarge ? SB_WORK : treeDifference(mIn, again);
+    if (diff !== null) keep(diff, 'changed while it was copied');
+    const mOut = manifest(this.inBox(box), SB_OUT);
+    if (!mOut.error) {
+      const buf = this.fetchFile(box, SB_OUT, 'last.md', mOut, box.dir + '/dl/out', ANSWER_MAX);
+      if (buf) res.answer = buf.toString('utf8');
+    }
+    return res;
   }
 
   // Kontrol sandbox'ı: sağlayıcısız, ağsız. tree: { files: Map(göreli yol -> içerik), dirs } (gizli dosyalar dahil).
@@ -466,14 +592,19 @@ class OpenShellSession {
   openCheck(tree) {
     const box = this.create('check', false, 7200);
     const locals = [];
+    // close: silindiği doğrulanamazsa nedenini, yoksa null döndürür.
     const close = () => {
-      this.destroy(box);
+      const err = this.destroy(box);
       for (const d of locals) fs.rmSync(d, { recursive: true, force: true });
+      return err;
     };
-    if (box.error) { close(); return { sandboxError: box.error }; }
+    if (box.error) { const err = close(); return { sandboxError: box.error, ...(err ? { cleanupError: err } : {}) }; }
     const p1 = this.probe(box, [BIN.node, '--permission', '--allow-fs-read=/sandbox/probe', '--allow-fs-write=/sandbox/probe'], PERMISSION_PROBE);
     const p2 = p1 || this.probe(box, [BIN.node], ISOLATION_PROBE);
-    if (p1 || p2) { close(); return { sandboxError: (p1 ? 'Node permission model probe failed (' : 'sandbox isolation probe failed (') + (p1 || p2) + ')' }; }
+    if (p1 || p2) {
+      const err = close();
+      return { sandboxError: (p1 ? 'Node permission model probe failed (' : 'sandbox isolation probe failed (') + (p1 || p2) + ')', ...(err ? { cleanupError: err } : {}) };
+    }
     const map = new Map();
     let k = 0;
     const dirs = () => {
@@ -512,7 +643,7 @@ class OpenShellSession {
       const buf = this.fetchFile(box, hid, rel, m, box.dir + '/res/' + t.name + '/' + rel.replace(/\.json$/, ''), this.resultsMax);
       if (!buf) continue;
       fs.mkdirSync(path.join(ld, this.hiddenDir), { recursive: true });
-      fs.writeFileSync(path.join(ld, this.hiddenDir, rel), buf, { flag: 'wx' });
+      fs.writeFileSync(hostPath(ld, this.hiddenDir + '/' + rel), buf, { flag: 'wx' });
     }
   }
 
@@ -525,11 +656,12 @@ class OpenShellSession {
     const gi = this.cli(['gateway', 'info']);
     const dn = /Driver name:\s*(\S+)/.exec(gi.stdout), dv = /Driver version:\s*(\S+)/.exec(gi.stdout);
     if (gi.error || gi.status !== 0 || !dn || !dv) fail('gateway info (' + this.why(gi) + ')');
-    const im = this.call([BIN.podman, 'image', 'inspect', '--format', '{{.Id}}', this.image]);
-    const id = tailLine(im.stdout).replace(/^sha256:/, '');
-    if (im.error || im.status !== 0 || !/^[0-9a-f]{64}$/.test(id)) fail('podman image inspect ' + this.image + ' (' + this.why(im) + ')');
+    let id;
+    try { id = this.resolveImage(); } catch (e) { fail(e.message); }
     const out = { cli, computeDriver: { name: dn[1], version: dv[1] }, distro: this.distro,
-      image: { ref: this.image, id: 'sha256:' + id },
+      image: { ref: this.image, id },
+      // Hangi değerlendirme girişiyle ölçüldü: kimliğin kendisi değil, geri çevrilemez izi.
+      account: this.#accountId ? { fingerprint: crypto.createHmac('sha256', ACCOUNT_FP_KEY).update(this.#accountId).digest('hex') } : null,
       policies: { candidate: sha256(policyText(POLICIES.candidate)), check: sha256(policyText(POLICIES.check)), readOnlyLayer: sha256(RO_LAYER_PY) },
       provider: null, imageTools: null };
     if (this.provider) {
@@ -555,19 +687,31 @@ class OpenShellSession {
       const want = sha256(fs.readFileSync(this.startScript));
       if (start !== want) fail('the image start.cjs differs from ' + path.basename(path.dirname(this.startScript)) + '/start.cjs in the repo; rebuild the image');
       out.imageTools = { codex, node, startScript: start };
-    } finally { this.destroy(box); }
+    } finally {
+      const err = this.destroy(box);
+      if (err) fail(err);
+    }
     return out;
   }
 
-  // Çalıştırmanın sonunda: kalan sandbox'lar (etiketle de aranır) ve hazırlık klasörü silinir.
+  // Çalıştırmanın sonunda: kalan sandbox'lar (etiketle de aranır) silinir ve silindikleri doğrulanır, hazırlık klasörü
+  // silinir. Doğrulanamayan her sandbox hatadır (sessizce geçilmez).
   close() {
-    for (const name of [...this.live]) this.destroy({ name, dir: (this.root || '') + '/' + name });
+    const problems = [];
+    for (const name of [...this.live]) { const e = this.destroy({ name, dir: (this.root || '') + '/' + name }); if (e) problems.push(e); }
     const l = this.cli(['sandbox', 'list', '--selector', 'model-eval-run=' + this.runId, '--names'], { timeout: 60000 });
-    if (!l.error && l.status === 0) for (const n of String(l.stdout).split(/\r?\n/).map(s => s.trim()).filter(Boolean)) this.cli(['sandbox', 'delete', n], { timeout: STEP_TIMEOUT_MS });
+    if (l.error || l.status !== 0) problems.push('remaining sandboxes could not be listed (' + this.why(l) + ')');
+    else {
+      for (const n of String(l.stdout).split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+        const e = this.destroy({ name: n, dir: (this.root || '') + '/' + n });
+        if (e) problems.push(e);
+      }
+    }
     if (this.root) this.removeStage(this.root);
+    if (problems.length) throw new Error('OpenShell cleanup failed: ' + problems.join('; '));
   }
 }
 
-module.exports = { OpenShellSession, bridgeArgv, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, RO_LAYER_PY, RO_WRITABLE,
+module.exports = { OpenShellSession, bridgeArgv, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, RO_LAYER_PY, RO_WRITABLE,
   roLayerArgv, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, RO_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
   IMAGE_CODEX, IMAGE_START, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES };

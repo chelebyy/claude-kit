@@ -33,8 +33,8 @@ function runOnOpenShell(t, overlay, session) {
   if (overlay) add(overlay, '');
   if (fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
   const res = runModule.openshellRunChecks(session, t, tree);
-  if (res.sandboxError || res.environmentError || res.checkSkipped) {
-    throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped}`);
+  if (res.sandboxError || res.environmentError || res.checkSkipped || res.cleanupError) {
+    throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped || `sandbox cleanup failed (${res.cleanupError})`}`);
   }
   return { passed: res.passed === true, out: JSON.stringify(res), res };
 }
@@ -136,7 +136,10 @@ if (require.main === module) {
         console.log(`ok   ${t.id}${session && d.length ? `  [${d.join('; ')}]` : ''}`);
       } catch (e) { failed++; console.log(`FAIL ${t.id}: ${e.message.split('\n')[0]}`); }
     }
-  } finally { if (session) session.close(); }
+  } finally {
+    // Silindiği doğrulanamayan bir sandbox doğrulamayı başarısız kılar.
+    if (session) try { session.close(); } catch (e) { failed++; console.log(`FAIL cleanup: ${e.message}`); }
+  }
   process.exit(failed ? 1 : 0);
 } else {
   module.exports = { validateTask };
