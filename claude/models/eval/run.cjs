@@ -170,13 +170,14 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks')) {
 // çalışma klasörüne konmuş bir tsserver.js'i çalıştırdı ve çalışma klasöründeki .claude/settings.local.json
 // hook'u çalıştı (model ikisini de Write ile yazabilir); ayar kaynakları kapalıyken ikisi de çalışmadı ve
 // giriş (OAuth) çalışmaya devam etti. Bu modda kullanıcının CLAUDE.md'si de yüklenmez.
+const CLAUDE_ISOLATION = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+  '--setting-sources', '', '--settings', '{"advisorModel":""}'];
 function claudeArgs(a, task) {
   const edits = !task.mustNotModify;
   return ['-p', '--model', a.model, '--effort', a.effort, '--output-format', 'json', '--no-session-persistence',
     '--tools', edits ? 'Read,Edit,Write,Glob,Grep' : 'Read,Glob,Grep',
     '--permission-mode', edits ? 'acceptEdits' : 'manual', '--permission-prompts', 'none',
-    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-    '--setting-sources', '', '--settings', '{"advisorModel":""}'];
+    ...CLAUDE_ISOLATION];
 }
 
 // Windows'ta yalnızca yerel claude.exe kabul edilir: npm'in claude.cmd kısayolu kabuksuz çalıştırılamaz
@@ -767,6 +768,10 @@ function evaluate(a, task, outDir) {
   return result;
 }
 
+// Adayın sandbox'ı ya da kabuğu açılamadı: model hiçbir komut çalıştıramamıştır. Son ikisi gerçek vaka
+// (2026-11-28, Windows): "Failed to create unified exec process: CreateProcessAsUserW failed: 5".
+const SANDBOX_DOWN_RE = /sandbox backend (was |is )?unavailable|shell backend (failed|returned an error)|CreateProcessAsUserW|failed to create unified exec process/i;
+
 // Deneme dosyalarının adı: 1. deneme <görev>.md (eski sonuçlarla aynı), sonrakiler <görev>.run<n>.md.
 const answerStem = task => (task.run > 1 ? `${task.id}.run${task.run}` : task.id);
 
@@ -950,11 +955,18 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // model başarısızdır. Kontrol runner'ın kendi sandbox'ında çalışır, modelinkinde değil.
     const checkFailed = result.checkPassed === false || Boolean(result.checkTimedOut);
     // Yalnızca Codex: Claude modellerine kabuk verilmez, bu ifadeyi taşıyan bir Claude cevabı gerçek bir
-    // sandbox arızası olamaz.
-    if (!isClaude && /sandbox backend (was |is )?unavailable|shell backend (failed|returned an error)/i.test(answer) &&
+    // sandbox arızası olamaz. İfade cevapta ya da codex'in (zaten yakalanan) stderr kaydında aranır; --json
+    // olay akışı (stdout) modelin komut çıktılarını taşıdığı için aranmaz. stderr eşleşmesi tek başına yalnızca
+    // düzeltme görevinde (salt okunur değil) ve model hiçbir dosyayı değiştirmediyse sayılır: tek bir başarısız
+    // kabuk açılışından sonra başka kabukla devam edip işi bitiren modelin gerçek sonucu korunur (2026-11-28,
+    // gpt-6-astra: pwsh CreateProcessAsUserW ile düştü, cmd.exe ile düzeltip geçti).
+    const stderrCounts = !task.mustNotModify && changed.length === 0;
+    const sandboxDownIn = isClaude ? null : SANDBOX_DOWN_RE.test(answer) ? 'final message'
+      : stderrCounts && SANDBOX_DOWN_RE.test(r.stderr) ? 'codex stderr' : null;
+    if (sandboxDownIn &&
         result.readOnlyOk !== false && result.protectedOk !== false && !links.length &&
         !result.timedOut && !result.checkSkipped && (!checkFailed || changed.length === 0)) {
-      result.environmentError = 'Codex sandbox could not start; rerun after fixing the sandbox. Not a model result.';
+      result.environmentError = `Codex sandbox or shell could not start (reported in the ${sandboxDownIn}); rerun after fixing the sandbox. Not a model result.`;
       result.pass = null;
       return result;
     }
@@ -963,9 +975,83 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     return result;
 }
 
+// Çalıştırmanın ortamı (summary.json: environment): çalıştırıcının ve görev setinin commit'i ve kaydedilmemiş
+// değişiklik olup olmadığı, Codex sandbox kipi ve giriş deposu seçenekleri, yalıtım seçenekleri (kullanıcı ayarlarının
+// yok sayıldığı). Aynı sonuç klasörüne yapılan tekrar ancak bunların hepsi aynıysa önceki özete eklenir.
+// Kayıtta yerel yol yoktur (özetin üst alanları redactDeep'ten geçmez).
+const ENV_FIELDS = ['runner', 'taskSet', 'codexWindowsSandbox', 'codexAuthStore', 'isolation'];
+
+// Klasörün git durumu: HEAD commit'i ve klasör altında (exclude altındakiler hariç: sonuç kökü) izlenmeyen ya da
+// değişmiş dosya olup olmadığı. Git yoksa ya da klasör bir depoda değilse { commit: null, dirty: null }.
+// Git ev klasöründen çözülen mutlak yolla, kabuksuz çalışır; depo ayarındaki fsmonitor komutu çalıştırılmaz.
+function gitState(dir, exclude = []) {
+  const none = { commit: null, dirty: null };
+  let git;
+  try { git = (testHooks.gitExe || (() => resolveExe('git')))(); } catch { return none; }
+  const g = args => run(git, ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, ...args], { cwd: os.homedir() });
+  const head = g(['rev-parse', '--verify', 'HEAD^{commit}']);
+  const commit = head.status === 0 && !head.error ? head.stdout.trim() : '';
+  if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return none;
+  const top = g(['rev-parse', '--show-toplevel']);
+  // Porcelain v1 yolları her zaman depo köküne görelidir; -z ile tırnaklanmaz.
+  const st = g(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--', '.']);
+  if (top.status !== 0 || st.status !== 0 || top.error || st.error) return { commit, dirty: null };
+  let root;
+  try { root = fs.realpathSync.native(top.stdout.trim()); } catch { return { commit, dirty: null }; }
+  const norm = s => (IS_WIN ? s.toLowerCase() : s);
+  const skip = [];
+  for (const d of exclude) {
+    let rel;
+    try { rel = path.relative(root, fs.realpathSync.native(d)); } catch { continue; }
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) skip.push(norm(rel.split(path.sep).join('/')));
+  }
+  const changed = st.stdout.split('\0').filter(Boolean).map(e => norm(e.slice(3)))
+    .filter(p => !skip.some(s => p === s || p.startsWith(s + '/')));
+  return { commit, dirty: changed.length > 0 };
+}
+
+// Adaya gerçekten verilen yalıtım seçenekleri (kullanıcı ayarları yok sayılıyor mu) veri olarak.
+function isolationRecord(a) {
+  if (a.provider === 'claude') {
+    const args = [...CLAUDE_ISOLATION];
+    const at = args.indexOf('--setting-sources');
+    return { claudeSettingSources: at < 0 ? null : args[at + 1], claudeStrictMcpConfig: args.includes('--strict-mcp-config'), args };
+  }
+  const args = codexIsolation(a);
+  return { codexIgnoreUserConfig: args.includes('--ignore-user-config'), codexIgnoreRules: args.includes('--ignore-rules'), args };
+}
+
+// Çalıştırıcı: bu klasör (claude/models/eval; çalıştırıcının yüklediği her dosya burada), görev seti: --tasks klasörü.
+// Sonuç kökü ikisinde de sayılmaz: çalıştırıcı oraya yazar (varsayılan sonuç kökü depodadır).
+function runEnvironment(a, tasksRoot, resultsRoot) {
+  return {
+    runner: gitState(ROOT, [resultsRoot]),
+    taskSet: gitState(tasksRoot, [resultsRoot]),
+    codexWindowsSandbox: a.codexWindowsSandbox || null,
+    codexAuthStore: a.codexAuthStore || null,
+    isolation: isolationRecord(a),
+  };
+}
+
+// Anahtar sırasından bağımsız karşılaştırma için.
+const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x)
+  ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x));
+function environmentDiff(old, cur) {
+  const out = [];
+  for (const k of ENV_FIELDS) {
+    const o = old[k], c = cur ? cur[k] : undefined;
+    if (canon(o) === canon(c)) continue;
+    const plain = x => x && typeof x === 'object' && !Array.isArray(x);
+    if (plain(o) && plain(c)) {
+      for (const sub of new Set([...Object.keys(o), ...Object.keys(c)])) if (canon(o[sub]) !== canon(c[sub])) out.push(`${k}.${sub}`);
+    } else out.push(k);
+  }
+  return out;
+}
+
 // Aynı gün aynı model ve eforla yapılmış önceki çalıştırmanın summary.json'undaki görev sonuçlarını
-// döndürür (sonuç klasörü aynıdır). Katman ya da cyber programı farklıysa karıştırmamak için durur.
-function previousResults(outDir, a, taskVersions) {
+// döndürür (sonuç klasörü aynıdır). Katman, cyber programı ya da ortam farklıysa karıştırmamak için durur.
+function previousResults(outDir, a, taskVersions, environment) {
   const f = path.join(outDir, 'summary.json');
   let s;
   try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return []; }
@@ -990,6 +1076,22 @@ function previousResults(outDir, a, taskVersions) {
       if (o && (o.version !== v.version || o.split !== v.split)) {
         throw new Error(`${path.basename(outDir)}/summary.json: ${id} görevinin başka bir sürümüne ait; klasörü taşıyıp yeniden çalıştır`);
       }
+    }
+  }
+  // Ortam: aynı gün farklı bir sandbox kipi, giriş deposu, yalıtım, çalıştırıcı ya da görev seti commit'iyle yapılan
+  // çalıştırmanın ölçülmüş denemeleri atlanmasın, eksikleri eski özete eklenmesin. Ortam bilgisi olmayan (eski) dolu
+  // bir özete ve kaydedilmemiş değişiklik içeren bir ağaçla yapılmış bir özete hiç eklenmez.
+  if (!s.environment || typeof s.environment !== 'object') {
+    if (Array.isArray(s.tasks) && s.tasks.length) {
+      throw new Error(`${path.basename(outDir)}/summary.json ortam bilgisi (environment) olmayan eski bir çalıştırmaya ait; klasörü taşıyıp yeniden çalıştır`);
+    }
+  } else {
+    const diff = environmentDiff(s.environment, environment);
+    if (diff.length) {
+      throw new Error(`${path.basename(outDir)}/summary.json başka bir ortamda yapılmış bir çalıştırmaya ait (farklı: ${diff.join(', ')}); klasörü taşıyıp yeniden çalıştır`);
+    }
+    if ((s.environment.runner && s.environment.runner.dirty === true) || (s.environment.taskSet && s.environment.taskSet.dirty === true)) {
+      throw new Error(`${path.basename(outDir)}/summary.json kaydedilmemiş değişiklik içeren bir çalıştırıcı ya da görev setiyle yapılmış bir çalıştırmaya ait (dirty); klasörü taşıyıp yeniden çalıştır`);
     }
   }
   return Array.isArray(s.tasks) ? s.tasks : [];
@@ -1097,6 +1199,15 @@ function securityRoleProblem(a, tasks, registry) {
   return null;
 }
 
+function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
+  return { model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, date: stamp,
+    repeats: a.repeats, split: a.split || null, environment: environment || null, taskVersions, tasks: results,
+    passed: results.filter(r => r.pass === true).length,
+    notMeasured: results.filter(r => r.pass === null).length,
+    total: summaryTotal(results, tasks, a.repeats),
+    byTask: taskStats(results) };
+}
+
 function main() {
   const a = parseArgs(process.argv.slice(2));
   const tasks = loadTasks(a.task, a.split, a.tasksDir);
@@ -1109,22 +1220,18 @@ function main() {
   const outDir = path.join(resultsRoot, `${stamp}-${a.model}-${a.effort}${a.cyber ? `-${a.cyber}` : ''}${a.split ? `-${a.split}` : ''}`);
   if (!a.dryRun) fs.mkdirSync(outDir, { recursive: true });
   const taskVersions = Object.fromEntries(tasks.map(t => [t.id, { split: t.split || null, version: t.version || null }]));
-  let results = a.dryRun ? [] : previousResults(outDir, a, taskVersions);
+  const environment = a.dryRun ? null : runEnvironment(a, a.tasksDir || path.join(ROOT, 'tasks'), resultsRoot);
+  let results = a.dryRun ? [] : previousResults(outDir, a, taskVersions, environment);
   // Tek görevlik tekrar (--task) öteki görevlerin sonuçlarını korur; onların sürüm bilgisi de korunur.
   if (!a.dryRun) Object.assign(taskVersions, { ...previousTaskVersions(outDir), ...taskVersions });
-  const summarize = () => ({ model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, date: stamp,
-    repeats: a.repeats, split: a.split || null, taskVersions, tasks: results,
-    passed: results.filter(r => r.pass === true).length,
-    notMeasured: results.filter(r => r.pass === null).length,
-    total: summaryTotal(results, tasks, a.repeats),
-    byTask: taskStats(results) });
+  const summarize = () => summaryOf({ a, stamp, taskVersions, results, tasks, environment });
   const todo = a.dryRun ? tasks.flatMap(t => Array.from({ length: a.repeats }, (_, k) => ({ task: t, run: k + 1 }))) : attemptsToRun(results, tasks, a.repeats);
   if (!a.dryRun && !todo.length) console.error('model-eval: bütün denemeler zaten ölçülmüş; yeniden ölçmek için sonuç klasörünü taşı');
   const release = a.dryRun ? () => {} : acquireLock(outDir);
   try {
     // Kilit alındıktan sonra özet yeniden okunur: kilitten önce okunan özet başka bir çalıştırmanın sonucunu
     // kaçırmış olabilir. Buradan sonraki her adım try içindedir: hata verse de kilit bırakılır.
-    if (!a.dryRun) results = previousResults(outDir, a, taskVersions);
+    if (!a.dryRun) results = previousResults(outDir, a, taskVersions, environment);
     const todoLocked = a.dryRun ? todo : attemptsToRun(results, tasks, a.repeats);
     const runInfo = { dir: path.basename(outDir), model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, split: a.split || null, repeats: a.repeats, attempts: todoLocked.length };
     if (!a.dryRun) logRun(path.dirname(outDir), { event: 'start', ...runInfo });
@@ -1155,5 +1262,5 @@ if (require.main === module) {
   try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(1); }
 } else {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
-  module.exports = { codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
+  module.exports = { gitState, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
 }
