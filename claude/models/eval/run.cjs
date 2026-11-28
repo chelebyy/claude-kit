@@ -124,10 +124,12 @@ function snapshot(root) {
   return out;
 }
 
-function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks')) {
+// resultsDirName: görev setinin doğrudan altındaki sonuç kökünün adı (resultsLayout); görev sayılmaz.
+function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDirName = null) {
   const dir = tasksRoot;
+  const isResults = n => resultsDirName !== null && (IS_WIN ? n.toLowerCase() === resultsDirName.toLowerCase() : n === resultsDirName);
   return fs.readdirSync(dir, { withFileTypes: true })
-    .filter(e => e.isDirectory() && (!only || e.name === only))
+    .filter(e => e.isDirectory() && !isResults(e.name) && (!only || e.name === only))
     .map(e => {
       const base = path.join(dir, e.name);
       const task = JSON.parse(fs.readFileSync(path.join(base, 'task.json'), 'utf8'));
@@ -994,23 +996,70 @@ function runnerCommit() {
   return /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ? commit : null;
 }
 
+// Var olmayan son parçalar dahil gerçek yol (ilk var olan üst klasörün gerçek yolu + kalan adlar).
+function realPathLoose(p) {
+  let cur = path.resolve(p);
+  const rest = [];
+  while (!fs.existsSync(cur)) {
+    const up = path.dirname(cur);
+    if (up === cur) break;
+    rest.unshift(path.basename(cur));
+    cur = up;
+  }
+  return path.join(fs.realpathSync.native(cur), ...rest);
+}
+const inside = (parent, child) => { const r = path.relative(parent, child); return r !== '' && !r.startsWith('..') && !path.isAbsolute(r); };
+
+// Sonuç kökünün görev setine göre yeri; görev dosyaları okunmadan önce denetlenir. Görev klasörü, görev setinin
+// doğrudan altındaki her klasördür (loadTasks), sonuç kökünün kendisi hariç; task.json taşıyan bir klasör sonuç kökü olamaz. Sonuç kökü görev setiyle aynıysa,
+// onu içeriyorsa ya da bir görev klasörünün içindeyse durur: çalıştırıcının yazdıkları görev girdisine karışır ya
+// da görev setinin kimliği (treeDigest) bir görev klasörünü atlardı. Görev setinin doğrudan altındaki bir sonuç
+// klasörü kabul edilir; adı döner (görev sayılmaz, özete girmez). Başka yerdeyse null.
+function resultsLayout(tasksRoot, resultsRoot) {
+  const t = fs.realpathSync.native(tasksRoot);
+  const r = realPathLoose(resultsRoot);
+  if (path.relative(t, r) === '') throw new Error('sonuç kökü (--results) görev seti klasörüyle aynı olamaz; görev setinin dışında ya da doğrudan altında (ör. results/) bir klasör ver');
+  if (inside(r, t)) throw new Error('sonuç kökü (--results) görev seti klasörünü içeremez; görev setinin dışında ya da doğrudan altında (ör. results/) bir klasör ver');
+  if (!inside(t, r)) return null;
+  const parts = path.relative(t, r).split(path.sep);
+  // Doğrudan alttaki klasörde task.json varsa (yalnızca varlığına bakılır, okunmaz) o bir görev klasörüdür.
+  let isTask = false;
+  try { fs.lstatSync(path.join(t, parts[0], 'task.json')); isTask = true; } catch {}
+  if (parts.length > 1 || isTask) throw new Error(`sonuç kökü (--results) bir görev klasörünün (${parts[0]}/) içinde olamaz; görev setinin dışında ya da doğrudan altında (ör. results/) bir klasör ver`);
+  return parts[0];
+}
+
 // Klasörün içerik özeti (Node'da, git'siz): sıralı göreli yollar, klasörler ve her normal dosyanın içeriği.
-// exclude altındaki klasörler (sonuç kökü) ve kökteki .git sayılmaz. Dosya ya da klasör olmayan bir girdi
-// (sembolik bağlantı, junction vb.) kimliği belirsiz kılar: çalıştırma durur.
+// Kökteki .git ve exclude'daki sonuç kökü sayılmaz; sonuç kökü yalnızca kökün doğrudan altındaysa dışarıda
+// bırakılır (resultsLayout): bir görev klasörü ya da kökün kendisi hiçbir zaman atlanmaz, bağlantı denetiminden
+// de çıkmaz. Dosya ya da klasör olmayan bir girdi (sembolik bağlantı, junction vb.) kimliği belirsiz kılar:
+// çalıştırma durur.
 function treeDigest(root, exclude = []) {
-  const real = p => { try { return fs.realpathSync.native(p); } catch { return null; } };
   const base = fs.realpathSync.native(root);
-  const skip = exclude.map(real).filter(Boolean);
-  const same = (x, y) => path.relative(x, y) === '';
+  const norm = n => (IS_WIN ? n.toLowerCase() : n);
+  const skipNames = new Set();
+  for (const ex of exclude) {
+    const r = realPathLoose(ex);
+    if (path.relative(base, r) === '') throw new Error('görev seti klasörüyle aynı bir sonuç kökü özetten dışarıda bırakılamaz');
+    if (!inside(base, r)) continue;
+    const parts = path.relative(base, r).split(path.sep);
+    let isTask = false;
+    try { fs.lstatSync(path.join(base, parts[0], 'task.json')); isTask = true; } catch {}
+    if (parts.length > 1 || isTask) throw new Error(`bir görev klasörünün (${parts[0]}/) içindeki sonuç kökü özetten dışarıda bırakılamaz`);
+    skipNames.add(norm(parts[0]));
+  }
   const entries = [];
   (function walk(dir, rel) {
     for (const name of fs.readdirSync(dir)) {
       const abs = path.join(dir, name);
       const r = rel ? `${rel}/${name}` : name;
-      if (!rel && (IS_WIN ? name.toLowerCase() : name) === '.git') continue;
+      if (!rel && (norm(name) === '.git' || skipNames.has(norm(name)))) {
+        // Sonuç kökü de normal bir klasör olmalı; içeriği özete girmez.
+        if (norm(name) !== '.git' && !fs.lstatSync(abs).isDirectory()) throw new Error(`görev seti kimliği hesaplanamadı: ${r} normal bir klasör değil`);
+        continue;
+      }
       const st = fs.lstatSync(abs);
       if (st.isDirectory()) {
-        if (skip.some(s => same(s, abs))) continue;
         entries.push([r, 'dir', abs]);
         walk(abs, r);
       } else if (st.isFile()) {
@@ -1227,17 +1276,20 @@ function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
 
 function main() {
   const a = parseArgs(process.argv.slice(2));
-  const tasks = loadTasks(a.task, a.split, a.tasksDir);
+  const tasksRoot = a.tasksDir || path.join(ROOT, 'tasks');
+  const resultsRoot = a.resultsDir || (a.tasksDir ? path.join(path.dirname(a.tasksDir), 'results') : path.join(ROOT, 'results'));
+  // Sonuç kökünün yeri görev dosyaları okunmadan denetlenir.
+  const resultsDirName = resultsLayout(tasksRoot, resultsRoot);
+  const tasks = loadTasks(a.task, a.split, tasksRoot, resultsDirName);
   if (!tasks.length) throw new Error('görev bulunamadı');
   if (a.provider === 'codex') codexIsolation(a); // ayar seçenekleri eksikse hiçbir deneme başlamadan dur
   const roleIssue = securityRoleProblem(a, tasks, loadRegistry());
   if (roleIssue) throw new Error(roleIssue);
   const stamp = new Date().toISOString().slice(0, 10);
-  const resultsRoot = a.resultsDir || (a.tasksDir ? path.join(path.dirname(a.tasksDir), 'results') : path.join(ROOT, 'results'));
   const outDir = path.join(resultsRoot, `${stamp}-${a.model}-${a.effort}${a.cyber ? `-${a.cyber}` : ''}${a.split ? `-${a.split}` : ''}`);
   if (!a.dryRun) fs.mkdirSync(outDir, { recursive: true });
   const taskVersions = Object.fromEntries(tasks.map(t => [t.id, { split: t.split || null, version: t.version || null }]));
-  const environment = a.dryRun ? null : runEnvironment(a, a.tasksDir || path.join(ROOT, 'tasks'), resultsRoot);
+  const environment = a.dryRun ? null : runEnvironment(a, tasksRoot, resultsRoot);
   let results = a.dryRun ? [] : previousResults(outDir, a, taskVersions, environment);
   // Tek görevlik tekrar (--task) öteki görevlerin sonuçlarını korur; onların sürüm bilgisi de korunur.
   if (!a.dryRun) Object.assign(taskVersions, { ...previousTaskVersions(outDir), ...taskVersions });
@@ -1279,5 +1331,5 @@ if (require.main === module) {
   try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(1); }
 } else {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
-  module.exports = { RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
+  module.exports = { resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
 }

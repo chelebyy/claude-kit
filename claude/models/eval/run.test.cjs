@@ -1447,7 +1447,7 @@ test('ortam kaydı: görev seti klasöründe git çalıştırılmaz; çalıştı
     assert.strictEqual(env.taskSet.digest, runModule.treeDigest(tasksRoot, []));
     // Git bulunamazsa ya da hata verirse commit null olur.
     testHooks.gitRun = () => { throw new Error('git bulunamadı'); };
-    assert.strictEqual(runModule.runEnvironment(args, tasksRoot, tasksRoot).runner.commit, null);
+    assert.strictEqual(runModule.runEnvironment(args, tasksRoot, tasksRoot + '-results').runner.commit, null);
   } finally {
     delete testHooks.gitRun;
     fs.rmSync(tasksRoot, { recursive: true, force: true });
@@ -1475,14 +1475,14 @@ test('çalıştırıcı kimliği: yüklediği kaynak dosyaların özeti; listede
 test('ortam kaydı: yalıtım ve ayar seçenekleri gerçekten verilen argümanlardan okunur ve özete yazılır', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-root-'));
   try {
-    const codex = runModule.runEnvironment({ ...args, codexAuthStore: 'file' }, root, root);
+    const codex = runModule.runEnvironment({ ...args, codexAuthStore: 'file' }, root, root + '-results');
     assert.strictEqual(codex.codexWindowsSandbox, 'unelevated');
     assert.strictEqual(codex.codexAuthStore, 'file');
     assert.strictEqual(codex.isolation.codexIgnoreUserConfig, true);
     assert.strictEqual(codex.isolation.codexIgnoreRules, true);
     assert.deepStrictEqual(codex.isolation.args, runModule.codexIsolation({ ...args, codexAuthStore: 'file' }));
     assert.match(codex.runner.digest, /^[0-9a-f]{64}$/);
-    const claude = runModule.runEnvironment({ model: 'claude-x', provider: 'claude', effort: 'low' }, root, root);
+    const claude = runModule.runEnvironment({ model: 'claude-x', provider: 'claude', effort: 'low' }, root, root + '-results');
     assert.strictEqual(claude.isolation.claudeSettingSources, '');
     assert.strictEqual(claude.isolation.claudeStrictMcpConfig, true);
     const cargs = runModule.claudeArgs({ model: 'claude-x', effort: 'low' }, {});
@@ -1537,4 +1537,82 @@ test('yanlış düzenleme ya da korunan dosya değişikliğiyle gelen kabuk arı
   assert.strictEqual(cheat.protectedOk, false);
   assert.strictEqual(cheat.pass, false);
   assert.ok(!cheat.environmentError);
+});
+
+// --- Sonuç kökünün yeri (2026-11-28, 2. inceleme turu) ---
+
+function layoutSet() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-layout-')));
+  const tasks = path.join(root, 'tasks');
+  fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(tasks, 'fix-pagination'), { recursive: true });
+  return { root, tasks };
+}
+const runCli = (...extra) => require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'run.cjs'),
+  '--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast', '--codex-windows-sandbox', 'unelevated', '--dry-run', ...extra], { encoding: 'utf8' });
+
+test('sonuç kökü görev setiyle aynı, bir görev klasörünün içinde ya da görev setinin üstündeyse görev dosyaları okunmadan durur', () => {
+  const { root, tasks } = layoutSet();
+  try {
+    // Görev dosyası bozuk: okunsaydı JSON hatası verirdi; kontrol ondan önce durmalı.
+    fs.writeFileSync(path.join(tasks, 'fix-pagination', 'task.json'), '{not json');
+    const inTask = path.join(tasks, 'fix-pagination', 'out');
+    const deep = path.join(tasks, 'other', 'results');
+    fs.mkdirSync(inTask); fs.mkdirSync(deep, { recursive: true });
+    for (const [results, re] of [[tasks, /görev seti klasörüyle aynı/], [path.join(tasks, 'fix-pagination'), /görev klasörünün/], [inTask, /görev klasörünün/], [deep, /görev klasörünün/], [root, /görev seti klasörünü içeremez/]]) {
+      const r = runCli('--tasks', tasks, '--results', results);
+      assert.strictEqual(r.status, 1, results + '\n' + r.stdout + r.stderr);
+      assert.match(r.stderr, re, results + '\n' + r.stderr);
+      assert.doesNotMatch(r.stderr, /JSON|Unexpected token|is not valid/, r.stderr);
+    }
+    // Fonksiyon olarak da: aynı kararlar, görev setinin doğrudan altındaki bir sonuç klasörü kabul edilir.
+    assert.throws(() => runModule.resultsLayout(tasks, tasks), /görev seti klasörüyle aynı/);
+    assert.throws(() => runModule.resultsLayout(tasks, path.join(tasks, 'fix-pagination', 'yok', 'daha')), /görev klasörünün/);
+    assert.throws(() => runModule.resultsLayout(tasks, path.join(tasks, 'fix-pagination')), /görev klasörünün/);
+    assert.strictEqual(runModule.resultsLayout(tasks, path.join(tasks, 'results')), 'results');
+    assert.strictEqual(runModule.resultsLayout(tasks, path.join(root, 'results')), null);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('görev setinin doğrudan altındaki sonuç klasörü (tasks/results) görev sayılmaz, özete girmez; devam ettirme kabul edilir', () => {
+  const { root, tasks } = layoutSet();
+  const results = path.join(tasks, 'results');
+  try {
+    fs.mkdirSync(results);
+    const dry = runCli('--tasks', tasks, '--results', results);
+    assert.strictEqual(dry.status, 0, dry.stderr);
+    assert.deepStrictEqual(runModule.loadTasks(undefined, undefined, tasks, 'results').map(t => t.id), ['fix-pagination']);
+    const env1 = runModule.runEnvironment(args, tasks, results);
+    // Çalıştırıcının yazdıkları (çalıştırma klasörü, özet, runs.jsonl) görev setinin kimliğini değiştirmez.
+    const outDir = path.join(results, '2026-11-28-gpt-x-high');
+    fs.mkdirSync(outDir);
+    fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify({ model: 'gpt-x', effort: 'high', tier: 'default', cyberAccessProgram: null, repeats: 1, environment: env1, tasks: [{ id: 'fix-pagination', run: 1, pass: null }] }));
+    fs.writeFileSync(path.join(results, 'runs.jsonl'), '{}\n');
+    const env2 = runModule.runEnvironment(args, tasks, results);
+    assert.strictEqual(env2.taskSet.digest, env1.taskSet.digest);
+    assert.deepStrictEqual(runModule.previousResults(outDir, { model: 'gpt-x', effort: 'high', tier: 'default', repeats: 1 }, undefined, env2).map(r => r.id), ['fix-pagination']);
+    // Özet, sonuç kökünü bir görev klasörünün içinde ya da kökün kendisinde dışarıda bırakmaz.
+    assert.throws(() => runModule.treeDigest(tasks, [tasks]), /görev seti klasörüyle aynı|dışarıda bırakılamaz/);
+    assert.throws(() => runModule.treeDigest(tasks, [path.join(tasks, 'fix-pagination', 'fixture')]), /görev klasörünün|dışarıda bırakılamaz/);
+    assert.throws(() => runModule.treeDigest(tasks, [path.join(tasks, 'fix-pagination')]), /görev klasörünün/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('görev setindeki herhangi bir görevin herhangi bir dosyası değişirse kimlik değişir', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-every-')));
+  const tasks = path.join(root, 'tasks');
+  try {
+    fs.cpSync(tasksDir, tasks, { recursive: true });
+    fs.mkdirSync(path.join(tasks, 'results'));
+    const ex = [path.join(tasks, 'results')];
+    const base = runModule.treeDigest(tasks, ex);
+    const files = fs.readdirSync(tasks, { recursive: true }).map(f => path.join(tasks, f)).filter(f => fs.lstatSync(f).isFile());
+    assert.ok(files.length >= 10, String(files.length));
+    for (const f of files) {
+      const orig = fs.readFileSync(f);
+      fs.writeFileSync(f, Buffer.concat([orig, Buffer.from(' ')]));
+      assert.notStrictEqual(runModule.treeDigest(tasks, ex), base, f);
+      fs.writeFileSync(f, orig);
+    }
+    assert.strictEqual(runModule.treeDigest(tasks, ex), base);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
