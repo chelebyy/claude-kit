@@ -945,22 +945,9 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // Güvenli koda (tuzak satırlar) yapılan file:line atıfları olası yanlış pozitiflerdir. Yalnızca
     // bilgi içindir, geçme kuralına girmez; kararı görevin rubric.md'sine göre yapılan puanlama verir.
     if (task.decoys) result.decoyCitations = decoyCitations(answer, task.decoys);
-    // Sandbox açılamadıysa model hiç çalışamamıştır; bu bir model başarısızlığı sayılmaz.
-    // Bu ifade modelin kendi cevabından okunur; kural ihlali, zaman aşımı ya da kontrol klasörünün
-    // bütünlük denetimine takılma (checkSkipped) varsa sonucu "ölçülmedi"ye çeviremez. Başarısız ya da
-    // süreyi aşan bir kontrol yalnızca model hiçbir dosyayı değiştirmediyse gerçek bir sandbox arızası
-    // sayılır (kontrol özgün kod üzerinde düşmüştür); yanlış bir düzenleme yapıp sandbox'ı bahane eden
-    // model başarısızdır. Kontrol runner'ın kendi sandbox'ında çalışır, modelinkinde değil.
-    const checkFailed = result.checkPassed === false || Boolean(result.checkTimedOut);
-    // Yalnızca Codex: Claude modellerine kabuk verilmez, bu ifadeyi taşıyan bir Claude cevabı gerçek bir
-    // sandbox arızası olamaz.
-    if (!isClaude && /sandbox backend (was |is )?unavailable|shell backend (failed|returned an error)/i.test(answer) &&
-        result.readOnlyOk !== false && result.protectedOk !== false && !links.length &&
-        !result.timedOut && !result.checkSkipped && (!checkFailed || changed.length === 0)) {
-      result.environmentError = 'Codex sandbox could not start; rerun after fixing the sandbox. Not a model result.';
-      result.pass = null;
-      return result;
-    }
+    // Sandbox ya da kabuk arızası modelin cevabından çıkarılmaz: son mesajı, komut çıktısını ve stderr'i aday
+    // yazabilir; metne bakan bir kural, başarısız bir adayın ifadeyi yazıp denemeyi yeniden almasına yol açardı.
+    // Böyle bir arıza görülürse sonuç klasörü taşınır ve set yeni bir sonuç kökünde baştan ölçülür (README).
     result.pass = r.status === 0 && result.readOnlyOk !== false && result.protectedOk !== false &&
       result.checkPassed !== false && !(result.misses && result.misses.length);
     return result;
@@ -1008,7 +995,7 @@ function realPathLoose(p) {
   }
   return path.join(fs.realpathSync.native(cur), ...rest);
 }
-const inside = (parent, child) => { const r = path.relative(parent, child); return r !== '' && !r.startsWith('..') && !path.isAbsolute(r); };
+const inside = (parent, child) => { const r = path.relative(parent, child); return r !== '' && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r); };
 
 // Sonuç kökünün görev setine göre yeri; görev dosyaları okunmadan önce denetlenir. Görev klasörü, görev setinin
 // doğrudan altındaki her klasördür (loadTasks), sonuç kökünün kendisi hariç; task.json taşıyan bir klasör sonuç kökü olamaz. Sonuç kökü görev setiyle aynıysa,
