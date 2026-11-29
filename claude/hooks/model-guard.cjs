@@ -3,6 +3,7 @@
 // Claude Code araç çağrılarıyla kullanılmasını engeller.
 // - Bash / PowerShell: `codex exec`, `codex review`, `claude -p` çağrılarındaki model bayrakları.
 // - Agent: `model` parametresi ve codex:codex-rescue isteğindeki `--model`.
+// - Bash / PowerShell: `agy` (Antigravity) çağrısı, modeli ne olursa olsun.
 // Değerlendirme çalıştırıcısı (node .../eval/run.cjs --model <aday>) bilerek denetlenmez; security
 // rolündeki modelin adıyla birlikte codex de geçen her komut ise tek kalıba uymadıkça engellenir (README).
 // Bu bir emniyet kemeridir: hook çökerse çağrı geçer ve uyarı gösterilir.
@@ -286,6 +287,16 @@ const baseName = w => w.split(/[\\/]/).pop().toLowerCase().replace(/\.(cmd|exe|j
 const CODEX_VALUE_FLAGS = new Set(['-c', '--config', '-m', '--model', '-p', '--profile', '-C', '--cd', '-s', '--sandbox',
   '-a', '--ask-for-approval', '-i', '--image', '--enable', '--disable', '--add-dir', '--local-provider', '--cyber-access-program', '--remote', '--remote-auth-token-env']);
 // Argümanı ayrı bir betik olan kabuklar: bash -c "…", pwsh -Command "…", cmd /c …
+// Antigravity CLI ve uygulaması hiçbir modelle çalıştırılmaz (kullanıcı kararı 2026-11-29). Sözcük düzeyinde
+// arama sıradan biçimleri kaçırdığı için ({agy}, -FilePath:agy, eval "agy", echo '…' | bash, codex'ten sonra
+// gelen agy) ham komut metninde bağımsız bir sözcük olarak geçmesi yeter. Bilinen yanlış alarm: adı tırnak
+// içinde anan komutlar (commit mesajı, rg agy); böyle metin dosyayla verilir (-F, --body-file).
+// PowerShell tipografik tırnakları da tırnaktır.
+const AGY_STRIP = /['"`^$\\{},\u2018\u2019\u201A\u201B\u201C\u201D\u201E]/g;
+const AGY_MSG = 'agy (Antigravity) must not be run with any model (user rule: no Gemini, no agy); a command that only mentions the name must pass that text through a file (-F, --body-file)';
+// cmd /cagy: cmd komutu /c, /k ya da /r'ye (/c'nin eski adı) bitişik de alır. Tırnakla bölünmüş ad (a"g"y)
+// lexer'ın sözcüklerinde aranır. Kabuk genişletmesi ya da kaçış kodlamasıyla yazılan ad bilinen sınırdır (README).
+const AGY_RE = /(?:^|[^A-Za-z0-9_.-]|\/[ckr])(?:agy|antigravity)(?:\.(?:exe|cmd|bat|ps1|com|js))?(?![A-Za-z0-9_.-])/i;
 const NESTED_SHELLS = { bash: 'bash', sh: 'bash', zsh: 'bash', dash: 'bash', pwsh: 'ps', powershell: 'ps', cmd: 'cmd' };
 // PowerShell bayrak öneki: -, --, /, ayrıca uzun tireler (– — ―); pwsh 7.6.9'da denendi.
 const PS_DASH = String.raw`(?:[-–—―]{1,2}|\/)`;
@@ -327,6 +338,8 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   visited.chars += src.length;
   if (visited.chars > SCAN_BUDGET) tooComplex();
   for (const words of lex(src, shell)) {
+    // Bulunca tarama biter: sonraki bir ayrıştırma hatası bu engeli kaybettirmesin.
+    if (words.some(w => AGY_RE.test(unmark(w)))) { const e = new Error('agy'); e.agy = true; throw e; }
     // Kabuk adı komutun neresinde geçerse geçsin aranır (sudo -u root sh -c, if …; then sh -c,
     // xargs -I {} sh -c, find -exec sh -c …). Yanlış alarm zararsızdır: yalnızca betikte onaysız
     // bir codex/claude çağrısı varsa engeller. Her kabuk türünün yalnızca ilk geçişi işlenir;
@@ -708,6 +721,10 @@ function check(input, registry) {
   const issues = [];
   if ((tool === 'Bash' || tool === 'PowerShell') && typeof ti.command === 'string') {
     if (ti.command.includes(REDIR)) return ['the command contains a U+0001 control character and cannot be checked; remove it'];
+    // Ham metin ve tırnak/kaçış karakterleri atılmış hali taranır: a$'g'y, a`g`y (PowerShell), ca^gy (cmd),
+    // a{g,}y gibi statik yazımlar da sayılır. Hemen döner: sonraki denetimler beklenmedik biçimde hata verirse
+    // (main çağrıyı geçirir) bu engel kaybolmasın.
+    if (AGY_RE.test(ti.command) || AGY_RE.test(ti.command.replace(AGY_STRIP, ''))) return [AGY_MSG];
     const tp = securityTemplateProblem(registry, ti.command, null, tool);
     if (tp) return [tp];
     let invs;
@@ -715,6 +732,7 @@ function check(input, registry) {
       invs = invocations(ti.command, tool === 'Bash' ? 'bash' : 'ps');
     } catch (e) {
       if (e && e.tooComplex) return ['the command is too large or too deeply nested to check in time; split or flatten it'];
+      if (e && e.agy) return [AGY_MSG];
       if (!e || !e.tooDeep) throw e;
       return [`the command nests $( ), backticks, parentheses or shell scripts more than ${MAX_DEPTH} levels deep and cannot be checked; flatten it`];
     }
