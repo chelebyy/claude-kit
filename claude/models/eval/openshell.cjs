@@ -109,7 +109,8 @@ const XFER_SCRIPT = 'const fs=require("fs"),p=require("path"),C=fs.constants;con
   'const list=JSON.parse(fs.readFileSync(0,"utf8"));fs.mkdirSync(dst,{mode:0o700});' +
   'for(const [rel,n,max] of list){let fd;try{fd=fs.openSync(p.join(base,rel),C.O_RDONLY|(C.O_NOFOLLOW||0)|(C.O_NONBLOCK||0));' +
   'const st=fs.fstatSync(fd);if(!st.isFile()||st.nlink>1||st.size>max)continue;const t=p.join(dst,String(n));' +
-  'fs.writeFileSync(t,fs.readFileSync(fd),{flag:"wx",mode:0o600});fs.chmodSync(t,0o400)}catch{}finally{if(fd!==undefined)fs.closeSync(fd)}}' +
+  'const b=Buffer.alloc(max+1);let k=0,r;while(k<b.length&&(r=fs.readSync(fd,b,k,b.length-k,null))>0)k+=r;if(k>max)continue;' +
+  'fs.writeFileSync(t,b.subarray(0,k),{flag:"wx",mode:0o600});fs.chmodSync(t,0o400)}catch{}finally{if(fd!==undefined)fs.closeSync(fd)}}' +
   'fs.chmodSync(dst,0o500)';
 // Yazma katmanı: /sandbox köküne yazma (yeni bir girdi) reddedilmeli, /sandbox/out'a kabul edilmeli; /sandbox/work'e
 // salt okunur görevde reddedilmeli, ötekilerde kabul edilmeli (deneme dosyası hemen silinir).
@@ -418,7 +419,9 @@ class OpenShellSession {
       return { ...box, error: 'the sandbox policy differs from the requested policy (is a gateway-global policy active?)' };
     }
     const layers = Object.entries(net && typeof net === 'object' ? net : {});
-    const providerOnly = layers.length > 0 && layers.every(([k, v]) => k.startsWith('_provider_') && v && Array.isArray(v.binaries) &&
+    // Tam olarak bir katman ve o da seçilen sağlayıcının (başka bir _provider_* katmanı başka uç noktalar açabilirdi).
+    const ownLayer = '_provider_' + String(this.provider || '').replace(/-/g, '_');
+    const providerOnly = layers.length === 1 && layers.every(([k, v]) => k === ownLayer && v && Array.isArray(v.binaries) &&
       v.binaries.length > 0 && v.binaries.every(b => b && b.path === IMAGE_CODEX));
     if (withProvider ? !providerOnly : layers.length) return { ...box, error: 'the sandbox has unexpected network rules' };
     return box;
@@ -511,7 +514,8 @@ class OpenShellSession {
     items.forEach((it, i) => {
       const e = m.entries.get(String(i));
       const sum = m.sums.get(String(i));
-      if (!e || e.type !== 'f' || e.nlink > 1 || !sum || (it.want && sum !== it.want)) return;
+      // Boyut kopyada yeniden denetlenir: kaynak, ilk denetimden sonra büyüse de sınırı aşan hiçbir şey inmez.
+      if (!e || e.type !== 'f' || e.nlink > 1 || !(e.size <= it.max) || !sum || (it.want && sum !== it.want)) return;
       out[i] = this.fetchOne(box, xfer + '/' + i, sum, dl + '/' + i);
     });
     return out;
@@ -628,7 +632,7 @@ class OpenShellSession {
       map.set(ld, { sb: SB_ROOT + '/' + name, name });
       return { dir: ld };
     };
-    const runOne = (command, ms, ld) => {
+    const runOne = (command, ms, ld, results) => {
       const t = map.get(ld);
       const [cmd, ...rest] = command.split(' ');
       if (cmd !== 'node') return { sandboxError: 'the OpenShell backend runs only node check commands' };
@@ -638,7 +642,7 @@ class OpenShellSession {
       const elapsed = Date.now() - t0;
       if ((r.error && r.error.code === 'ETIMEDOUT') || ((r.status === 124 || r.status === 137) && elapsed >= ms)) return { passed: false, timedOut: true };
       const passed = !r.error && r.status === 0;
-      if (passed) this.fetchResults(box, t, ld);
+      if (passed) this.fetchResults(box, t, ld, results);
       return { passed };
     };
     return { dirs, runOne, close };
@@ -646,11 +650,15 @@ class OpenShellSession {
 
   // Kontrol sürecinin __hidden__/results*.json dosyalarını (normal dosya, sınır içinde) yerel klasöre getirir.
   // Gelmeyen dosya run.cjs readResultsFile'da "sonuç yok" başarısızlığıdır.
-  fetchResults(box, t, ld) {
+  // Yalnızca o sürecin beklenen dosyası indirilir: aday kodu kontrol sırasında binlerce benzer adlı dosya bıraksa da
+  // aktarma tek dosyadır.
+  fetchResults(box, t, ld, want) {
+    if (typeof want !== 'string' || !/^results(-step\d+)?\.json$/.test(want)) return;
     const hid = t.sb + '/' + this.hiddenDir;
     const m = manifest(this.inBox(box), hid);
     if (m.error) return;
-    const names = [...m.entries.keys()].filter(n => /^results(-step\d+)?\.json$/.test(n) && m.entries.get(n).type === 'f');
+    const e = m.entries.get(want);
+    const names = e && e.type === 'f' ? [want] : [];
     const bufs = this.transfer(box, names.map(n => ({ rel: hid.slice(SB_ROOT.length + 1) + '/' + n, max: this.resultsMax, want: m.sums.get(n) })), box.dir + '/res/' + t.name);
     names.forEach((n, i) => {
       if (!bufs[i]) return;

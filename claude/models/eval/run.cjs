@@ -705,7 +705,8 @@ function readResultsFile(dir, name) {
 // Ana kontrol komutunu ve adımları (check.steps) sırayla çalıştırır. Her süreç kendi temiz klasöründe çalışır
 // (dirs(i): modelin çıktısının anlık görüntüsü ve gizli dosyaların temiz kopyası): bir süreç sonraki bir sürecin
 // dosyalarını, toplayıcısını ya da sonucunu değiştiremez. Her sürecin sonucu kendi klasöründen, süreç biter bitmez okunur.
-// dirs(i) => { dir } | { skip: neden } | { env: neden }; runOne(command, timeoutMs, dir) => { passed, timedOut, sandboxError }.
+// dirs(i) => { dir } | { skip: neden } | { env: neden }; runOne(command, timeoutMs, dir, results) => { passed, timedOut, sandboxError }
+// (results: o sürecin beklenen sonuç dosyasının adı; OpenShell yalnızca onu indirir).
 function runChecks(task, dirs, runOne) {
   const out = { passed: false };
   const steps = Array.isArray(task.check.steps) ? task.check.steps : [];
@@ -716,7 +717,7 @@ function runChecks(task, dirs, runOne) {
     const d = dirs(data.length);
     if (d.env) return { environmentError: d.env };
     if (d.skip) return { checkSkipped: d.skip };
-    const c = runOne(p.command, p.timeoutMs, d.dir);
+    const c = runOne(p.command, p.timeoutMs, d.dir, p.results);
     if (c.sandboxError) return { sandboxError: c.sandboxError };
     if (!c.passed) {
       if (c.timedOut) { out.timedOut = true; if (p.step !== undefined) out.stepTimedOut = p.step; }
@@ -798,7 +799,7 @@ function openshellRunChecks(session, task, tree) {
   if (chk.sandboxError) return { sandboxError: chk.sandboxError, ...(chk.cleanupError ? { cleanupError: chk.cleanupError } : {}) };
   let c, err = null;
   try {
-    c = runChecks(task, chk.dirs, (command, ms, dir) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir));
+    c = runChecks(task, chk.dirs, (command, ms, dir, results) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir, results));
   } finally { err = chk.close(); }
   return err ? { ...c, cleanupError: err } : c;
 }
@@ -1076,6 +1077,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       const cliName = isClaude ? 'claude -p' : 'codex exec';
       const claudeErr = isClaude && claudeOut && claudeOut.is_error ? ' (is_error)' : '';
       result.environmentError = `${cliName} ${how}${claudeErr} without a final message; not a model result. See ${stem}.stderr.txt and rerun.`;
+      // noFinalMessage: aynı denemede ikincisi model başarısızlığıdır (main; aday kendi sürecini öldürüp ölçülmemeyi seçemesin).
+      result.noFinalMessage = true;
       result.pass = null;
       return result;
     }
@@ -1443,6 +1446,19 @@ function priorTimeouts(prev) {
   const one = r => (r.timedOut ? 1 : 0) + (Array.isArray(r.timeoutRetries) ? r.timeoutRetries.length : 0);
   return one(prev) + (Array.isArray(prev.previousAttempts) ? prev.previousAttempts.reduce((s, p) => s + one(p), 0) : 0);
 }
+// Son mesajsız çıkış kuralı: model çalıştıktan sonra son mesaj yazılmadan biten deneme (API ya da oturum hatası) ilk
+// seferde "ölçülmedi"dir; aynı denemenin önceki bir çalıştırması da öyle bittiyse ikincisi model başarısızlığıdır.
+// Aday kendi codex sürecini öldürerek ölçülmüş bir denemeyi sınırsızca "ölçülmedi"ye çeviremesin (zaman aşımı kuralının eşi).
+function priorNoFinalMessage(prev) {
+  if (!prev) return 0;
+  const one = r => (r && r.noFinalMessage ? 1 : 0);
+  return one(prev) + (Array.isArray(prev.previousAttempts) ? prev.previousAttempts.reduce((s, p) => s + one(p), 0) : 0);
+}
+function noFinalMessageRule(r, prev) {
+  if (r.pass !== null || !r.noFinalMessage || priorNoFinalMessage(prev) < 1) return r;
+  const { environmentError, ...rest } = r;
+  return { ...rest, pass: false, noFinalMessageTwice: true, error: environmentError };
+}
 function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
   const first = runOnce();
   if (!first.timedOut || isRuleViolation(first)) return first;
@@ -1547,7 +1563,7 @@ function mainRun(a) {
         }
       };
       const prev = results.find(x => x.id === t.id && (x.run || 1) === k);
-      const r = a.dryRun ? evaluate(a, task, outDir) : withTimeoutRetry(() => evaluate(a, task, outDir), keepFirst, priorTimeouts(prev));
+      const r = a.dryRun ? evaluate(a, task, outDir) : noFinalMessageRule(withTimeoutRetry(() => evaluate(a, task, outDir), keepFirst, priorTimeouts(prev)), prev);
       results = mergeResult(results, a.dryRun ? r : a.openshell ? deepStrings(redactDeep(r), t => a.openshell.redactAnswer(t)) : redactDeep(r));
       // Her denemeden sonra yaz: sonraki bir deneme çökerse harcanan kotanın sonucu kaybolmasın.
       if (!a.dryRun) fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(summarize(), null, 2) + '\n');
@@ -1567,5 +1583,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
+    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
 }

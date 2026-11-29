@@ -1888,6 +1888,9 @@ test('OpenShell: sandbox açılamazsa, istenen politikayla açılmazsa ya da kon
   const n = runOs('fix', 'fix-pagination', { FAKE_OS_NET: 'extra' });
   assert.strictEqual(n.r.pass, null);
   assert.match(n.r.environmentError, /unexpected network rules/);
+  const p = runOs('fix', 'fix-pagination', { FAKE_OS_NET: 'other-provider' });
+  assert.strictEqual(p.r.pass, null);
+  assert.match(p.r.environmentError, /unexpected network rules/);
   const i = runOs('fix', 'fix-pagination', { FAKE_OS_ISOLATION: 'broken' });
   assert.strictEqual(i.r.pass, null);
   assert.match(i.r.environmentError, /Check sandbox could not start \(sandbox isolation probe failed/);
@@ -2229,4 +2232,56 @@ test('OpenShell: silme yalnızca o sandbox\'a özgü yoklukla doğrulanır; baş
     assert.strictEqual(ok.session.destroy(box), null);
     ok.session.close();
   } finally { ok.cleanup(); }
+});
+
+test('OpenShell: kontrol yalnızca beklenen sonuç dosyasını indirir; benzer adlı sahte dosyalar aktarılmaz', () => {
+  const decoys = "const fs = require('fs'), path = require('path');\nfor (let i = 10; i < 60; i++) fs.writeFileSync(path.join(__dirname, 'results-step' + i + '.json'), '1');\nfs.writeFileSync(path.join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n";
+  const t = stepTask(decoys, 5000);
+  try {
+    const a = runOs('fix', t);
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    const xfers = x => x.entries.filter(e => e.download && /\/\.xfer-/.test(e.file || '')).length;
+    const base = stepTask("require('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 5000);
+    try {
+      const b0 = runOs('fix', base);
+      assert.strictEqual(b0.r.checkPassed, true, JSON.stringify(b0.r));
+      assert.strictEqual(xfers(a), xfers(b0), 'sahte sonuç dosyaları indirilmemeli');
+    } finally {
+      fs.rmSync(base.base, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('son mesajsız çıkış: aynı denemede ikincisi model başarısızlığıdır', () => {
+  const r = { id: 't', run: 1, pass: null, noFinalMessage: true, environmentError: 'codex exec exited 1 without a final message' };
+  assert.strictEqual(runModule.noFinalMessageRule(r, undefined), r);
+  assert.strictEqual(runModule.noFinalMessageRule(r, { id: 't', run: 1, pass: null }), r);
+  const prev = { id: 't', run: 1, pass: null, noFinalMessage: true };
+  const two = runModule.noFinalMessageRule(r, prev);
+  assert.strictEqual(two.pass, false);
+  assert.strictEqual(two.noFinalMessageTwice, true);
+  assert.ok(!('environmentError' in two));
+  assert.strictEqual(runModule.priorNoFinalMessage({ id: 't', pass: null, previousAttempts: [{ noFinalMessage: true }] }), 1);
+  // Model çalışmadan önceki arızalar (noFinalMessage yok) sayılmaz.
+  const env = { id: 't', run: 1, pass: null, environmentError: 'sandbox create failed' };
+  assert.strictEqual(runModule.noFinalMessageRule(env, prev), env);
+});
+
+test('OpenShell aktarma betiği sınırdan büyük içeriği kopyalamaz (okuma sınırlı)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-xfer-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'small'), 'abc');
+    fs.writeFileSync(path.join(dir, 'big'), 'x'.repeat(11));
+    const dst = path.join(dir, 'out');
+    const r = require('child_process').spawnSync(process.execPath, ['-e', osb.XFER_SCRIPT, dir, dst], { input: JSON.stringify([['small', 0, 10], ['big', 1, 10]]) });
+    assert.strictEqual(r.status, 0, String(r.stderr));
+    assert.strictEqual(fs.readFileSync(path.join(dst, '0'), 'utf8'), 'abc');
+    assert.ok(!fs.existsSync(path.join(dst, '1')));
+    assert.ok(/Buffer\.alloc\(max\+1\)/.test(osb.XFER_SCRIPT) && !/readFileSync\(fd\)/.test(osb.XFER_SCRIPT));
+  } finally {
+    try { fs.chmodSync(path.join(dir, 'out'), 0o700); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

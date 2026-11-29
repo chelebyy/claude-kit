@@ -189,6 +189,8 @@ function sandbox(a) {
     const net = {};
     if (m.provider) net['_provider_' + m.provider.replace(/-/g, '_')] = { name: '_provider_' + m.provider, binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'chatgpt.com', port: 443, protocol: 'rest' }] };
     if (process.env.FAKE_OS_NET === 'extra') net.other = { name: 'other', binaries: [{ path: '/usr/bin/curl' }], endpoints: [{ host: 'example.com', port: 443 }] };
+    // FAKE_OS_NET=other-provider: aynı codex ikilisi için başka bir sağlayıcının katmanı.
+    if (process.env.FAKE_OS_NET === 'other-provider' && m.provider) net._provider_other = { name: '_provider_other', binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'example.com', port: 443, protocol: 'rest' }] };
     out(JSON.stringify({ name: m.name, phase: 'Ready', policy: Object.keys(net).length ? { ...m.policy, network_policies: net } : m.policy, policy_source: m.policy_source }));
     return 0;
   }
