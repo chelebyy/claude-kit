@@ -40,7 +40,7 @@ function taskStats(results) {
 // puanına düşseydi, notları seçerek eksik bırakmak sonucu değiştirebilirdi.
 // Çalıştırıcının kesin başarısızlıkları: kör not bunları düzeltemez (puan 0).
 const hardFail = r => r.readOnlyOk === false || r.protectedOk === false || r.linksLeft === true ||
-  r.checkTimedOut === true || Boolean(r.checkSkipped) || r.timedOutTwice === true;
+  r.checkTimedOut === true || Boolean(r.checkSkipped) || r.timedOutTwice === true || r.noFinalMessageTwice === true || r.workDirFailed === true;
 
 // graded: kör puanlanan (rubrik maddeli) görevlerin kimlikleri. Verildiyse yalnızca bu görevlerde not aranır; öteki
 // görevler (gizli kontrollü düzeltmeler) geçti/kaldı ile puanlanır.

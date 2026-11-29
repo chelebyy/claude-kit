@@ -1,0 +1,23 @@
+# Model-eval sandbox image for the OpenShell backend (claude-kit). The toolset is a test condition: change it only
+# with a new image tag (the image ID is part of every OpenShell results folder's identity). Build with build-image.sh,
+# which downloads and verifies Node and the Codex vendor tree into the build context.
+# Base image pinned by digest (ubuntu:24.04 as of 2026-11-28).
+FROM docker.io/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates libatomic1 git python3 xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+# Node (node.tar.xz in the build context, verified by build-image.sh against nodejs.org SHASUMS256 and a pinned hash)
+COPY node.tar.xz /tmp/node.tar.xz
+RUN mkdir -p /usr/local/node && tar -xJf /tmp/node.tar.xz -C /usr/local/node --strip-components=1 && rm /tmp/node.tar.xz \
+    && ln -s /usr/local/node/bin/node /usr/local/bin/node && ln -s /usr/local/node/bin/npm /usr/local/bin/npm && ln -s /usr/local/node/bin/npx /usr/local/bin/npx \
+    && node --version
+# OpenShell does not apply the image PATH, so tools must be on the default PATH (/usr/local/bin).
+# Codex linux-x64 vendor tree from the npm package @openai/codex@<version>-linux-x64 (bin/codex, bin/codex-code-mode-host,
+# codex-path/rg, codex-resources/bwrap). The provider trusts the codex binary by path; /usr/local is read-only for the
+# sandbox user, so the candidate cannot replace it.
+COPY codex/ /usr/local/lib/codex/
+COPY start.cjs /usr/local/lib/codex/start.cjs
+RUN chmod -R a+rX,go-w /usr/local/lib/codex && /usr/local/lib/codex/bin/codex --version
+ENV PATH=/usr/local/lib/codex/codex-path:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+USER ubuntu

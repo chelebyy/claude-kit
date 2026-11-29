@@ -293,7 +293,7 @@ test('onay: doğrulanmamış kör notlar engeldir', () => {
 });
 
 test('kesin başarısızlıklar (kontrol zaman aşımı, kontrol klasörü denetimi, iki zaman aşımı, kural ihlali) kör notla düzeltilemez: puan 0', () => {
-  for (const v of [{ checkTimedOut: true }, { checkSkipped: 'x' }, { timedOutTwice: true }, { readOnlyOk: false }, { protectedOk: false }, { linksLeft: true }]) {
+  for (const v of [{ checkTimedOut: true }, { checkSkipped: 'x' }, { timedOutTwice: true }, { noFinalMessageTwice: true }, { workDirFailed: true }, { readOnlyOk: false }, { protectedOk: false }, { linksLeft: true }]) {
     assert.strictEqual(scoreOf({ id: 'a', run: 1, pass: false, ...v }, { 'a#1': { score: 1, max: 1 } }), 0, JSON.stringify(v));
   }
 });
