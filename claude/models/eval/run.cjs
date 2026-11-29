@@ -1079,6 +1079,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       result.environmentError = `${cliName} ${how}${claudeErr} without a final message; not a model result. See ${stem}.stderr.txt and rerun.`;
       // noFinalMessage: aynı denemede ikincisi model başarısızlığıdır (main; aday kendi sürecini öldürüp ölçülmemeyi seçemesin).
       result.noFinalMessage = true;
+      // Kontrol hiç çalışmadı: ikinci kez olursa (noFinalMessageRule) yalnızca yama kör puanlanmasın.
+      if (task.check) { result.checkPassed = false; result.checkNotRun = 'no final message'; }
       result.pass = null;
       return result;
     }
