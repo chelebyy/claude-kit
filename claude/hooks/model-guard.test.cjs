@@ -927,7 +927,7 @@ test('agy (Antigravity) her biçimde engellenir', () => {
   for (const c of ['& agy chat', 'Start-Process agy -ArgumentList chat', 'pwsh -Command "agy chat"',
     'Start-Process -WorkingDirectory C:\\All_Project\\claude-setup\\codex agy', 'if ($false) { codex --version } else { agy chat }',
     'if ($true) {agy chat}', '&{agy}', 'Start-Process -FilePath:agy', 'iex "agy chat"',
-    "Write-Output 'agy --model X -p hi' | Invoke-Expression", 'cmd /cagy', "& a'g'y chat", '& a`g`y chat', 'cmd /ca^gy']) denied(ps(c), /agy/);
+    "Write-Output 'agy --model X -p hi' | Invoke-Expression", 'cmd /cagy', "& a'g'y chat", '& a`g`y chat', 'cmd /ca^gy', '& a\u2018g\u2019y chat', '& a\u201Cg\u201Dy chat']) denied(ps(c), /agy/);
   // Bilinen yanlış alarm: adı anan metin de engellenir.
   denied(bash('git commit -m "rules: block agy"'), /agy/);
   denied(bash('rg -n agy BACKLOG.md'), /agy/);

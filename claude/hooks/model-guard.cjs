@@ -291,7 +291,8 @@ const CODEX_VALUE_FLAGS = new Set(['-c', '--config', '-m', '--model', '-p', '--p
 // arama sıradan biçimleri kaçırdığı için ({agy}, -FilePath:agy, eval "agy", echo '…' | bash, codex'ten sonra
 // gelen agy) ham komut metninde bağımsız bir sözcük olarak geçmesi yeter. Bilinen yanlış alarm: adı tırnak
 // içinde anan komutlar (commit mesajı, rg agy); böyle metin dosyayla verilir (-F, --body-file).
-const AGY_STRIP = /['"`^$\\{},]/g;
+// PowerShell tipografik tırnakları da tırnaktır.
+const AGY_STRIP = /['"`^$\\{},\u2018\u2019\u201A\u201B\u201C\u201D\u201E]/g;
 const AGY_MSG = 'agy (Antigravity) must not be run with any model (user rule: no Gemini, no agy); a command that only mentions the name must pass that text through a file (-F, --body-file)';
 // cmd /cagy: cmd komutu /c, /k ya da /r'ye (/c'nin eski adı) bitişik de alır. Tırnakla bölünmüş ad (a"g"y)
 // lexer'ın sözcüklerinde aranır. Kabuk genişletmesi ya da kaçış kodlamasıyla yazılan ad bilinen sınırdır (README).
