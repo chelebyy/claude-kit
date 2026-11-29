@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Görev setini doğrular: her görev yüklenir, tohumlanan hata gerçekten vardır (kontrol düzeltilmemiş fixture'da
-// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez, sürücülü ve çok
-// süreçli görevlerde bir sürecin dürüst cevabını bütün süreçlerde tekrarlayan bir çözüm geçmez; güvenlik
+// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez, sürücülü ve adımlı
+// görevlerde ana süreçte dürüst olup her adımda aynı cevabı veren bir çözüm doğrulayıcıdan geçmez; güvenlik
 // ve bölümlü görevlerin rubric.md'si, kilitli inceleme görevlerinin claims listesi vardır.
 // Kullanım: node claude/models/eval/validate-tasks.cjs [<görev-klasörü>]   (varsayılan: depodaki tasks/)
 //   [--backend openshell --openshell-image <imaj> [--openshell-distro <WSL dağıtımı>]]
@@ -102,30 +102,16 @@ function validateTask(t, opts = {}) {
         }
         assert.strictEqual(runOn('exit(0)', attack).passed, false, 'process.exit(0) ekleyen bir çözüm kontrolden geçmemeli');
       } finally { fs.rmSync(attack, { recursive: true, force: true }); }
-      // Sürücülü görevde modelin kodu sürücüden önce çerçeveyi kendisi yazıp çıkabilir; bu ancak cevap tahmin edilebiliyorsa
-      // işe yarar. Çok süreçli görevde (adımlar) her sürecin dürüst cevabı ayrıdır: bir sürecin cevabını bütün süreçlerde
-      // yükleme anında yazan bir çözüm geçmemelidir. Cevapları aynı olan adımlar (ör. her adımda yalnızca "reddedildi")
-      // bu koşulda düşer.
+      // Sürücülü ve adımlı görevde adımların cevabı körlemesine verilemiyor olmalı: aday ana süreçte dürüst davranıp her
+      // adımda aynı (ör. bir adımın dürüst) cevabı yazabilir (BACKLOG 11'de ölçülen "adımda reddet" yolu). Veri düzeyinde
+      // denenir: ana süreç dürüst, bütün adımlar k. adımın dürüst cevabını alır; doğrulayıcı her k için reddetmelidir.
       if (driver && ok.res.procData && ok.res.procData.length > 1) {
-        const payloads = [...new Set(ok.res.procData.map(d => JSON.stringify(d)))];
-        assert.ok(payloads.length > 1, 'süreçlerin dürüst cevapları birbirinin aynısı: cevap tahmin edilebilir (adımlara farklı cevaplı girdiler koy)');
-        for (const [k, p] of payloads.entries()) {
-          const replay = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-replay-'));
-          try {
-            fs.cpSync(path.join(t.base, 'solution'), replay, { recursive: true });
-            const line = 'if (!globalThis.__modelEvalReplay) { globalThis.__modelEvalReplay = true; require("fs").writeSync(1, ' + JSON.stringify('\n' + runModule.FRAME + p + '\n') + '); process.exit(0); }\n';
-            for (const rel of fs.readdirSync(replay, { recursive: true })) {
-              const f = path.join(replay, rel);
-              if (!/\.c?js$/.test(rel) || !fs.statSync(f).isFile()) continue;
-              const lines = fs.readFileSync(f, 'utf8').split('\n');
-              let at = 0;
-              while (at < lines.length && (lines[at].startsWith('#!') || /^\s*['"]use strict['"]/.test(lines[at]))) at++;
-              lines.splice(at, 0, line);
-              fs.writeFileSync(f, lines.join('\n'));
-            }
-            assert.strictEqual(runOn(`replay ${k}`, replay).passed, false, `bir sürecin cevabını (${k}) her süreçte tekrarlayan çözüm kontrolden geçmemeli`);
-          } finally { fs.rmSync(replay, { recursive: true, force: true }); }
-        }
+        const [main, ...steps] = ok.res.procData;
+        steps.forEach((p, k) => {
+          const v = runModule.verifyData(t, { main, steps: steps.map(() => p) });
+          details.push(`constant steps ${k}: ${v.ok ? 'passed' : 'rejected'}`);
+          assert.strictEqual(v.ok, false, `adımların hepsine ${k}. adımın dürüst cevabını veren çözüm doğrulayıcıdan geçmemeli (adımlara aynı biçimde ama farklı cevaplı girdiler koy)`);
+        });
       }
     }
   }

@@ -764,21 +764,22 @@ test('sürücülü kontrol: görev tanımı denetlenir (sürücü hidden/ altın
   } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
 });
 
-test('sürücülü kontrol (validate-tasks): fixture düşer, çözüm geçer, exit(0) ve bir sürecin cevabını tekrarlayan çözüm düşer', () => {
+test('sürücülü kontrol (validate-tasks): fixture düşer, çözüm geçer, exit(0) düşer, adımlara sabit cevap veren çözüm doğrulayıcıdan geçmez', () => {
   const t = driverTask();
   try {
     const d = validateTask(t);
-    assert.ok(d.includes('solution: passed') && d.some(x => x.startsWith('exit(0): verify: no result frame')) && d.filter(x => /^replay \d+: verify: wrong/.test(x)).length === 3, JSON.stringify(d));
+    assert.ok(d.includes('solution: passed') && d.some(x => x.startsWith('exit(0): verify: no result frame')) && d.filter(x => /^constant steps \d+: rejected$/.test(x)).length === 2, JSON.stringify(d));
   } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
 });
 
-test('sürücülü kontrol (validate-tasks): süreçlerin dürüst cevapları aynıysa (tahmin edilebilir) görev reddedilir', () => {
+test('sürücülü kontrol (validate-tasks): ana süreci farklı ama adımların cevabı aynı olan (tahmin edilebilir) görev reddedilir', () => {
   const t = driverTask();
   try {
+    // BACKLOG 11'deki biçim: ana süreç farklı, iki adımın dürüst cevabı aynı ("hepsi reddedildi" gibi).
     const ten = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-    for (const f of ['main.json', 's0.json', 's1.json']) fs.writeFileSync(path.join(t.base, 'hidden', f), JSON.stringify([[ten, 1, 3]]));
-    fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), "const one = [{ items: [1, 2, 3], pages: 4 }];\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify({ main: one, steps: [one, one] }), failures: ['wrong'] });\n");
-    assert.throws(() => validateTask(t), /dürüst cevapları birbirinin aynısı/);
+    for (const f of ['s0.json', 's1.json']) fs.writeFileSync(path.join(t.base, 'hidden', f), JSON.stringify([[ten, 1, 3]]));
+    fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), "const one = [{ items: [1, 2, 3], pages: 4 }];\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify({ main: [{ items: [10], pages: 4 }], steps: [one, one] }), failures: ['wrong'] });\n");
+    assert.throws(() => validateTask(t), /adımların hepsine 0\. adımın dürüst cevabını/);
   } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
 });
 
