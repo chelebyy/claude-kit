@@ -1042,14 +1042,17 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
           checkSkipped: `work dir has a name the host cannot store safely: ${redact(osRun.unsafe)}` };
       }
       if (osRun.tooLarge || osRun.failure) {
-        return { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, pass: false,
+        // workDirFailed: kesin başarısızlık (stats hardFail); kontrol çalışmadı, kör not yalnızca cevabı puanlamasın.
+        return { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, pass: false, workDirFailed: true,
+          ...(task.check ? { checkPassed: false, checkNotRun: 'work dir not available after the model run' } : {}),
           error: osRun.tooLarge ? `work dir too large after the model run (${osRun.tooLarge})` : `work dir unreadable after the model run (${redact(osRun.failure)})` };
       }
       files = diffSnapshots(before, osRun.after, false);
     } else {
       try { files = changedFiles(before, work, isClaude); } catch (e) {
         // Model çalışmasından sonra okunamayan bir girdi: sonuç "ölçülmedi" değil başarısızlıktır.
-        return { id: task.id, kind: task.kind, exitStatus: r.status, durationMs, pass: false,
+        return { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, pass: false, workDirFailed: true,
+          ...(task.check ? { checkPassed: false, checkNotRun: 'work dir not available after the model run' } : {}),
           error: `work dir unreadable after the model run (${e.code || e.message})` };
       }
     }

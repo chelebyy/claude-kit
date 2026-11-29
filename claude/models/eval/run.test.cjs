@@ -2285,3 +2285,25 @@ test('OpenShell aktarma betiği sınırdan büyük içeriği kopyalamaz (okuma s
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('OpenShell: model çalıştıktan sonra çalışma klasörü alınamazsa kesin başarısızlıktır ve kontrol çalışmadı sayılır', () => {
+  const env = osEnv();
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    for (const bad of [{ tooLarge: '2001 changed files (at most 2000)' }, { failure: 'manifest failed' }]) {
+      const s = env.session;
+      const orig = Object.getPrototypeOf(s).runCandidate;
+      s.runCandidate = o => ({ ...orig.call(s, o), ...bad });
+      let r;
+      try { r = withEnv({ FAKE_MODE: 'fix' }, () => evaluate(osArgs(s), load('fix-pagination'), outDir)); } finally { delete s.runCandidate; }
+      assert.strictEqual(r.pass, false, JSON.stringify(r));
+      assert.strictEqual(r.workDirFailed, true);
+      assert.strictEqual(r.checkPassed, false);
+      assert.match(r.checkNotRun, /work dir not available/);
+      assert.strictEqual(r.run, 1);
+    }
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    env.cleanup();
+  }
+});
