@@ -897,3 +897,43 @@ test('security sözleşmesinde uzun boşluk ve satır sonlu -c değeri zaman aş
   secDenied(bash('codex exec -m gpt-0-"sec" -c "windows.sandbox=unelevated' + ' '.repeat(250000) + '\n" --cyber-access-program prog_blue -s read-only -'));
   assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms sürdü`);
 });
+
+test('agy (Antigravity) her biçimde engellenir', () => {
+  for (const c of ['agy', 'agy --model gemini-3-pro "fix the bug"', 'agy --model claude-opus-5-5 -p hi', 'antigravity .',
+    'C:/Users/x/AppData/Local/Programs/Antigravity/bin/agy.cmd chat', 'sudo agy chat', 'git status && agy chat',
+    'echo hi | xargs agy', 'bash -c "agy chat"', 'cmd /c agy.exe chat', 'AGY.EXE chat',
+    // İnceleme bulguları (2026-11-29): codex/claude sözcüğünden sonra, eval, metin aracı borusu, yönlendirme.
+    'find claude -name x -exec agy {} \\;', 'find . -maxdepth 0 -exec codex --version \\; -exec agy chat \\;',
+    'sudo -u claude agy', 'env -C codex agy chat', 'claude mcp add ag -- agy mcp', 'codex mcp add ag -- agy mcp',
+    'eval "agy chat"', "echo 'agy --model X -p hi' | bash", '>/tmp/cat agy',
+    // 2. tur: /c'ye bitişik komut, tırnak ya da kaçışla bölünmüş ad.
+    'cmd /cagy.exe', 'cmd /Cagy chat', 'cmd /kagy', 'a"g"y chat', "a'g'y chat", 'ag\\y chat', 'bash -c \'a"g"y\'',
+    // Tam yeniden inceleme öncesi: ANSI-C/yerel tırnak, cmd kaçışı, ayraç.
+    "a$'g'y chat", 'a$"g"y chat', 'cmd /ca^gy chat', 'cmd /c a^gy', 'a{g,}y chat',
+    'cmd /ragy']) denied(bash(c), /agy/);
+  // Genişletme hook'u çökertmez ya da yavaşlatmaz; sonraki codex denetimi de çalışır.
+  const t0 = Date.now();
+  allowed(bash('echo {9007199254740992..9007199254740992}'));
+  denied(bash('echo {' + '9'.repeat(309) + '..' + '9'.repeat(309) + '}; codex exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  allowed(bash('echo ' + '{1..1024} '.repeat(20000)));
+  assert.ok(Date.now() - t0 < 2000, 'genişletme denetimi hızlı bitmeli');
+  // Miras alınan özellik adları (constructor, toString) kabuk sanılıp hook'u çökertmez.
+  denied(ps("& C:\\tools\\a'g'y.exe; node -e 'constructor' --help"), /agy/);
+  denied(bash('node -e constructor --help; codex exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  allowed(bash('node -e toString --help'));
+  allowed(bash('cp src/{a,b}.js dist/'));
+  allowed(bash('echo {1..5}'));
+  allowed(bash('mkdir -p out/{logs,tmp}'));
+  for (const c of ['& agy chat', 'Start-Process agy -ArgumentList chat', 'pwsh -Command "agy chat"',
+    'Start-Process -WorkingDirectory C:\\All_Project\\claude-setup\\codex agy', 'if ($false) { codex --version } else { agy chat }',
+    'if ($true) {agy chat}', '&{agy}', 'Start-Process -FilePath:agy', 'iex "agy chat"',
+    "Write-Output 'agy --model X -p hi' | Invoke-Expression", 'cmd /cagy', "& a'g'y chat", '& a`g`y chat', 'cmd /ca^gy', '& a\u2018g\u2019y chat', '& a\u201Cg\u201Dy chat']) denied(ps(c), /agy/);
+  // Bilinen yanlış alarm: adı anan metin de engellenir.
+  denied(bash('git commit -m "rules: block agy"'), /agy/);
+  denied(bash('rg -n agy BACKLOG.md'), /agy/);
+  // Adı başka bir sözcüğün parçası olanlar geçer.
+  allowed(bash('ls agy-notes'));
+  allowed(bash('git log --grep=strategy'));
+  allowed(bash('cat legacy.txt'));
+  allowed(bash('git commit -F C:/tmp/msg.txt'));
+});
