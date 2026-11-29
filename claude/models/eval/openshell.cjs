@@ -622,10 +622,11 @@ class OpenShellSession {
       return { sandboxError: (p1 ? 'Node permission model probe failed (' : 'sandbox isolation probe failed (') + (p1 || p2) + ')', ...(err ? { cleanupError: err } : {}) };
     }
     const map = new Map();
-    let k = 0;
     // overlay: o sürecin ağacı (sürücülü görevde files girdisi konmuş kopya); verilmezse ortak ağaç.
+    // Süreç klasörünün adı rastgeledir: sıralı bir ad (c0 ana kontrol, c1… adımlar) modelin koduna hangi süreçte
+    // çalıştığını söylerdi (sürücülü kontrolde süreçler birbirinden ayırt edilemez olmalı; run.cjs driverScript).
     const dirs = (i, overlay) => {
-      const name = 'c' + (k++);
+      const name = 'c' + crypto.randomBytes(8).toString('hex');
       const problem = this.stageUpload(box, overlay || tree, name);
       if (problem) return { skip: 'check dir not usable: ' + problem };
       const ld = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-oscheck-'));

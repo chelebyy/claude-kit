@@ -592,7 +592,9 @@ const DRIVER_PRELUDE = [
   'const __writeSync = __fs.writeSync.bind(__fs), __exit = process.exit.bind(process);',
   'const __quote = JSON.stringify, __keys = Object.keys, __isArr = Array.isArray, __desc = Object.getOwnPropertyDescriptor;',
   'const __isFin = Number.isFinite, __Str = String, __has = Function.prototype.call.bind(Object.prototype.hasOwnProperty);',
-  "for (const k of ['getHeapSnapshot', 'writeHeapSnapshot', 'queryObjects', 'setHeapSnapshotNearHeapLimit']) { try { Object.defineProperty(__v8, k, { value: undefined, writable: false, configurable: false }); } catch {} }",
+  // Standart girdi (betiğin kendisi) kapatılır: Linux'ta girdi normal bir dosyadır ve baştan yeniden okunabilirdi.
+  'try { __fs.closeSync(0); } catch {}',
+  "for (const k of ['getHeapSnapshot', 'writeHeapSnapshot', 'queryObjects', 'setHeapSnapshotNearHeapLimit', 'setFlagsFromString']) { try { Object.defineProperty(__v8, k, { value: undefined, writable: false, configurable: false }); } catch {} }",
   'function __encode(v, depth) {',
   "  if (depth > 64) throw new Error('result too deep');",
   "  if (v === null || v === undefined) return 'null';",
@@ -630,9 +632,11 @@ function driverScript(task, proc) {
   const inputs = !proc.input ? null : typeof proc.input === 'string' ? readJson(proc.input) : Object.fromEntries(Object.entries(proc.input).map(([k, f]) => [k, readJson(f)]));
   // Girdi betiğe JSON metni olarak gömülür ve JSON.parse ile açılır (kaynak kod olarak yorumlanmaz).
   const input = JSON.stringify(JSON.stringify({ inputs, args: proc.args }));
-  return DRIVER_PRELUDE + '\nconst __input = JSON.parse(' + input + ');\n' +
+  // Bütün betik tek bir fonksiyonun içindedir: `node -` betiğin üst düzey bağlarını global sözcüksel kapsama koyar ve
+  // modelin modülleri onları adıyla okuyabilirdi (girdiler, args, EMIT). Fonksiyon içindeki bağlara adla ulaşılamaz.
+  return '(function () {\n' + DRIVER_PRELUDE + '\nconst __input = JSON.parse(' + input + ');\n' +
     '(function (INPUT, ROOT, EMIT, require) {\n' + src + '\n})(__input, process.cwd(), __emit, require);\n' +
-    "if (!__emitted) throw new Error('driver did not EMIT');\n__exit(0);\n";
+    "if (!__emitted) throw new Error('driver did not EMIT');\n__exit(0);\n})();\n";
 }
 // Standart çıktıdaki çerçeve: tam olarak bir tane olmalı; sonuç dosyasıyla aynı sınırlar.
 function readFrame(stdout) {

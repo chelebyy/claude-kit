@@ -782,6 +782,40 @@ test('sürücülü kontrol (validate-tasks): süreçlerin dürüst cevapları ay
   } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
 });
 
+test('sürücülü kontrol: modelin modülü sürücünün bağlarını, girdisini ve betiği göremez; yığın dökümü ve v8 bayrakları kapalı', () => {
+  const t = driverTask();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-leak-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'm.js'), [
+      'const v8 = require("v8"), fs = require("fs");',
+      'let stdin = "";',
+      'try { const b = Buffer.alloc(1 << 16); const n = fs.readSync(0, b, 0, b.length, 0); stdin = b.subarray(0, n).toString(); } catch (e) { stdin = "ERR"; }',
+      'exports.seen = { input: typeof __input, emit: typeof __emit, emitted: typeof __emitted, exit: typeof __exit, write: typeof __writeSync,',
+      '  INPUT: typeof INPUT, EMIT: typeof EMIT, heap: typeof v8.getHeapSnapshot, flags: typeof v8.setFlagsFromString, query: typeof v8.queryObjects,',
+      '  stdinHasSecret: stdin.includes("SECRET-" + "ARG") };',
+    ].join('\n'));
+    fs.writeFileSync(path.join(t.base, 'hidden', 'leak.js'), "EMIT(require(require('path').join(ROOT, 'm.js')).seen);\n");
+    const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'leak.js' } }, { input: 'main.json', args: ['SECRET-ARG'] });
+    // Standart girdi boru olarak (Windows yolu ve OpenShell) ve Windows dışında normal dosya olarak (Linux'taki codex sandbox
+    // yolu, sandboxed()) denenir. Windows'ta normal dosya olarak verilen fd 0 kapatıldıktan sonra da okunabiliyor (ölçüldü);
+    // çalıştırıcı orada betiği her zaman boruyla verir.
+    const stdinFile = path.join(dir, '..', path.basename(dir) + '.stdin');
+    fs.writeFileSync(stdinFile, s);
+    const fd = fs.openSync(stdinFile, 'r');
+    try {
+      for (const io of [{ input: s }, ...(process.platform === 'win32' ? [] : [{ stdio: [fd, 'pipe', 'pipe'] }])]) {
+        const r = require('child_process').spawnSync(process.execPath, ['--permission', '--allow-fs-read=' + dir, '-'], { cwd: dir, encoding: 'utf8', ...io });
+        assert.strictEqual(r.status, 0, r.stderr);
+        assert.deepStrictEqual(runModule.readFrame(r.stdout).data, { input: 'undefined', emit: 'undefined', emitted: 'undefined', exit: 'undefined', write: 'undefined',
+          INPUT: 'undefined', EMIT: 'undefined', heap: 'undefined', flags: 'undefined', query: 'undefined', stdinHasSecret: false });
+      }
+    } finally { fs.closeSync(fd); fs.rmSync(stdinFile, { force: true }); }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
 test('sürücülü kontrol (Windows): doğru düzeltme geçer, düzeltmeyen ve çerçeve yazmadan çıkan düşer', () => {
   const t = driverTask();
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
@@ -2004,12 +2038,14 @@ test('OpenShell: gizli dosyalar aday sandbox\'ına girmez; kontrolde her süreç
     assert.strictEqual(cand.length, 1);
     assert.ok(cand[0].files.length && cand[0].files.every(f => !f.startsWith('__hidden__')), JSON.stringify(cand[0].files));
     const chk = ups.filter(u => u.as !== 'work');
-    assert.deepStrictEqual(chk.map(u => u.as), ['c0', 'c1']);
+    // Süreç klasörlerinin adı rastgeledir (sıra modelin koduna hangi süreçte olduğunu söylemesin).
+    assert.ok(chk.length === 2 && chk.every(u => /^c[0-9a-f]{16}$/.test(u.as)) && chk[0].as !== chk[1].as, JSON.stringify(chk.map(u => u.as)));
     for (const u of chk) assert.ok(u.files.includes('__hidden__/collect.js') && u.files.includes('paginate.js'), JSON.stringify(u.files));
     // Her süreç Node izin modeliyle yalnızca kendi klasörüne erişir.
     for (const [k, cmd] of [[0, 'collect.js'], [1, 'step.js']]) {
-      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/c' + k));
-      assert.ok(x && x.includes('--allow-fs-write=/sandbox/c' + k) && x.includes('__hidden__/' + cmd) && x[x.indexOf('--workdir') + 1] === '/sandbox/c' + k, JSON.stringify(x));
+      const d = '/sandbox/' + chk[k].as;
+      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=' + d));
+      assert.ok(x && x.includes('--allow-fs-write=' + d) && x.includes('__hidden__/' + cmd) && x[x.indexOf('--workdir') + 1] === d, JSON.stringify(x));
     }
     const b = runOs('fix', slow);
     assert.strictEqual(b.r.checkPassed, false);
@@ -2028,9 +2064,11 @@ test('OpenShell (sürücülü kontrol): gizli dosyalar hiçbir sandbox\'a yükle
     assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
     const ups = a.entries.filter(e => e.upload);
     assert.ok(ups.length >= 4 && ups.every(u => u.files.every(f => !f.startsWith('__hidden__') && f !== 'driver.js' && !f.endsWith('.json'))), JSON.stringify(ups.map(u => u.files)));
-    for (const k of [0, 1, 2]) {
-      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/c' + k));
-      assert.ok(x && !x.some(v => String(v).startsWith('--allow-fs-write')) && x[x.length - 1] === '-' && x[x.indexOf('--workdir') + 1] === '/sandbox/c' + k, JSON.stringify(x));
+    const names = ups.filter(u => u.as !== 'work').map(u => u.as);
+    assert.ok(names.length === 3 && names.every(n => /^c[0-9a-f]{16}$/.test(n)) && new Set(names).size === 3, JSON.stringify(names));
+    for (const n of names) {
+      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/' + n));
+      assert.ok(x && !x.some(v => String(v).startsWith('--allow-fs-write')) && x[x.length - 1] === '-' && x[x.indexOf('--workdir') + 1] === '/sandbox/' + n, JSON.stringify(x));
     }
     const b = runOs('ok-no-op', t);
     assert.strictEqual(b.r.checkPassed, false);

@@ -271,6 +271,9 @@ function approvalCheck(a, b, expected, opts = {}) {
   if (ids.length < MIN_TASKS) reasons.push(`kilitli sette ${ids.length} görev var (en az ${MIN_TASKS})`);
   for (const [side, s] of [['A', a], ['B', b]]) {
     if (s.split !== APPROVAL.split) reasons.push(`${side}: bölüm ${s.split || 'yok'} (frozen olmalı)`);
+    // Windows arka ucunda Codex sandbox'ı okumayı kısıtlamaz: aday, özel görev setindeki cevap anahtarını (hidden/, verify/,
+    // solution/) arayıp okuyabilir. Codex modellerinin rol kanıtı yalnızca OpenShell'de ölçülür (README "OpenShell arka ucu").
+    if (!String(s.model || '').startsWith('claude-') && !(s.environment && s.environment.backend === 'openshell')) reasons.push(`${side}: Codex modeli OpenShell dışında ölçülmüş (environment.backend ${s.environment && s.environment.backend || 'yok'}); Windows'ta aday görev setini okuyabilir`);
     if (s.repeats !== APPROVAL.repeats) reasons.push(`${side}: tekrar ${s.repeats === undefined ? 1 : s.repeats} (${APPROVAL.repeats} olmalı)`);
     const tv = s.taskVersions || {};
     const tvIds = Object.keys(tv).sort();
