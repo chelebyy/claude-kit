@@ -289,7 +289,8 @@ function codexArgs(a, task, dir, lastMsgFile) {
 // OpenShell arka ucunda aday: codex imajdaki start.cjs ile (yer tutucu giriş dosyası, HOME/CODEX_HOME /sandbox/.home)
 // sandbox içinde çalışır. OpenShell CLONE_NEWUSER'ı her zaman engellediği için Codex'in kendi sandbox'ı (bwrap) açılamaz:
 // --dangerously-bypass-approvals-and-sandbox verilir, yalıtımı OpenShell sağlar (okuma, ağ: yalnızca codex ikilisi ve
-// sağlayıcının uç noktaları); salt okunur görevlerde yazma ayrıca bir Landlock katmanıyla kapatılır (openshell.cjs).
+// sağlayıcının uç noktaları); aday ayrıca her görevde bir Landlock yazma katmanının altında çalışır (openshell.cjs: /sandbox
+// kökü kapalı, salt okunur görevde /sandbox/work de).
 // Kullanıcı ayarları zaten yoktur (CODEX_HOME boş); Windows'taki yalıtım bayrakları yine verilir.
 const OPENSHELL_CODEX_ISOLATION = ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins',
   '-c', 'shell_environment_policy.inherit="core"'];

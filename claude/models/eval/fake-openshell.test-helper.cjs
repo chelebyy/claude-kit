@@ -24,6 +24,12 @@ if (process.env.FAKE_OS_LOG) {
 const note = o => { if (process.env.FAKE_OS_LOG) fs.appendFileSync(process.env.FAKE_OS_LOG, JSON.stringify(o) + '\n'); };
 const out = s => process.stdout.write(s);
 const die = (msg, code = 1) => { process.stderr.write('Error: ' + msg + '\n'); process.exit(code); };
+// Gerçek gateway'in biçimi (openshell 0.1.10).
+const NOT_FOUND = '  × code: \'Some requested entity was not found\', message: "sandbox not found"';
+const deletedLog = () => path.join(ROOT, 'deleted.json');
+const deletedNames = () => { try { return JSON.parse(fs.readFileSync(deletedLog(), 'utf8')); } catch { return []; } };
+// 0500 aktarma klasörleri (Linux'ta) silinebilsin diye önce bütün klasörler yazılabilir yapılır.
+const rmBox = d => { if (!fs.existsSync(d)) return; (function w(x) { try { fs.chmodSync(x, 0o700); } catch {} for (const e of fs.readdirSync(x, { withFileTypes: true })) if (e.isDirectory()) w(path.join(x, e.name)); })(d); fs.rmSync(d, { recursive: true, force: true }); };
 const boxDir = n => path.join(ROOT, 'boxes', n);
 const meta = n => { try { return JSON.parse(fs.readFileSync(path.join(boxDir(n), 'meta.json'), 'utf8')); } catch { return null; } };
 const flag = (a, f) => { const i = a.indexOf(f); return i < 0 ? undefined : a[i + 1]; };
@@ -91,10 +97,14 @@ function resolve(a, name, env) {
     return { ...resolve(a.slice(k + 3), name, env), timeoutMs: secs * 1000 };
   }
   if (prog === 'python3') {
-    if (a[3] !== osb.RO_LAYER_PY) return { builtin: () => 125 };
+    if (a[3] !== osb.WRITE_LAYER_PY) return { builtin: () => 125 };
     const sep = a.indexOf('--');
     const inner = resolve(a.slice(sep + 1), name, env);
     if (process.env.FAKE_OS_LAYER === 'broken' || !inner.cmd) return inner;
+    // Node izin modelinde sembolik bağlantı oluşturulamaz; gerçek katman /sandbox/work içinde buna izin verir. Bu yüzden
+    // okuma-yazma görevinde aday (sahte codex) katmansız çalışır; katmanın /sandbox kökünü kapattığı deneme betiğiyle
+    // (aşağıdaki izin modeli) ve gerçek sandbox'taki bütünleşik denemeyle sınanır.
+    if (a.slice(4, sep).includes(osb.SB_WORK) && inner.args[0] === FAKE_CODEX) return inner;
     // Katmanın taklidi: Node izin modeliyle yalnızca izinli yollara yazma (okuma serbest).
     const writable = a.slice(4, sep).filter(p => p !== '/dev/null').map(p => map('--allow-fs-write=' + p));
     return { ...inner, args: ['--permission', '--allow-fs-read=*', ...writable, ...inner.args] };
@@ -172,7 +182,9 @@ function sandbox(a) {
   }
   if (sub === 'get') {
     const m = meta(a[1]);
-    if (!m) die('sandbox not found');
+    // FAKE_OS_GET=generic: silinmesi istenmiş bir sandbox için "not found" geçen ama o sandbox'a özgü olmayan bir hata.
+    if (process.env.FAKE_OS_GET === 'generic' && m && m.deleteRequested) die('  × code: \'Some requested entity was not found\', message: "gateway route not found"');
+    if (!m) die(NOT_FOUND);
     // Etkin politika: sağlayıcı varsa onun ağ katmanı eklenir (gerçek gateway gibi). FAKE_OS_NET=extra: fazladan bir kural.
     const net = {};
     if (m.provider) net['_provider_' + m.provider.replace(/-/g, '_')] = { name: '_provider_' + m.provider, binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'chatgpt.com', port: 443, protocol: 'rest' }] };
@@ -206,10 +218,13 @@ function sandbox(a) {
       if (process.env.FAKE_OS_DOWNLOAD === 'symlink') { fs.mkdirSync(path.join(dest, 'tgt'), { recursive: true }); fs.symlinkSync(path.join(dest, 'tgt'), path.join(dest, 'lnk'), 'junction'); }
     } else {
       fs.mkdirSync(dest, { recursive: true });
-      // Çalışma klasöründen gelen dosyalar (doğrudan ya da nötr adlı aktarma klasöründen).
-      const fromWork = /^\/sandbox\/(work\/|\.xfer-)/.test(src);
+      // Bozma taklitleri yalnızca aktarma klasöründen gelen dosyalara uygulanır (çalıştırıcı başka yerden indirmez).
+      const fromWork = /^\/sandbox\/\.xfer-/.test(src);
       const out = path.join(dest, path.basename(s));
       note({ download: name, file: src });
+      // FAKE_OS_DOWNLOAD_ESCAPE=1: adayın yazabildiği bir yoldan indirme, arşivi açarken hedefin dışına yazar (bir bağlantı
+      // üzerinden yazmanın taklidi). Testler böyle bir yan etkinin hiç oluşmadığını denetler.
+      if (process.env.FAKE_OS_DOWNLOAD_ESCAPE === '1' && /^\/sandbox\/(work|out|c\d+)\//.test(src)) fs.writeFileSync(path.join(ROOT, 'ESCAPED-' + path.basename(s)), 'x');
       if (fromWork && process.env.FAKE_OS_DOWNLOAD === 'dir') fs.mkdirSync(out);
       // Arşivden sabit bağlantı olarak çıkan bir dosya (içerik aynı, ama WSL'de başka bir yola bağlı).
       else if (fromWork && process.env.FAKE_OS_DOWNLOAD === 'hardlink') fs.linkSync(s, out);
@@ -240,16 +255,23 @@ function sandbox(a) {
   if (sub === 'delete') {
     for (const n of a.slice(1)) {
       const m = meta(n);
-      if (m && (process.env.FAKE_OS_DELETE === 'fail' || (process.env.FAKE_OS_DELETE === 'fail-candidate' && m.provider))) die('delete failed');
-      fs.rmSync(boxDir(n), { recursive: true, force: true });
+      if (m && (process.env.FAKE_OS_DELETE === 'fail' || (process.env.FAKE_OS_DELETE === 'fail-candidate' && m.provider))) {
+        fs.writeFileSync(path.join(boxDir(n), 'meta.json'), JSON.stringify({ ...m, deleteRequested: true }));
+        die('delete failed');
+      }
+      rmBox(boxDir(n));
+      fs.writeFileSync(deletedLog(), JSON.stringify([...deletedNames(), n]));
     }
     out('Deleted\n');
     return 0;
   }
   if (sub === 'list') {
     const sel = flag(a, '--selector');
+    if (process.env.FAKE_OS_LIST === 'fail') die('list failed');
     const dir = path.join(ROOT, 'boxes');
-    const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter(n => { const m = meta(n); return m && m.label === sel; }) : [];
+    const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter(n => { const m = meta(n); return m && (sel === undefined || m.label === sel); }) : [];
+    // FAKE_OS_LIST=stale: silinmiş adlar listede kalır (doğrulanamayan silme).
+    if (process.env.FAKE_OS_LIST === 'stale' && sel === undefined) names.push(...deletedNames());
     out(names.map(n => n + '\n').join(''));
     return 0;
   }

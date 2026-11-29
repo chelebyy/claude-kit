@@ -34,19 +34,23 @@ const basePolicy = () => ({ version: 1,
 const POLICIES = { candidate: basePolicy(), check: basePolicy() };
 const policyText = p => JSON.stringify(p, null, 2) + '\n';
 
-// Salt okunur görevler için ikinci bir Landlock katmanı. OpenShell'in yükleme aracı (tar) da sandbox politikasıyla
-// çalışır ve dosya sistemi politikası canlı (durdurulmuş dahil) bir sandbox'ta daraltılamaz (ölçüldü, 2026-11-28):
-// /sandbox/work salt okunur olsaydı fixture yüklenemezdi. Bu yüzden aday, çalışma klasörü yüklendikten sonra bu
-// katmanın altında başlar: katman yazma türü hakları ele alır ve yalnızca aşağıdaki yollara izin verir; okuma ve
-// çalıştırma dış politikaya kalır. Katman kaldırılamaz ve alt süreçlere geçer (no_new_privs + landlock_restrict_self).
-const RO_WRITABLE = ['/tmp', '/dev/null', SB_HOME, SB_OUT];
-const RO_LAYER_PY = [
+// Aday her görevde ikinci bir Landlock katmanının altında başlar (yükleme ve çalıştırıcının kendi adımları bu katmanın
+// dışındadır). OpenShell'in yükleme aracı (tar) da sandbox politikasıyla çalışır ve dosya sistemi politikası canlı
+// (durdurulmuş dahil) bir sandbox'ta daraltılamaz (ölçüldü, 2026-11-28): bu yüzden kısıt politikayla değil bu katmanla
+// konur. Katman yazma türü hakları ele alır ve yalnızca şu yollara izin verir: /tmp, /dev/null, /sandbox/.home,
+// /sandbox/out ve salt okunur olmayan görevlerde /sandbox/work. /sandbox'ın kendisinde oluşturma, silme ve yeniden
+// adlandırma kapalıdır: adaydan türeyen hiçbir süreç (arka planda kalanlar dahil) /sandbox köküne ya da çalıştırıcının
+// /sandbox/.xfer-* aktarma klasörlerine dokunamaz. Okuma ve çalıştırma dış politikaya kalır. Katman kaldırılamaz ve alt
+// süreçlere geçer (no_new_privs + landlock_restrict_self).
+const LAYER_WRITABLE_BASE = ['/tmp', '/dev/null', SB_HOME, SB_OUT];
+const layerWritable = readOnly => (readOnly ? [...LAYER_WRITABLE_BASE] : [...LAYER_WRITABLE_BASE, SB_WORK]);
+const WRITE_LAYER_PY = [
   'import ctypes, os, sys',
   'libc = ctypes.CDLL(None, use_errno=True)',
   'libc.syscall.restype = ctypes.c_long',
   'abi = libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))',
   'if abi < 3:',
-  '    sys.stderr.write("landlock-ro: Landlock ABI %d < 3\\n" % abi); sys.exit(125)',
+  '    sys.stderr.write("landlock-write: Landlock ABI %d < 3\\n" % abi); sys.exit(125)',
   'WRITE_FILE, REMOVE_DIR, REMOVE_FILE, REFER, TRUNCATE = 1 << 1, 1 << 4, 1 << 5, 1 << 13, 1 << 14',
   'MAKE = sum(1 << b for b in range(6, 13))',
   'HANDLED = WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE | REFER | TRUNCATE',
@@ -58,22 +62,24 @@ const RO_LAYER_PY = [
   'attr = RulesetAttr(HANDLED)',
   'rfd = libc.syscall(444, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))',
   'if rfd < 0:',
-  '    sys.stderr.write("landlock-ro: create_ruleset failed\\n"); sys.exit(125)',
+  '    sys.stderr.write("landlock-write: create_ruleset failed\\n"); sys.exit(125)',
   'sep = sys.argv.index("--")',
   'for p in sys.argv[1:sep]:',
   '    fd = os.open(p, os.O_PATH | os.O_CLOEXEC)',
   '    rights = HANDLED if os.path.isdir(p) else (WRITE_FILE | TRUNCATE)',
   '    if libc.syscall(445, ctypes.c_int(rfd), ctypes.c_int(1), ctypes.byref(PathBeneath(rights, fd)), ctypes.c_uint32(0)) != 0:',
-  '        sys.stderr.write("landlock-ro: add_rule failed\\n"); sys.exit(125)',
+  '        sys.stderr.write("landlock-write: add_rule failed\\n"); sys.exit(125)',
   '    os.close(fd)',
   'if libc.prctl(38, 1, 0, 0, 0) != 0:',
-  '    sys.stderr.write("landlock-ro: no_new_privs failed\\n"); sys.exit(125)',
+  '    sys.stderr.write("landlock-write: no_new_privs failed\\n"); sys.exit(125)',
   'if libc.syscall(446, ctypes.c_int(rfd), ctypes.c_uint32(0)) != 0:',
-  '    sys.stderr.write("landlock-ro: restrict_self failed\\n"); sys.exit(125)',
+  '    sys.stderr.write("landlock-write: restrict_self failed\\n"); sys.exit(125)',
   'os.close(rfd)',
   'os.execv(sys.argv[sep + 1], sys.argv[sep + 1:])',
   ''].join('\n');
-const roLayerArgv = () => [BIN.python, '-I', '-c', RO_LAYER_PY, ...RO_WRITABLE, '--'];
+const layerArgv = readOnly => [BIN.python, '-I', '-c', WRITE_LAYER_PY, ...layerWritable(readOnly), '--'];
+// Sonuç kimliği için: katmanın kodu ve iki izin listesi.
+const WRITE_LAYER_DIGEST_INPUT = WRITE_LAYER_PY + '\n' + JSON.stringify({ readOnly: layerWritable(true), readWrite: layerWritable(false) });
 
 // Davranış denemeleri: politika kendini doğrulamaz (best_effort ya da atlanan yol sessizce geçebilirdi). Betikler
 // komut satırında değil standart girdiden verilir (node -): bu makinede komut satırında child_process + net taşıyan
@@ -94,19 +100,24 @@ const ISOLATION_PROBE = 'const fs=require("fs");try{fs.readdirSync("/home");proc
 // (ölçüldü, 2026-11-29). Değerler yazdırılmaz.
 const CANDIDATE_ENV_PROBE = 'const e=process.env,P=v=>typeof v==="string"&&/^openshell:resolve:env:/.test(v);' +
   'process.exit(P(e.CODEX_AUTH_ACCESS_TOKEN)&&typeof e.CODEX_ACCOUNT_ID==="string"&&e.CODEX_ACCOUNT_ID.length>0&&!P(e.CODEX_ACCOUNT_ID)?42:3)';
-// Değişen dosyaları sandbox içinde nötr adlarla (<hedef>/<sıra>) kopyalar: modelin seçtiği adlar hiçbir komut satırına
-// (wsl.exe, openshell) girmez. Göreli yollar standart girdiden JSON olarak gelir; son parça bağlantıysa izlenmez
-// (O_NOFOLLOW), yalnızca normal, tek bağlantılı ve sınır içindeki dosya kopyalanır; hedef klasör ve dosyalar yeni
-// oluşturulur. Arada değişen ya da başka bir yere yönlenen her şey indirmeden sonraki özet denetimine takılır.
-const XFER_SCRIPT = 'const fs=require("fs"),p=require("path"),C=fs.constants;const [root,dst,max]=process.argv.slice(1);' +
+// Çalıştırıcının aktarma adımı (yazma katmanının dışında): verilen dosyaları yeni ve rastgele adlı bir klasöre
+// (/sandbox/.xfer-*) nötr adlarla (<sıra>) kopyalar. Adaydan türeyen süreçler katman yüzünden /sandbox'ta hiçbir şey
+// oluşturamaz, silemez ya da yeniden adlandıramaz: kopyalar indirilene kadar değiştirilemez. Modelin seçtiği adlar hiçbir
+// komut satırına girmez (/sandbox'a göre yollar standart girdiden JSON olarak gelir). Son parça bağlantıysa izlenmez
+// (O_NOFOLLOW); yalnızca normal, tek bağlantılı ve sınırı aşmayan dosya kopyalanır. Kopyalar 0400, klasör 0500 olur.
+const XFER_SCRIPT = 'const fs=require("fs"),p=require("path"),C=fs.constants;const [base,dst]=process.argv.slice(1);' +
   'const list=JSON.parse(fs.readFileSync(0,"utf8"));fs.mkdirSync(dst,{mode:0o700});' +
-  'for(const [rel,n] of list){let fd;try{fd=fs.openSync(p.join(root,rel),C.O_RDONLY|(C.O_NOFOLLOW||0)|(C.O_NONBLOCK||0));' +
-  'const st=fs.fstatSync(fd);if(!st.isFile()||st.nlink>1||st.size>Number(max))continue;' +
-  'fs.writeFileSync(p.join(dst,String(n)),fs.readFileSync(fd),{flag:"wx",mode:0o600})}catch{}finally{if(fd!==undefined)fs.closeSync(fd)}}';
-// Salt okunur katman: çalışma klasörüne yazma reddedilmeli, çıktı klasörüne yazma kabul edilmeli.
-const RO_PROBE = 'const fs=require("fs");const D=e=>e&&["EACCES","EPERM","ERR_ACCESS_DENIED"].includes(e.code);' +
-  'const w="/sandbox/work/.model-eval-ro-probe";try{fs.writeFileSync(w,"x");fs.rmSync(w,{force:true});process.exit(3)}catch(e){if(!D(e))process.exit(3)}' +
-  'try{fs.writeFileSync("/sandbox/out/.ro-probe","x");fs.rmSync("/sandbox/out/.ro-probe")}catch{process.exit(4)}process.exit(42)';
+  'for(const [rel,n,max] of list){let fd;try{fd=fs.openSync(p.join(base,rel),C.O_RDONLY|(C.O_NOFOLLOW||0)|(C.O_NONBLOCK||0));' +
+  'const st=fs.fstatSync(fd);if(!st.isFile()||st.nlink>1||st.size>max)continue;const t=p.join(dst,String(n));' +
+  'fs.writeFileSync(t,fs.readFileSync(fd),{flag:"wx",mode:0o600});fs.chmodSync(t,0o400)}catch{}finally{if(fd!==undefined)fs.closeSync(fd)}}' +
+  'fs.chmodSync(dst,0o500)';
+// Yazma katmanı: /sandbox köküne yazma (yeni bir girdi) reddedilmeli, /sandbox/out'a kabul edilmeli; /sandbox/work'e
+// salt okunur görevde reddedilmeli, ötekilerde kabul edilmeli (deneme dosyası hemen silinir).
+const layerProbe = readOnly => 'const fs=require("fs");const D=e=>e&&["EACCES","EPERM","ERR_ACCESS_DENIED"].includes(e.code);' +
+  'const deny=f=>{try{fs.writeFileSync(f,"x");fs.rmSync(f,{force:true});return false}catch(e){return D(e)}};' +
+  'const allow=f=>{try{fs.writeFileSync(f,"x");fs.rmSync(f);return true}catch{return false}};' +
+  'if(!deny("/sandbox/.model-eval-layer-probe"))process.exit(3);if(!allow("/sandbox/out/.model-eval-layer-probe"))process.exit(4);' +
+  'const w="/sandbox/work/.model-eval-layer-probe";' + (readOnly ? 'if(!deny(w))process.exit(5);' : 'if(!allow(w))process.exit(5);') + 'process.exit(42)';
 
 // Sınırlar: model çalışmasından sonra indirilen klasör (yerel diski doldurmasın) ve son mesaj.
 const WORK_MAX_ENTRIES = 20000;
@@ -189,7 +200,7 @@ function manifest(run, root, limits = false) {
 // joker ve tırnak karakterleri, denetim karakterleri, '.'/'..' ve boş parçalar, sonda nokta ya da boşluk (Windows
 // siler), ayrılmış aygıt adları (CON, NUL, COM1 … uzantılı yazımları dahil). Böyle bir ad yerel bir yola hiç
 // çevrilmez; nedenini, ad güvenliyse null döndürür.
-const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/i;
+const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)$/i;
 function unsafeName(rel) {
   if (typeof rel !== 'string' || !rel) return 'empty name';
   if (rel.startsWith('/')) return 'absolute path';
@@ -418,10 +429,16 @@ class OpenShellSession {
   destroy(box) {
     if (!box) return null;
     const r = this.cli(['sandbox', 'delete', box.name], { timeout: STEP_TIMEOUT_MS });
+    // Yokluk iki yoldan doğrulanır: o adın sorgusu gateway'in "sandbox not found" hatasıyla düşmeli ve sandbox listesi
+    // (başarıyla okunup) o adı tam olarak içermemeli. "not found" geçen başka bir hata (ör. gateway'e ulaşılamadı) ya da
+    // okunamayan bir liste doğrulama sayılmaz.
     let gone = false;
     for (const end = Date.now() + this.deleteWaitMs; ;) {
       const g = this.cli(['sandbox', 'get', box.name, '-o', 'json'], { timeout: 60000 });
-      if (!g.error && g.status !== 0 && /not found/i.test(g.stderr + g.stdout)) { gone = true; break; }
+      if (!g.error && g.status !== 0 && /message: "sandbox not found"/.test(g.stderr + g.stdout)) {
+        const l = this.cli(['sandbox', 'list', '--names'], { timeout: 60000 });
+        if (!l.error && l.status === 0 && !String(l.stdout).split(/\r?\n/).map(n => n.trim()).includes(box.name)) { gone = true; break; }
+      }
       if (Date.now() >= end) break;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     }
@@ -460,16 +477,6 @@ class OpenShellSession {
     return diff === null ? null : 'upload did not arrive intact: ' + diff;
   }
 
-  // Tek bir normal dosyayı (sandbox dökümünde tür f, tek bağlantı, sınır içinde) kendi yeni klasörüne indirir; WSL'deki
-  // döküm tam olarak o dosyayı aynı özetle göstermelidir. İçeriği ya da null döndürür. Klasör arşivi hiç indirilmez: adayın
-  // denetlediği bir ağacın arşivi WSL'de açılırken bir bağlantının üzerinden yazabilirdi.
-  fetchFile(box, dirIn, rel, mIn, lin, maxBytes) {
-    const e = mIn.entries.get(rel);
-    const want = mIn.sums.get(rel);
-    if (!e || e.type !== 'f' || e.nlink > 1 || e.size > maxBytes || !want || unsafeName(rel)) return null;
-    return this.fetchOne(box, dirIn + '/' + rel, want, lin);
-  }
-
   // src'yi (sandbox'ta bir dosya) yeni lin klasörüne indirir; WSL'deki döküm tek bir normal dosyayı istenen özetle
   // göstermelidir; içerik yeniden özetlenir. İçeriği ya da null döndürür.
   fetchOne(box, src, want, lin) {
@@ -487,20 +494,25 @@ class OpenShellSession {
     return sha256(buf) === want ? buf : null;
   }
 
-  // Değişen dosyalar: önce sandbox içinde nötr adlarla (rastgele bir /sandbox/.xfer-* klasörüne, XFER_SCRIPT) kopyalanır,
-  // sonra her biri tek tek indirilip doğrulanır; modelin seçtiği adlar komut satırına girmez. Göreli yol -> içerik.
-  fetchChanged(box, rels, mIn) {
-    const out = new Map();
-    if (!rels.length) return out;
+  // Çalıştırıcının aktarması. items: [{ rel (/sandbox'a göre), max, want? }]. Dosyalar yeni bir /sandbox/.xfer-*
+  // klasörüne kopyalanır (XFER_SCRIPT; adaydan türeyen süreçler yazma katmanı yüzünden oraya dokunamaz), orada yeniden
+  // özetlenir (want verildiyse aynı olmalı), sonra her biri kendi yeni WSL klasörüne indirilir; WSL'de tür, bağlantı
+  // sayısı ve özet yeniden denetlenir. Adayın yazabildiği bir yoldan hiçbir şey indirilmez, klasör arşivi de hiç
+  // indirilmez. Dönüş: items sırasıyla içerik ya da null.
+  transfer(box, items, lin) {
+    const out = items.map(() => null);
+    if (!items.length) return out;
     const xfer = SB_ROOT + '/.xfer-' + crypto.randomBytes(8).toString('hex');
-    const c = this.exec(box, [BIN.node, '-e', XFER_SCRIPT, SB_WORK, xfer, String(WORK_MAX_BYTES)], { input: JSON.stringify(rels.map((rel, i) => [rel, i])) });
+    const dl = lin + '/' + xfer.slice(SB_ROOT.length + 2);
+    const c = this.exec(box, [BIN.node, '-e', XFER_SCRIPT, SB_ROOT, xfer], { input: JSON.stringify(items.map((it, i) => [it.rel, i, it.max])) });
     if (c.error || c.status !== 0) return out;
-    rels.forEach((rel, i) => {
-      const e = mIn.entries.get(rel);
-      const want = mIn.sums.get(rel);
-      if (!e || e.type !== 'f' || e.nlink > 1 || e.size > WORK_MAX_BYTES || !want) return;
-      const buf = this.fetchOne(box, xfer + '/' + i, want, box.dir + '/dl/f' + i);
-      if (buf) out.set(rel, buf);
+    const m = manifest(this.inBox(box), xfer);
+    if (m.error) return out;
+    items.forEach((it, i) => {
+      const e = m.entries.get(String(i));
+      const sum = m.sums.get(String(i));
+      if (!e || e.type !== 'f' || e.nlink > 1 || !sum || (it.want && sum !== it.want)) return;
+      out[i] = this.fetchOne(box, xfer + '/' + i, sum, dl + '/' + i);
     });
     return out;
   }
@@ -536,11 +548,10 @@ class OpenShellSession {
     if (mk.error || mk.status !== 0) return { envError: 'sandbox directories could not be created (' + this.why(mk) + ')' };
     const env = this.probe(box, [BIN.node], CANDIDATE_ENV_PROBE);
     if (env) return { envError: 'provider placeholder or account id is not as expected in the sandbox (' + env + ')' };
-    if (readOnly) {
-      const ro = this.probe(box, [...roLayerArgv(), BIN.node], RO_PROBE);
-      if (ro) return { envError: 'read-only layer probe failed (' + ro + ')' };
-    }
-    const argv = [BIN.timeout, '-k', '10', String(T), ...(readOnly ? roLayerArgv() : []), BIN.node, IMAGE_START, ...codexArgs];
+    // Yazma katmanı her görevde (salt okunur görevde /sandbox/work de kapalı); model çalışmadan önce denenir.
+    const lp = this.probe(box, [...layerArgv(readOnly), BIN.node], layerProbe(readOnly));
+    if (lp) return { envError: 'write layer probe failed (' + lp + ')' };
+    const argv = [BIN.timeout, '-k', '10', String(T), ...layerArgv(readOnly), BIN.node, IMAGE_START, ...codexArgs];
     const t0 = Date.now();
     const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs });
     const durationMs = Date.now() - t0;
@@ -557,8 +568,9 @@ class OpenShellSession {
     const bad = unsafeNames(mIn.entries.keys());
     if (bad) return { ...res, unsafe: JSON.stringify(bad.rel) + ' (' + bad.why + ')' };
     res.after = mIn.after;
-    // Yerel kopya: klasörler; fixture'dakiyle aynı özetteki dosyalar yerel fixture'dan, diğer normal dosyalar tek tek
-    // indirilip doğrulanarak. Bağlantılar ve normal olmayan girdiler kopyalanmaz (run.cjs onları linksLeft sayar).
+    // Yerel kopya: klasörler; fixture'dakiyle aynı özetteki dosyalar yerel fixture'dan, diğer normal dosyalar ve son mesaj
+    // çalıştırıcının aktarmasıyla (transfer). Bağlantılar ve normal olmayan girdiler kopyalanmaz (run.cjs onları linksLeft
+    // sayar).
     const fixtureSum = new Map([...tree.files].map(([rel, buf]) => [rel, sha256(buf)]));
     const changed = [...mIn.after].filter(([rel, h]) => h !== NON_REGULAR && fixtureSum.get(rel) !== h);
     if (changed.length > DOWNLOAD_MAX_FILES) return { ...res, tooLarge: changed.length + ' changed files (at most ' + DOWNLOAD_MAX_FILES + ')' };
@@ -566,7 +578,10 @@ class OpenShellSession {
     for (const d of [...mIn.dirs].sort()) {
       try { fs.mkdirSync(hostPath(work, d), { recursive: true }); } catch (e) { keep(d, 'cannot be stored on the host: ' + (e.code || e.message)); }
     }
-    const got = this.fetchChanged(box, changed.map(([rel]) => rel), mIn);
+    const rel0 = d => d.slice(SB_ROOT.length + 1);
+    const bufs = this.transfer(box, [...changed.map(([rel, h]) => ({ rel: rel0(SB_WORK) + '/' + rel, max: WORK_MAX_BYTES, want: h })),
+      { rel: rel0(LAST_MESSAGE), max: ANSWER_MAX }], box.dir + '/dl');
+    const got = new Map(changed.map(([rel], i) => [rel, bufs[i]]));
     for (const [rel, h] of mIn.after) {
       if (h === NON_REGULAR) continue;
       const buf = fixtureSum.get(rel) === h ? tree.files.get(rel) : got.get(rel);
@@ -577,11 +592,8 @@ class OpenShellSession {
     const again = manifest(this.inBox(box), SB_WORK, true);
     const diff = again.error || again.tooLarge ? SB_WORK : treeDifference(mIn, again);
     if (diff !== null) keep(diff, 'changed while it was copied');
-    const mOut = manifest(this.inBox(box), SB_OUT);
-    if (!mOut.error) {
-      const buf = this.fetchFile(box, SB_OUT, 'last.md', mOut, box.dir + '/dl/out', ANSWER_MAX);
-      if (buf) res.answer = buf.toString('utf8');
-    }
+    const answer = bufs[bufs.length - 1];
+    if (answer) res.answer = answer.toString('utf8');
     return res;
   }
 
@@ -638,13 +650,13 @@ class OpenShellSession {
     const hid = t.sb + '/' + this.hiddenDir;
     const m = manifest(this.inBox(box), hid);
     if (m.error) return;
-    for (const rel of m.entries.keys()) {
-      if (!/^results(-step\d+)?\.json$/.test(rel)) continue;
-      const buf = this.fetchFile(box, hid, rel, m, box.dir + '/res/' + t.name + '/' + rel.replace(/\.json$/, ''), this.resultsMax);
-      if (!buf) continue;
+    const names = [...m.entries.keys()].filter(n => /^results(-step\d+)?\.json$/.test(n) && m.entries.get(n).type === 'f');
+    const bufs = this.transfer(box, names.map(n => ({ rel: hid.slice(SB_ROOT.length + 1) + '/' + n, max: this.resultsMax, want: m.sums.get(n) })), box.dir + '/res/' + t.name);
+    names.forEach((n, i) => {
+      if (!bufs[i]) return;
       fs.mkdirSync(path.join(ld, this.hiddenDir), { recursive: true });
-      fs.writeFileSync(hostPath(ld, this.hiddenDir + '/' + rel), buf, { flag: 'wx' });
-    }
+      fs.writeFileSync(hostPath(ld, this.hiddenDir + '/' + n), bufs[i], { flag: 'wx' });
+    });
   }
 
   // Sonuç klasörünün kimliği (summary.json environment.openshell). Herhangi bir parça okunamazsa çalıştırma durur.
@@ -662,7 +674,7 @@ class OpenShellSession {
       image: { ref: this.image, id },
       // Hangi değerlendirme girişiyle ölçüldü: kimliğin kendisi değil, geri çevrilemez izi.
       account: this.#accountId ? { fingerprint: crypto.createHmac('sha256', ACCOUNT_FP_KEY).update(this.#accountId).digest('hex') } : null,
-      policies: { candidate: sha256(policyText(POLICIES.candidate)), check: sha256(policyText(POLICIES.check)), readOnlyLayer: sha256(RO_LAYER_PY) },
+      policies: { candidate: sha256(policyText(POLICIES.candidate)), check: sha256(policyText(POLICIES.check)), writeLayer: sha256(WRITE_LAYER_DIGEST_INPUT) },
       provider: null, imageTools: null };
     if (this.provider) {
       const pg = this.cli(['provider', 'get', this.provider]);
@@ -712,6 +724,6 @@ class OpenShellSession {
   }
 }
 
-module.exports = { OpenShellSession, bridgeArgv, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, RO_LAYER_PY, RO_WRITABLE,
-  roLayerArgv, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, RO_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
+module.exports = { OpenShellSession, bridgeArgv, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, WRITE_LAYER_PY, LAYER_WRITABLE_BASE,
+  layerWritable, layerArgv, layerProbe, WRITE_LAYER_DIGEST_INPUT, XFER_SCRIPT, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
   IMAGE_CODEX, IMAGE_START, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES };

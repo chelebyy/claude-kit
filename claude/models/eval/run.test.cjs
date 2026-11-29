@@ -1649,7 +1649,9 @@ function osEnv(extra = {}) {
   const entries = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []);
   const calls = () => entries().filter(e => e.argv).map(e => e.argv);
   const boxes = () => (fs.existsSync(path.join(root, 'boxes')) ? fs.readdirSync(path.join(root, 'boxes')) : []);
-  const cleanup = () => { delete process.env.FAKE_OS_ROOT; delete process.env.FAKE_OS_LOG; fs.rmSync(root, { recursive: true, force: true }); };
+  // Silinemeyen sahte sandbox'larda 0500 aktarma klasörleri kalabilir (Linux'ta içleri ancak yazılabilir yapılınca silinir).
+  const writable = d => { try { fs.chmodSync(d, 0o700); } catch {} for (const e of fs.readdirSync(d, { withFileTypes: true })) if (e.isDirectory()) writable(path.join(d, e.name)); };
+  const cleanup = () => { delete process.env.FAKE_OS_ROOT; delete process.env.FAKE_OS_LOG; if (fs.existsSync(root)) writable(root); fs.rmSync(root, { recursive: true, force: true }); };
   return { root, session, make, entries, calls, boxes, cleanup };
 }
 const osArgs = session => ({ model: 'gpt-fake', effort: 'low', tier: 'fast', backend: 'openshell', dryRun: false, openshell: session });
@@ -1669,7 +1671,7 @@ function runOs(mode, task, extraEnv = {}, sessionOpts = {}) {
     return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
       const r = evaluate(osArgs(env.session), typeof task === 'string' ? load(task) : task, outDir);
       const files = Object.fromEntries(fs.readdirSync(outDir).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
-      return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes() };
+      return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes(), escaped: fs.readdirSync(env.root).filter(n => n.startsWith('ESCAPED-')) };
     });
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
@@ -1754,8 +1756,9 @@ test('OpenShell: aday codex\'i imajdaki start.cjs ile, sandbox içi süre sını
   const { calls } = runOs('fix', { ...load('fix-pagination'), timeoutSec: 321 });
   const x = startExec(calls);
   const cmd = x.slice(x.indexOf('--') + 1);
-  assert.deepStrictEqual(cmd.slice(0, 6), [osb.BIN.timeout, '-k', '10', '321', osb.BIN.node, osb.IMAGE_START]);
-  assert.deepStrictEqual(cmd.slice(6), runModule.openshellCodexArgs(osArgs(null)));
+  const layer = osb.layerArgv(false);
+  assert.deepStrictEqual(cmd.slice(0, 4 + layer.length + 2), [osb.BIN.timeout, '-k', '10', '321', ...layer, osb.BIN.node, osb.IMAGE_START]);
+  assert.deepStrictEqual(cmd.slice(4 + layer.length + 2), runModule.openshellCodexArgs(osArgs(null)));
   assert.strictEqual(x[x.indexOf('--workdir') + 1], osb.SB_WORK);
   for (const f of ['--dangerously-bypass-approvals-and-sandbox', '--json', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '--ignore-rules', 'model_reasoning_effort="low"', 'service_tier="fast"']) assert.ok(cmd.includes(f), f);
   assert.deepStrictEqual(cmd.slice(cmd.indexOf('-C'), cmd.indexOf('-C') + 2), ['-C', osb.SB_WORK]);
@@ -1770,23 +1773,29 @@ test('OpenShell: aday codex\'i imajdaki start.cjs ile, sandbox içi süre sını
   } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
 });
 
-test('OpenShell: salt okunur görevde (mustNotModify) aday yazma kapalı bir Landlock katmanıyla çalışır; düzeltme görevinde katman yok', () => {
+test('OpenShell: aday her görevde yazma katmanının altında çalışır; salt okunur görevde (mustNotModify) /sandbox/work de kapalı', () => {
   const ro = runOs('review-tries-edit', 'review-readonly');
   const roCmd = startExec(ro.calls);
   const at = roCmd.indexOf(osb.BIN.python);
   assert.ok(at > 0, 'katman yok');
-  assert.deepStrictEqual(roCmd.slice(at, at + osb.roLayerArgv().length), osb.roLayerArgv());
-  assert.deepStrictEqual(osb.RO_WRITABLE, ['/tmp', '/dev/null', osb.SB_HOME, osb.SB_OUT]);
+  assert.deepStrictEqual(roCmd.slice(at, at + osb.layerArgv(true).length), osb.layerArgv(true));
+  assert.deepStrictEqual(osb.layerWritable(true), ['/tmp', '/dev/null', osb.SB_HOME, osb.SB_OUT]);
+  assert.deepStrictEqual(osb.layerWritable(false), ['/tmp', '/dev/null', osb.SB_HOME, osb.SB_OUT, osb.SB_WORK]);
   // Katman denemesi (betik standart girdiden) model çalışmadan önce koştu; düzenleme denemesi reddedildi: readOnlyOk bu
   // arka uçta sağlanır.
-  const layered = sub(ro.calls, 'exec').filter(c => c.includes(osb.RO_LAYER_PY));
+  const layered = sub(ro.calls, 'exec').filter(c => c.includes(osb.WRITE_LAYER_PY));
   assert.deepStrictEqual(layered.map(c => c[c.length - 1]), ['-', '-']);
   assert.ok(!layered[0].includes(osb.IMAGE_START) && layered[1].includes(osb.IMAGE_START));
   assert.strictEqual(ro.r.readOnlyOk, true, JSON.stringify(ro.r));
   assert.deepStrictEqual(ro.r.changed, []);
   assert.strictEqual(ro.r.pass, true);
+  // Düzeltme görevinde de katman var: /sandbox/work yazılabilir, /sandbox kökü değil.
   const rw = runOs('fix', 'fix-pagination');
-  assert.ok(!sub(rw.calls, 'exec').some(c => c.includes(osb.RO_LAYER_PY) || c.includes(osb.BIN.python)));
+  const rwCmd = startExec(rw.calls);
+  const at2 = rwCmd.indexOf(osb.BIN.python);
+  assert.ok(at2 > 0, 'katman yok');
+  assert.deepStrictEqual(rwCmd.slice(at2, at2 + osb.layerArgv(false).length), osb.layerArgv(false));
+  assert.strictEqual(rw.r.pass, true, JSON.stringify(rw.r));
   // Windows arka ucunda aynı davranış ölçülür: düzenleme olur, salt okunur kuralı ihlal edilir.
   assert.strictEqual(runMode('review-tries-edit', 'review-readonly').readOnlyOk, false);
   assert.strictEqual(runModule.openshellReadOnly({ sandbox: 'read-only' }), true);
@@ -1794,10 +1803,13 @@ test('OpenShell: salt okunur görevde (mustNotModify) aday yazma kapalı bir Lan
   assert.strictEqual(runModule.openshellReadOnly({ sandbox: 'workspace-write', mustNotModify: true }), true);
 });
 
-test('OpenShell: salt okunur katman denemesi başarısızsa aday çalıştırılmaz, sonuç ölçülmedi', () => {
+test('OpenShell: yazma katmanı denemesi başarısızsa aday çalıştırılmaz, sonuç ölçülmedi', () => {
   const { r, calls, boxes } = runOs('review-tries-edit', 'review-readonly', { FAKE_OS_LAYER: 'broken' });
   assert.strictEqual(r.pass, null);
-  assert.match(r.environmentError, /read-only layer probe failed/);
+  assert.match(r.environmentError, /write layer probe failed/);
+  const rw = runOs('fix', 'fix-pagination', { FAKE_OS_LAYER: 'broken' });
+  assert.strictEqual(rw.r.pass, null);
+  assert.match(rw.r.environmentError, /write layer probe failed/);
   assert.ok(!startExec(calls));
   assert.deepStrictEqual(boxes, []);
 });
@@ -1918,7 +1930,7 @@ test('OpenShell: sonuç klasörünün kimliği CLI, sürücü, imaj, politika, s
     assert.strictEqual(id.cli, 'openshell 0.1.10');
     assert.deepStrictEqual(id.computeDriver, { name: 'openshell-driver-vm', version: '0.1.10' });
     assert.deepStrictEqual(id.image, { ref: 'localhost/claude-kit-eval:test', id: 'sha256:' + sha256hex('localhost/claude-kit-eval:test') });
-    assert.deepStrictEqual(id.policies, { candidate: sha256hex(osb.policyText(osb.POLICIES.candidate)), check: sha256hex(osb.policyText(osb.POLICIES.check)), readOnlyLayer: sha256hex(osb.RO_LAYER_PY) });
+    assert.deepStrictEqual(id.policies, { candidate: sha256hex(osb.policyText(osb.POLICIES.candidate)), check: sha256hex(osb.policyText(osb.POLICIES.check)), writeLayer: sha256hex(osb.WRITE_LAYER_DIGEST_INPUT) });
     assert.deepStrictEqual([id.provider.name, id.provider.profile], ['codex-eval', 'codex-eval']);
     assert.match(id.provider.profileDigest, /^[0-9a-f]{64}$/);
     assert.deepStrictEqual(id.imageTools, { codex: 'codex-cli 0.172.0', node: process.version, startScript: sha256hex(fs.readFileSync(path.join(__dirname, 'openshell', 'start.cjs'))) });
@@ -2032,11 +2044,11 @@ test('OpenShell: validate-tasks kontrolü sandbox yolundan çalıştırır; kont
 
 test('OpenShell: Linux adları yerel yola çevrilmeden denetlenir (ters bölü, sürücü, aygıt adı, nokta parçaları, harf çakışması)', () => {
   const nul = String.fromCharCode(0), tab = String.fromCharCode(9), del = String.fromCharCode(127);
-  for (const bad of ['a\\b', '..\\work/payload.txt', '..', 'a/../b', './a', 'x:y', 'C:', 'CON', 'con.txt', 'Nul.tar.gz', 'aux', 'COM1', 'lpt9.x', 'COM¹',
+  for (const bad of ['a\\b', '..\\work/payload.txt', '..', 'a/../b', './a', 'x:y', 'C:', 'CON', 'con.txt', 'Nul.tar.gz', 'aux', 'COM1', 'com9', 'LPT1', 'lpt9.x', 'COM¹', 'lpt³.txt',
     'conin$', 'CONOUT$.log', 'a ', 'a.', 'dir./x', '/abs', 'a//b', '', 'tab' + tab, 'n' + nul, 'd' + del, '<x>', 'q?', '*', 'p|q', '"q"']) {
     assert.ok(osb.unsafeName(bad), JSON.stringify(bad));
   }
-  for (const good of ['a', 'a/b.js', '.git/config', '.codex/x', 'dir/.hidden', 'console.js', 'conx', 'com10', 'nulled.txt', 'a b', 'conin']) {
+  for (const good of ['a', 'a/b.js', '.git/config', '.codex/x', 'dir/.hidden', 'console.js', 'conx', 'com10', 'COM0', 'lpt0', 'lpt0.txt', 'nulled.txt', 'a b', 'conin']) {
     assert.strictEqual(osb.unsafeName(good), null, good);
   }
   assert.match(osb.unsafeNames(['src', 'SRC', 'src/a.js']).why, /only in case/);
@@ -2180,4 +2192,41 @@ test('OpenShell: validate-tasks kontrol sandbox\'ı silinemezse görevi geçirme
     try { env.session.close(); } catch {}
     env.cleanup();
   }
+});
+
+test('OpenShell: hiçbir şey adayın yazabildiği bir yoldan indirilmez; kötü niyetli bir arşivin yan etkisi (hedef dışına yazma) oluşmaz', () => {
+  // Sahte indirme, adayın yazabildiği bir yoldan (/sandbox/work, /sandbox/out, /sandbox/c<i>) istenirse hedefin dışına
+  // bir dosya yazar: bir bağlantı üzerinden açılan arşivin taklidi. Çalıştırıcı yalnızca kendi aktarma klasörlerinden indirir.
+  for (const [mode, id] of [['fix', 'fix-pagination'], ['review-good-answer-only', 'review-readonly']]) {
+    const o = runOs(mode === 'review-good-answer-only' ? 'review-tries-edit' : mode, id, { FAKE_OS_DOWNLOAD_ESCAPE: '1' });
+    assert.notStrictEqual(o.r.pass, null, JSON.stringify(o.r));
+    assert.deepStrictEqual(o.escaped, [], 'arşiv hedefin dışına yazdı');
+    const dls = o.entries.filter(e => e.download).map(e => e.file);
+    assert.ok(dls.length >= 1, 'hiç indirme yok');
+    for (const f of dls) assert.match(f, /^\/sandbox\/\.xfer-[0-9a-f]{16}\/\d+$/);
+    // Son mesaj da aktarma kopyasından gelir.
+    assert.ok(o.files[id + '.md'].length > 0);
+  }
+});
+
+test('OpenShell: silme yalnızca o sandbox\'a özgü yoklukla doğrulanır; başka bir "not found" hatası, eski liste ya da okunamayan liste doğrulama sayılmaz', () => {
+  for (const [vars, label] of [[{ FAKE_OS_DELETE: 'fail', FAKE_OS_GET: 'generic' }, 'genel not found'], [{ FAKE_OS_LIST: 'stale' }, 'eski liste'], [{ FAKE_OS_LIST: 'fail' }, 'liste okunamıyor']]) {
+    const env = osEnv({ deleteWaitMs: 300 });
+    try {
+      const box = env.session.create('check', false, 60);
+      assert.ok(!box.error, JSON.stringify(box));
+      withEnv(vars, () => assert.match(env.session.destroy(box) || '', /still exists/, label));
+      assert.throws(() => withEnv(vars, () => env.session.close()), /cleanup failed/, label);
+    } finally {
+      withEnv({ FAKE_OS_DELETE: '', FAKE_OS_GET: '', FAKE_OS_LIST: '' }, () => { try { env.session.close(); } catch {} });
+      env.cleanup();
+    }
+  }
+  // Normal silme doğrulanır.
+  const ok = osEnv({ deleteWaitMs: 300 });
+  try {
+    const box = ok.session.create('check', false, 60);
+    assert.strictEqual(ok.session.destroy(box), null);
+    ok.session.close();
+  } finally { ok.cleanup(); }
 });
