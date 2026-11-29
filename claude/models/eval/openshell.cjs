@@ -623,17 +623,28 @@ class OpenShellSession {
     }
     const map = new Map();
     let k = 0;
-    const dirs = () => {
+    // overlay: o sürecin ağacı (sürücülü görevde files girdisi konmuş kopya); verilmezse ortak ağaç.
+    const dirs = (i, overlay) => {
       const name = 'c' + (k++);
-      const problem = this.stageUpload(box, tree, name);
+      const problem = this.stageUpload(box, overlay || tree, name);
       if (problem) return { skip: 'check dir not usable: ' + problem };
       const ld = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-oscheck-'));
       locals.push(ld);
       map.set(ld, { sb: SB_ROOT + '/' + name, name });
       return { dir: ld };
     };
-    const runOne = (command, ms, ld, results) => {
+    const runOne = (command, ms, ld, results, script) => {
       const t = map.get(ld);
+      // Sürücülü kontrol (run.cjs driverScript): betik standart girdiden, yalnızca okuma izniyle; standart çıktı döner,
+      // hiçbir dosya indirilmez.
+      if (script !== undefined) {
+        const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '-'];
+        const t0 = Date.now();
+        const r = this.exec(box, argv, { workdir: t.sb, input: script, timeoutMs: ms + this.marginMs });
+        const elapsed = Date.now() - t0;
+        if ((r.error && r.error.code === 'ETIMEDOUT') || ((r.status === 124 || r.status === 137) && elapsed >= ms)) return { passed: false, timedOut: true };
+        return { passed: !r.error && r.status === 0, stdout: r.stdout };
+      }
       const [cmd, ...rest] = command.split(' ');
       if (cmd !== 'node') return { sandboxError: 'the OpenShell backend runs only node check commands' };
       const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--allow-fs-write=' + t.sb, ...rest];

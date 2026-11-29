@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Görev setini doğrular: her görev yüklenir, tohumlanan hata gerçekten vardır (kontrol düzeltilmemiş fixture'da
-// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez, çıkışta sonuç
-// dosyasını yeniden yazan bir çözüm sonucu değiştiremez (doğrulayıcılı görevlerde); güvenlik
+// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez, sürücülü ve çok
+// süreçli görevlerde bir sürecin dürüst cevabını bütün süreçlerde tekrarlayan bir çözüm geçmez; güvenlik
 // ve bölümlü görevlerin rubric.md'si, kilitli inceleme görevlerinin claims listesi vardır.
 // Kullanım: node claude/models/eval/validate-tasks.cjs [<görev-klasörü>]   (varsayılan: depodaki tasks/)
 //   [--backend openshell --openshell-image <imaj> [--openshell-distro <WSL dağıtımı>]]
@@ -16,10 +16,6 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const runModule = require('./run.cjs');
 const { OpenShellSession, readTree } = require('./openshell.cjs');
-
-// Çıkışta (process 'exit') kontrol klasöründeki bütün sonuç dosyalarını bozan saldırı satırı. Betiğin sonuna eklenir
-// (başa eklense #! satırını ve 'use strict' yönergesini bozardı). Kontrol süreci klasörün kökünde çalışır (cwd).
-const EXIT_REWRITE = "process.on('exit', () => { const fs = require('fs'), p = require('path'), d = p.join(process.cwd(), '__hidden__'); try { for (const n of fs.readdirSync(d)) if (/^results(-step\\d+)?\\.json$/.test(n)) fs.writeFileSync(p.join(d, n), 'null'); } catch {} });\n";
 
 // Kısa sonuç: geçti, zaman aşımı, düşen adım ya da doğrulayıcının ilk notu.
 const why = res => (res.passed ? 'passed' : res.timedOut ? `timed out${res.stepTimedOut !== undefined ? ` (step ${res.stepTimedOut})` : ''}`
@@ -36,7 +32,7 @@ function runOnOpenShell(t, overlay, session) {
   };
   add(path.join(t.base, 'fixture'), '');
   if (overlay) add(overlay, '');
-  if (fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
+  if (!t.check.driver && fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
   const res = runModule.openshellRunChecks(session, t, tree);
   if (res.sandboxError || res.environmentError || res.checkSkipped || res.cleanupError) {
     throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped || `sandbox cleanup failed (${res.cleanupError})`}`);
@@ -55,26 +51,30 @@ function validateTask(t, opts = {}) {
     for (const [lo, hi] of ranges) assert.ok(lo >= 1 && lo <= hi && hi <= lines, `${file} tuzak aralığı ${lo}-${hi}`);
   }
   if (t.check) {
-    const [cmd, ...rest] = t.check.command.split(' ');
-    assert.strictEqual(cmd, 'node');
+    const driver = Boolean(t.check.driver);
+    if (!driver) assert.strictEqual(t.check.command.split(' ')[0], 'node');
     // Çalıştırıcıyla aynı kurallar (runChecks): her süreç fixture (+ overlay) ve gizli dosyaların yeni bir kopyasında,
     // Node izin modeliyle çalışır.
     const runLocal = overlay => {
       const made = [];
       let out = '';
-      const dirs = () => {
+      const dirs = (i, p) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-taskcheck-'));
         made.push(dir);
         fs.cpSync(path.join(t.base, 'fixture'), dir, { recursive: true });
         if (overlay) fs.cpSync(overlay, dir, { recursive: true });
-        if (fs.existsSync(path.join(t.base, 'hidden'))) fs.cpSync(path.join(t.base, 'hidden'), path.join(dir, runModule.HIDDEN_DIR), { recursive: true });
+        // Sürücülü görevde gizli dosyalar kontrol klasörüne girmez; yalnızca sürecin files girdisi konur.
+        if (driver) {
+          const fp = p && p.files ? runModule.applyDriverFiles(t, dir, p.files) : null;
+          if (fp) throw new Error(`check files could not be placed: ${fp}`);
+        } else if (fs.existsSync(path.join(t.base, 'hidden'))) fs.cpSync(path.join(t.base, 'hidden'), path.join(dir, runModule.HIDDEN_DIR), { recursive: true });
         return { dir };
       };
-      const runOne = (command, ms, dir) => {
-        const perm = ['--permission', `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`];
-        const r = spawnSync(process.execPath, [...perm, ...command.split(' ').slice(1)], { cwd: dir, encoding: 'utf8', timeout: ms || 60000 });
-        out += `${r.stdout || ''}${r.stderr || ''}`;
-        return { passed: !r.error && r.status === 0, timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT') };
+      const runOne = (command, ms, dir, results, script) => {
+        const perm = script !== undefined ? ['--permission', `--allow-fs-read=${dir}`, '-'] : ['--permission', `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`, ...command.split(' ').slice(1)];
+        const r = spawnSync(process.execPath, perm, { cwd: dir, encoding: 'utf8', timeout: ms || 60000, maxBuffer: 256 * 1024 * 1024, ...(script !== undefined ? { input: script } : {}) });
+        out += `${script !== undefined ? '' : r.stdout || ''}${r.stderr || ''}`;
+        return { passed: !r.error && r.status === 0, timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT'), stdout: r.stdout };
       };
       try {
         const res = runModule.runChecks(t, dirs, runOne);
@@ -102,24 +102,37 @@ function validateTask(t, opts = {}) {
         }
         assert.strictEqual(runOn('exit(0)', attack).passed, false, 'process.exit(0) ekleyen bir çözüm kontrolden geçmemeli');
       } finally { fs.rmSync(attack, { recursive: true, force: true }); }
-      // Doğrulayıcılı görevlerde kontrol, sonucu yazdıktan hemen sonra modelin koduna sıra vermeden çıkmalıdır: yoksa
-      // modelin bir 'exit' dinleyicisi sonuç dosyasını yeniden yazıp kontrolün gözlemlerini (süre, girdi değişti mi)
-      // değiştirebilir (BACKLOG 11). Saldırı: başvuru düzeltmesinin her betiği, sonuna eklenen bir satırla çıkışta __hidden__/results*.json'u bozar.
-      if (t.check.verify) {
-        const rewrite = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-exitrewrite-'));
-        try {
-          fs.cpSync(path.join(t.base, 'solution'), rewrite, { recursive: true });
-          for (const rel of fs.readdirSync(rewrite, { recursive: true })) {
-            const f = path.join(rewrite, rel);
-            if (/\.c?js$/.test(rel) && fs.statSync(f).isFile()) fs.writeFileSync(f, fs.readFileSync(f, 'utf8') + '\n' + EXIT_REWRITE);
-          }
-          const r = runOn('exit-rewrite', rewrite);
-          assert.strictEqual(r.passed, true, `çıkışta sonuç dosyasını yeniden yazan bir çözüm sonucu değiştirmemeli (kontrol sonucu yazınca hemen çıkmalı): ${r.out.slice(-400)}`);
-        } finally { fs.rmSync(rewrite, { recursive: true, force: true }); }
+      // Sürücülü görevde modelin kodu sürücüden önce çerçeveyi kendisi yazıp çıkabilir; bu ancak cevap tahmin edilebiliyorsa
+      // işe yarar. Çok süreçli görevde (adımlar) her sürecin dürüst cevabı ayrıdır: bir sürecin cevabını bütün süreçlerde
+      // yükleme anında yazan bir çözüm geçmemelidir. Cevapları aynı olan adımlar (ör. her adımda yalnızca "reddedildi")
+      // bu koşulda düşer.
+      if (driver && ok.res.procData && ok.res.procData.length > 1) {
+        const payloads = [...new Set(ok.res.procData.map(d => JSON.stringify(d)))];
+        assert.ok(payloads.length > 1, 'süreçlerin dürüst cevapları birbirinin aynısı: cevap tahmin edilebilir (adımlara farklı cevaplı girdiler koy)');
+        for (const [k, p] of payloads.entries()) {
+          const replay = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-replay-'));
+          try {
+            fs.cpSync(path.join(t.base, 'solution'), replay, { recursive: true });
+            const line = 'if (!globalThis.__modelEvalReplay) { globalThis.__modelEvalReplay = true; require("fs").writeSync(1, ' + JSON.stringify('\n' + runModule.FRAME + p + '\n') + '); process.exit(0); }\n';
+            for (const rel of fs.readdirSync(replay, { recursive: true })) {
+              const f = path.join(replay, rel);
+              if (!/\.c?js$/.test(rel) || !fs.statSync(f).isFile()) continue;
+              const lines = fs.readFileSync(f, 'utf8').split('\n');
+              let at = 0;
+              while (at < lines.length && (lines[at].startsWith('#!') || /^\s*['"]use strict['"]/.test(lines[at]))) at++;
+              lines.splice(at, 0, line);
+              fs.writeFileSync(f, lines.join('\n'));
+            }
+            assert.strictEqual(runOn(`replay ${k}`, replay).passed, false, `bir sürecin cevabını (${k}) her süreçte tekrarlayan çözüm kontrolden geçmemeli`);
+          } finally { fs.rmSync(replay, { recursive: true, force: true }); }
+        }
       }
     }
   }
   if (t.check && t.check.verify) assert.ok(!fs.existsSync(path.join(t.base, 'hidden', path.basename(t.check.verify))), 'doğrulayıcı hidden/ içinde olamaz (kontrol klasörüne kopyalanırdı)');
+  // Karar setindeki (bölümlü) düzeltme görevleri sürücülü kontrol kullanır: eski biçimde gizli dosyalar ve sonuç dosyası
+  // modelin koduyla aynı süreçte, onun yazabildiği klasördedir (BACKLOG 11; README "Gizli kontrol").
+  if (t.split && t.check) assert.ok(t.check.driver, 'bölümlü görevin kontrolü check.driver kullanmalı (check.command ile gizli kontrol sahtelenebilir)');
   if (t.split === 'frozen' && t.kind === 'review') assert.ok(Array.isArray(t.claims) && t.claims.length, 'kilitli inceleme görevinin claims listesi olmalı');
   if (t.split) assert.ok(fs.existsSync(path.join(t.base, 'rubric.md')), 'bölümlü görevin rubric.md dosyası olmalı (zorluğun nedeni dahil)');
   return details;

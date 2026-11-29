@@ -728,35 +728,99 @@ for (const id of fs.readdirSync(tasksDir)) {
   });
 }
 
-// BACKLOG 11: modelin kodu kontrolle aynı süreçte yüklenir; bir 'exit' dinleyicisi, kontrol sonucu yazdıktan sonra
-// sonuç dosyasını yeniden yazıp kontrolün gözlemini (burada süre) değiştirebilir. validate-tasks bunu yakalar: kontrol
-// önceden yakaladığı process.reallyExit ile yazar yazmaz çıkmadıkça doğrulayıcılı görev geçmez.
-function exitRewriteTask(hardExit) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-exitrewrite-task-'));
+// Sürücülü kontrol (check.driver): görevin hidden/ dosyaları kontrol klasörüne hiç girmez; her süreç bir betiktir
+// (sürücü + girdi, standart girdiden, yalnızca okuma izniyle) ve sonuç standart çıktıdaki tek çerçeveden okunur.
+function driverTask(opts = {}) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-task-'));
   const W = (rel, text) => { fs.mkdirSync(path.dirname(path.join(base, rel)), { recursive: true }); fs.writeFileSync(path.join(base, rel), text); };
-  W('fixture/m.js', "exports.inc = x => x + 2;\n");
-  W('solution/m.js', "exports.inc = x => x + 1;\n");
-  W('hidden/collect.js', [
-    "const fs = require('fs'), path = require('path');",
-    'const write = fs.writeFileSync.bind(fs);',
-    hardExit ? 'const hardExit = process.reallyExit.bind(process);' : '',
-    "const m = require('../m.js');",
-    "write(path.join(__dirname, 'results.json'), JSON.stringify({ value: m.inc(1) }));",
-    hardExit ? 'hardExit(0);' : '',
-  ].join('\n'));
-  W('verify/v.js', "exports.verify = r => ({ ok: Boolean(r) && r.value === 2, failures: ['wrong'] });\n");
-  return { id: 'exit-rewrite-demo', kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', check: { command: 'node __hidden__/collect.js', verify: 'v.js' }, timeoutSec: 60, base, prompt: 'fix m.js' };
+  W('fixture/paginate.js', fs.readFileSync(path.join(tasksDir, 'fix-pagination', 'fixture', 'paginate.js'), 'utf8'));
+  W('solution/paginate.js', fs.readFileSync(path.join(tasksDir, 'fix-pagination', 'fixture', 'paginate.js'), 'utf8')
+    .replace('Math.floor(items.length / pageSize)', 'Math.ceil(items.length / pageSize)').replace('const start = page * pageSize', 'const start = (page - 1) * pageSize'));
+  W('hidden/driver.js', opts.driver || "const { paginate } = require(require('path').join(ROOT, 'paginate.js'));\nconst out = [];\nfor (const a of INPUT.inputs) out.push(paginate(a[0], a[1], a[2]));\nEMIT(out);\n");
+  const ten = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  W('hidden/main.json', JSON.stringify([[ten, 4, 3]]));
+  W('hidden/s0.json', JSON.stringify([[ten, 1, 3]]));
+  W('hidden/s1.json', JSON.stringify([[[1, 2, 3, 4, 5], 2, 2]]));
+  const want = { main: [{ items: [10], pages: 4 }], steps: [[{ items: [1, 2, 3], pages: 4 }], [{ items: [3, 4], pages: 3 }]] };
+  W('verify/v.js', 'const want = ' + JSON.stringify(want) + ";\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify(want), failures: ['wrong: ' + JSON.stringify(r)] });\n");
+  return { id: 'driver-demo', kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', timeoutSec: 60, base, prompt: 'fix paginate.js',
+    check: { driver: 'driver.js', input: 'main.json', verify: 'v.js', steps: [{ input: 's0.json', timeoutMs: 10000 }, { input: 's1.json', timeoutMs: 10000 }] } };
 }
 
-test('validate-tasks: sonuç yazıldıktan sonra modelin koduna sıra veren kontrol reddedilir, hemen çıkan kabul edilir', () => {
-  const weak = exitRewriteTask(false), strong = exitRewriteTask(true);
+test('sürücülü kontrol: görev tanımı denetlenir (sürücü hidden/ altında, komutsuz, doğrulayıcılı)', () => {
+  const t = driverTask();
   try {
-    assert.throws(() => validateTask(weak), /çıkışta sonuç dosyasını yeniden yazan/);
-    const d = validateTask(strong);
-    assert.ok(d.includes('exit-rewrite: passed') && d.some(x => x.startsWith('exit(0): verify: no results.json')), JSON.stringify(d));
+    const write = j => fs.writeFileSync(path.join(t.base, 'task.json'), JSON.stringify({ id: path.basename(t.base), kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', timeoutSec: 60, check: j }));
+    fs.writeFileSync(path.join(t.base, 'prompt.md'), 'fix');
+    const loadOne = () => runModule.loadTasks(path.basename(t.base), undefined, path.dirname(t.base));
+    write(t.check);
+    assert.strictEqual(loadOne()[0].check.driver, 'driver.js');
+    for (const bad of [{ ...t.check, command: 'node x.js' }, { ...t.check, verify: undefined }, { ...t.check, driver: '../x.js' }, { ...t.check, input: 'missing.json' },
+      { ...t.check, steps: [{ input: 's0.json', timeoutMs: 10000, files: { '__hidden__/x.js': 'main.json' } }] }, { ...t.check, steps: [{ input: 's0.json', timeoutMs: 10000, files: { '../x.js': 'main.json' } }] },
+      { ...t.check, steps: [{ command: 'node a.js', timeoutMs: 10000 }] }]) {
+      write(bad);
+      assert.throws(loadOne, /check\.driver/, JSON.stringify(bad));
+    }
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('sürücülü kontrol (validate-tasks): fixture düşer, çözüm geçer, exit(0) ve bir sürecin cevabını tekrarlayan çözüm düşer', () => {
+  const t = driverTask();
+  try {
+    const d = validateTask(t);
+    assert.ok(d.includes('solution: passed') && d.some(x => x.startsWith('exit(0): verify: no result frame')) && d.filter(x => /^replay \d+: verify: wrong/.test(x)).length === 3, JSON.stringify(d));
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('sürücülü kontrol (validate-tasks): süreçlerin dürüst cevapları aynıysa (tahmin edilebilir) görev reddedilir', () => {
+  const t = driverTask();
+  try {
+    const ten = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    for (const f of ['main.json', 's0.json', 's1.json']) fs.writeFileSync(path.join(t.base, 'hidden', f), JSON.stringify([[ten, 1, 3]]));
+    fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), "const one = [{ items: [1, 2, 3], pages: 4 }];\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify({ main: one, steps: [one, one] }), failures: ['wrong'] });\n");
+    assert.throws(() => validateTask(t), /dürüst cevapları birbirinin aynısı/);
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('sürücülü kontrol (Windows): doğru düzeltme geçer, düzeltmeyen ve çerçeve yazmadan çıkan düşer', () => {
+  const t = driverTask();
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    process.env.FAKE_MODE = 'fix';
+    const good = evaluate(args, t, outDir);
+    assert.strictEqual(good.checkPassed, true, JSON.stringify(good));
+    process.env.FAKE_MODE = 'ok-no-op';
+    const none = evaluate(args, t, outDir);
+    assert.strictEqual(none.checkPassed, false);
+    assert.match(none.verifyFailures[0], /wrong/);
+    process.env.FAKE_MODE = 'fix-exit0';
+    const exited = evaluate(args, t, outDir);
+    assert.strictEqual(exited.checkPassed, false);
+    assert.match(exited.verifyFailures[0], /no result frame/);
   } finally {
-    fs.rmSync(weak.base, { recursive: true, force: true });
-    fs.rmSync(strong.base, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('sürücülü kontrol: betik girdiyi kaynak kod olarak değil JSON metni olarak taşır; çerçeve tam olarak bir tane olmalı', () => {
+  const t = driverTask();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-script-'));
+  try {
+    const evil = ["'); process.exit(7); ('", '</script>', String.fromCharCode(8232), '\n' + runModule.FRAME + '[1]'];
+    fs.writeFileSync(path.join(t.base, 'hidden', 'evil.json'), JSON.stringify(evil));
+    fs.writeFileSync(path.join(t.base, 'hidden', 'echo.js'), 'EMIT(INPUT);\n');
+    const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'echo.js' } }, { input: 'evil.json', args: { a: 'x' } });
+    const r = require('child_process').spawnSync(process.execPath, ['--permission', '--allow-fs-read=' + dir, '-'], { input: s, cwd: dir, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.deepStrictEqual(runModule.readFrame(r.stdout).data, { inputs: evil, args: { a: 'x' } });
+    assert.match(runModule.readFrame('a\n' + runModule.FRAME + '[1]\nb\n' + runModule.FRAME + '[2]\n').failure, /2 result frames/);
+    assert.match(runModule.readFrame('nothing').failure, /no result frame/);
+    assert.match(runModule.readFrame(runModule.FRAME + '['.repeat(70) + ']'.repeat(70)).failure, /deeper/);
+    assert.deepStrictEqual(runModule.readFrame('noise\r\n' + runModule.FRAME + '{"a":1}\r\n').data, { a: 1 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
   }
 });
 
@@ -1955,6 +2019,22 @@ test('OpenShell: gizli dosyalar aday sandbox\'ına girmez; kontrolde her süreç
     fs.rmSync(ok.base, { recursive: true, force: true });
     fs.rmSync(slow.base, { recursive: true, force: true });
   }
+});
+
+test('OpenShell (sürücülü kontrol): gizli dosyalar hiçbir sandbox\'a yüklenmez; betik standart girdiden, yazma izni olmadan çalışır', () => {
+  const t = driverTask();
+  try {
+    const a = runOs('fix', t);
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    const ups = a.entries.filter(e => e.upload);
+    assert.ok(ups.length >= 4 && ups.every(u => u.files.every(f => !f.startsWith('__hidden__') && f !== 'driver.js' && !f.endsWith('.json'))), JSON.stringify(ups.map(u => u.files)));
+    for (const k of [0, 1, 2]) {
+      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/c' + k));
+      assert.ok(x && !x.some(v => String(v).startsWith('--allow-fs-write')) && x[x.length - 1] === '-' && x[x.indexOf('--workdir') + 1] === '/sandbox/c' + k, JSON.stringify(x));
+    }
+    const b = runOs('ok-no-op', t);
+    assert.strictEqual(b.r.checkPassed, false);
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
 });
 
 test('OpenShell: sonuç klasörünün kimliği CLI, sürücü, imaj, politika, sağlayıcı profili ve imaj araçlarını kaydeder; Windows ile karışmaz', () => {
