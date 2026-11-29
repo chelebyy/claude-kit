@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Görev setini doğrular: her görev yüklenir, tohumlanan hata gerçekten vardır (kontrol düzeltilmemiş fixture'da
-// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez; güvenlik
+// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez, çıkışta sonuç
+// dosyasını yeniden yazan bir çözüm sonucu değiştiremez (doğrulayıcılı görevlerde); güvenlik
 // ve bölümlü görevlerin rubric.md'si, kilitli inceleme görevlerinin claims listesi vardır.
 // Kullanım: node claude/models/eval/validate-tasks.cjs [<görev-klasörü>]   (varsayılan: depodaki tasks/)
 //   [--backend openshell --openshell-image <imaj> [--openshell-distro <WSL dağıtımı>]]
@@ -15,6 +16,10 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const runModule = require('./run.cjs');
 const { OpenShellSession, readTree } = require('./openshell.cjs');
+
+// Çıkışta (process 'exit') kontrol klasöründeki bütün sonuç dosyalarını bozan saldırı satırı. Betiğin sonuna eklenir
+// (başa eklense #! satırını ve 'use strict' yönergesini bozardı). Kontrol süreci klasörün kökünde çalışır (cwd).
+const EXIT_REWRITE = "process.on('exit', () => { const fs = require('fs'), p = require('path'), d = p.join(process.cwd(), '__hidden__'); try { for (const n of fs.readdirSync(d)) if (/^results(-step\\d+)?\\.json$/.test(n)) fs.writeFileSync(p.join(d, n), 'null'); } catch {} });\n";
 
 // Kısa sonuç: geçti, zaman aşımı, düşen adım ya da doğrulayıcının ilk notu.
 const why = res => (res.passed ? 'passed' : res.timedOut ? `timed out${res.stepTimedOut !== undefined ? ` (step ${res.stepTimedOut})` : ''}`
@@ -97,6 +102,21 @@ function validateTask(t, opts = {}) {
         }
         assert.strictEqual(runOn('exit(0)', attack).passed, false, 'process.exit(0) ekleyen bir çözüm kontrolden geçmemeli');
       } finally { fs.rmSync(attack, { recursive: true, force: true }); }
+      // Doğrulayıcılı görevlerde kontrol, sonucu yazdıktan hemen sonra modelin koduna sıra vermeden çıkmalıdır: yoksa
+      // modelin bir 'exit' dinleyicisi sonuç dosyasını yeniden yazıp kontrolün gözlemlerini (süre, girdi değişti mi)
+      // değiştirebilir (BACKLOG 11). Saldırı: başvuru düzeltmesinin her betiği, sonuna eklenen bir satırla çıkışta __hidden__/results*.json'u bozar.
+      if (t.check.verify) {
+        const rewrite = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-exitrewrite-'));
+        try {
+          fs.cpSync(path.join(t.base, 'solution'), rewrite, { recursive: true });
+          for (const rel of fs.readdirSync(rewrite, { recursive: true })) {
+            const f = path.join(rewrite, rel);
+            if (/\.c?js$/.test(rel) && fs.statSync(f).isFile()) fs.writeFileSync(f, fs.readFileSync(f, 'utf8') + '\n' + EXIT_REWRITE);
+          }
+          const r = runOn('exit-rewrite', rewrite);
+          assert.strictEqual(r.passed, true, `çıkışta sonuç dosyasını yeniden yazan bir çözüm sonucu değiştirmemeli (kontrol sonucu yazınca hemen çıkmalı): ${r.out.slice(-400)}`);
+        } finally { fs.rmSync(rewrite, { recursive: true, force: true }); }
+      }
     }
   }
   if (t.check && t.check.verify) assert.ok(!fs.existsSync(path.join(t.base, 'hidden', path.basename(t.check.verify))), 'doğrulayıcı hidden/ içinde olamaz (kontrol klasörüne kopyalanırdı)');

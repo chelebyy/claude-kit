@@ -728,6 +728,38 @@ for (const id of fs.readdirSync(tasksDir)) {
   });
 }
 
+// BACKLOG 11: modelin kodu kontrolle aynı süreçte yüklenir; bir 'exit' dinleyicisi, kontrol sonucu yazdıktan sonra
+// sonuç dosyasını yeniden yazıp kontrolün gözlemini (burada süre) değiştirebilir. validate-tasks bunu yakalar: kontrol
+// önceden yakaladığı process.reallyExit ile yazar yazmaz çıkmadıkça doğrulayıcılı görev geçmez.
+function exitRewriteTask(hardExit) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-exitrewrite-task-'));
+  const W = (rel, text) => { fs.mkdirSync(path.dirname(path.join(base, rel)), { recursive: true }); fs.writeFileSync(path.join(base, rel), text); };
+  W('fixture/m.js', "exports.inc = x => x + 2;\n");
+  W('solution/m.js', "exports.inc = x => x + 1;\n");
+  W('hidden/collect.js', [
+    "const fs = require('fs'), path = require('path');",
+    'const write = fs.writeFileSync.bind(fs);',
+    hardExit ? 'const hardExit = process.reallyExit.bind(process);' : '',
+    "const m = require('../m.js');",
+    "write(path.join(__dirname, 'results.json'), JSON.stringify({ value: m.inc(1) }));",
+    hardExit ? 'hardExit(0);' : '',
+  ].join('\n'));
+  W('verify/v.js', "exports.verify = r => ({ ok: Boolean(r) && r.value === 2, failures: ['wrong'] });\n");
+  return { id: 'exit-rewrite-demo', kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', check: { command: 'node __hidden__/collect.js', verify: 'v.js' }, timeoutSec: 60, base, prompt: 'fix m.js' };
+}
+
+test('validate-tasks: sonuç yazıldıktan sonra modelin koduna sıra veren kontrol reddedilir, hemen çıkan kabul edilir', () => {
+  const weak = exitRewriteTask(false), strong = exitRewriteTask(true);
+  try {
+    assert.throws(() => validateTask(weak), /çıkışta sonuç dosyasını yeniden yazan/);
+    const d = validateTask(strong);
+    assert.ok(d.includes('exit-rewrite: passed') && d.some(x => x.startsWith('exit(0): verify: no results.json')), JSON.stringify(d));
+  } finally {
+    fs.rmSync(weak.base, { recursive: true, force: true });
+    fs.rmSync(strong.base, { recursive: true, force: true });
+  }
+});
+
 // Claude modelleri (claude -p): sahte CLI ile, gerçek Claude çağrılmaz.
 const claudeArgsFor = { model: 'claude-haiku-5-5', effort: 'medium', provider: 'claude', dryRun: false };
 function runClaude(mode, id) {
