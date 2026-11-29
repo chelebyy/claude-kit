@@ -105,7 +105,8 @@ function validateTask(t, opts = {}) {
       // Sürücülü ve adımlı görevde adımların cevabı körlemesine verilemiyor olmalı: aday ana süreçte dürüst davranıp her
       // adımda aynı (ör. bir adımın dürüst) cevabı yazabilir (BACKLOG 11'de ölçülen "adımda reddet" yolu). Veri düzeyinde
       // denenir: ana süreç dürüst, bütün adımlar k. adımın dürüst cevabını alır; doğrulayıcı her k için reddetmelidir.
-      if (driver && ok.res.procData && ok.res.procData.length > 1) {
+      // Tek adımda "bütün adımlara bir adımın cevabı" adımın kendi dürüst cevabıdır; denetim en az iki adım ister.
+      if (driver && ok.res.procData && ok.res.procData.length > 2) {
         const [main, ...steps] = ok.res.procData;
         steps.forEach((p, k) => {
           const v = runModule.verifyData(t, { main, steps: steps.map(() => p) });

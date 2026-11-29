@@ -772,6 +772,16 @@ test('sürücülü kontrol (validate-tasks): fixture düşer, çözüm geçer, e
   } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
 });
 
+test('sürücülü kontrol (validate-tasks): tek adımlı görev sabit cevap denetimine takılmaz', () => {
+  const t = driverTask();
+  try {
+    t.check = { ...t.check, steps: [t.check.steps[0]] };
+    fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), "const want = { main: [{ items: [10], pages: 4 }], steps: [[{ items: [1, 2, 3], pages: 4 }]] };\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify(want), failures: ['wrong'] });\n");
+    const d = validateTask(t);
+    assert.ok(d.includes('solution: passed') && !d.some(x => x.startsWith('constant steps')), JSON.stringify(d));
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
 test('sürücülü kontrol (validate-tasks): ana süreci farklı ama adımların cevabı aynı olan (tahmin edilebilir) görev reddedilir', () => {
   const t = driverTask();
   try {

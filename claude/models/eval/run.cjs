@@ -1282,7 +1282,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
           // İlk süreç hazırlanmış klasörde; sonraki her süreç için aynı denetimlerle yeni bir klasör hazırlanır.
           const withFiles = (dir, p) => {
             const fp = p && p.files && Object.keys(p.files).length ? applyDriverFiles(task, dir, p.files) : null;
-            return fp ? { env: `check files could not be placed (${fp}); not a model result.` } : { dir };
+            // Model çalıştıktan sonraki arıza modelin sonucudur (OpenShell'de de başarısızlık): "ölçülmedi" seçici yeniden ölçüme açardı.
+            return fp ? { skip: `check files could not be placed (${fp})` } : { dir };
           };
           const dirFor = (i, proc) => {
             if (i === 0) return withFiles(prep.dir, proc);
