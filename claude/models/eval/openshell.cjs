@@ -603,7 +603,7 @@ class OpenShellSession {
 
   // Kontrol sandbox'ı: sağlayıcısız, ağsız. tree: { files: Map(göreli yol -> içerik), dirs } (gizli dosyalar dahil).
   // Dönüş { sandboxError } ya da run.cjs runChecks için { dirs, runOne, close }. Her süreç kendi klasöründe
-  // (/sandbox/c<i>, yeni bir yükleme) ve Node izin modeliyle çalışır: okuma ve yazma yalnızca o klasör, ağ ve alt
+  // (/sandbox/c<rastgele>, yeni bir yükleme) ve Node izin modeliyle çalışır: okuma ve yazma yalnızca o klasör, ağ ve alt
   // süreç kapalı (Windows'taki kontrolle aynı kurallar). Sonuç dosyaları süreç biter bitmez indirilip doğrulanır.
   openCheck(tree) {
     const box = this.create('check', false, 7200);
@@ -639,7 +639,7 @@ class OpenShellSession {
       // Sürücülü kontrol (run.cjs driverScript): betik standart girdiden, yalnızca okuma izniyle; standart çıktı döner,
       // hiçbir dosya indirilmez.
       if (script !== undefined) {
-        const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '-'];
+        const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--no-experimental-sqlite', '-'];
         const t0 = Date.now();
         const r = this.exec(box, argv, { workdir: t.sb, input: script, timeoutMs: ms + this.marginMs });
         const elapsed = Date.now() - t0;

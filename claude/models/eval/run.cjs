@@ -582,13 +582,21 @@ function jsonShapeProblem(text) {
 // çerçeve ise ancak doğrulayıcının yeniden hesapladığı cevabın aynısını taşırsa geçer. Sözleşme bu yüzden "gizli girdiye
 // çalıştırıcının süre sınırı içinde doğru cevap"tır; cevabın modelin hangi fonksiyonundan geldiği ölçülmez (README).
 const FRAME = String.fromCharCode(30) + 'MODEL-EVAL-RESULT ';
+// Sürücülü kontrol sürecinin Node bayrakları (Windows, OpenShell ve validate-tasks aynısını kullanır): yalnızca okuma izni,
+// node:sqlite kapalı (izin modelinin dışında okur ve yazar), betik standart girdiden.
+const DRIVER_NODE_FLAGS = dir => ['--permission', `--allow-fs-read=${dir}`, '--no-experimental-sqlite', '-'];
 const DRIVER_NAME = /^[a-z0-9._-]+\.c?js$/;
 const HIDDEN_FILE = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
 // Sürücüden önce çalışan önsöz: kodlayıcı ve yazma işlevi modelin kodu yüklenmeden yakalanır; yığın dökümü veren v8
 // işlevleri kapatılır (girdiler betiğin içindedir; yığın dökümü onları modelin koduna gösterirdi).
 const DRIVER_PRELUDE = [
   "'use strict';",
-  "const __fs = require('fs'), __v8 = require('v8');",
+  // Node betiğin tam metnini process._eval'da tutar (girdiler ve sürücü kaynağı); modelin kodu yüklenmeden silinir.
+  "delete process._eval; if ('_eval' in process) throw new Error('process._eval could not be removed');",
+  "const __fs = require('fs'), __v8 = require('v8'), __from = Buffer.from.bind(Buffer);",
+  // node:sqlite Node izin modelinin dışında okur ve yazar (ölçüldü); süreç --no-experimental-sqlite ile başlar ve yüklenebiliyorsa
+  // kontrol sonuç vermeden durur (bayrağı tanımayan bir Node sessizce açık bırakılmaz).
+  "let __sqlite = true; try { require('node:sqlite'); } catch { __sqlite = false; } if (__sqlite) throw new Error('node:sqlite is available; the check needs --no-experimental-sqlite');",
   'const __writeSync = __fs.writeSync.bind(__fs), __exit = process.exit.bind(process);',
   'const __quote = JSON.stringify, __keys = Object.keys, __isArr = Array.isArray, __desc = Object.getOwnPropertyDescriptor;',
   'const __isFin = Number.isFinite, __Str = String, __has = Function.prototype.call.bind(Object.prototype.hasOwnProperty);',
@@ -613,7 +621,9 @@ const DRIVER_PRELUDE = [
   "  return s + '}';",
   '}',
   'let __emitted = false;',
-  "const __emit = v => { if (__emitted) throw new Error('EMIT called twice'); __emitted = true; __writeSync(1, '\\n' + " + JSON.stringify(FRAME) + " + __encode(v, 0) + '\\n'); };",
+  // Çerçeve parça parça yazılabilir (engellemeyen boru, EAGAIN): bütün baytlar yazılana kadar sürer.
+  "const __writeAll = s => { const b = __from(s, 'utf8'); let o = 0; while (o < b.length) { try { o += __writeSync(1, b, o, b.length - o); } catch (e) { if (!e || e.code !== 'EAGAIN') throw e; } } };",
+  "const __emit = v => { if (__emitted) throw new Error('EMIT called twice'); __emitted = true; __writeAll('\\n' + " + JSON.stringify(FRAME) + " + __encode(v, 0) + '\\n'); };",
 ].join('\n');
 
 // Görevin süreçleri: ana kontrol (check.input, check.args) ve adımlar (steps[i].input/args/files). input: hidden/
@@ -1061,7 +1071,7 @@ function runCheck(command, work, timeout = 60000, script) {
     }
   }
   if (script !== undefined) {
-    const r = sandboxed(work, exe, ['--permission', `--allow-fs-read=${work}`, '-'], timeout, script);
+    const r = sandboxed(work, exe, DRIVER_NODE_FLAGS(work), timeout, script);
     if (r.error && r.error.code === 'ETIMEDOUT') return { passed: false, timedOut: true };
     return { passed: !r.error && r.status === 0, stdout: r.stdout };
   }
@@ -1720,5 +1730,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
+    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

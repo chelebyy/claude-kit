@@ -71,7 +71,7 @@ function validateTask(t, opts = {}) {
         return { dir };
       };
       const runOne = (command, ms, dir, results, script) => {
-        const perm = script !== undefined ? ['--permission', `--allow-fs-read=${dir}`, '-'] : ['--permission', `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`, ...command.split(' ').slice(1)];
+        const perm = script !== undefined ? runModule.DRIVER_NODE_FLAGS(dir) : ['--permission', `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`, ...command.split(' ').slice(1)];
         const r = spawnSync(process.execPath, perm, { cwd: dir, encoding: 'utf8', timeout: ms || 60000, maxBuffer: 256 * 1024 * 1024, ...(script !== undefined ? { input: script } : {}) });
         out += `${script !== undefined ? '' : r.stdout || ''}${r.stderr || ''}`;
         return { passed: !r.error && r.status === 0, timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT'), stdout: r.stdout };

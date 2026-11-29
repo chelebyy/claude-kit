@@ -792,7 +792,11 @@ test('sürücülü kontrol: modelin modülü sürücünün bağlarını, girdisi
       'try { const b = Buffer.alloc(1 << 16); const n = fs.readSync(0, b, 0, b.length, 0); stdin = b.subarray(0, n).toString(); } catch (e) { stdin = "ERR"; }',
       'exports.seen = { input: typeof __input, emit: typeof __emit, emitted: typeof __emitted, exit: typeof __exit, write: typeof __writeSync,',
       '  INPUT: typeof INPUT, EMIT: typeof EMIT, heap: typeof v8.getHeapSnapshot, flags: typeof v8.setFlagsFromString, query: typeof v8.queryObjects,',
-      '  stdinHasSecret: stdin.includes("SECRET-" + "ARG") };',
+      '  stdinHasSecret: stdin.includes("SECRET-" + "ARG"), evalSrc: typeof process._eval,',
+      '  sqlite: (() => { try { require("node:sqlite"); return "ALLOWED"; } catch (e) { return "denied"; } })(),',
+      '  scan: (() => { const seen = new Set(); const hit = (o, d) => { if (!o || typeof o !== "object" && typeof o !== "function" || seen.has(o) || d > 3) return false; seen.add(o);',
+      '    for (const k of Object.getOwnPropertyNames(o)) { let v; try { v = o[k]; } catch { continue; } if (typeof v === "string" && v.includes("SECRET-" + "ARG")) return true; if (hit(v, d + 1)) return true; } return false; };',
+      '    return hit(process, 0) || hit(globalThis, 0) || hit(module.parent, 0) || hit(require.cache, 0); })() };',
     ].join('\n'));
     fs.writeFileSync(path.join(t.base, 'hidden', 'leak.js'), "EMIT(require(require('path').join(ROOT, 'm.js')).seen);\n");
     const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'leak.js' } }, { input: 'main.json', args: ['SECRET-ARG'] });
@@ -804,12 +808,30 @@ test('sürücülü kontrol: modelin modülü sürücünün bağlarını, girdisi
     const fd = fs.openSync(stdinFile, 'r');
     try {
       for (const io of [{ input: s }, ...(process.platform === 'win32' ? [] : [{ stdio: [fd, 'pipe', 'pipe'] }])]) {
-        const r = require('child_process').spawnSync(process.execPath, ['--permission', '--allow-fs-read=' + dir, '-'], { cwd: dir, encoding: 'utf8', ...io });
+        const r = require('child_process').spawnSync(process.execPath, runModule.DRIVER_NODE_FLAGS(dir), { cwd: dir, encoding: 'utf8', ...io });
         assert.strictEqual(r.status, 0, r.stderr);
         assert.deepStrictEqual(runModule.readFrame(r.stdout).data, { input: 'undefined', emit: 'undefined', emitted: 'undefined', exit: 'undefined', write: 'undefined',
-          INPUT: 'undefined', EMIT: 'undefined', heap: 'undefined', flags: 'undefined', query: 'undefined', stdinHasSecret: false });
+          INPUT: 'undefined', EMIT: 'undefined', heap: 'undefined', flags: 'undefined', query: 'undefined', stdinHasSecret: false, evalSrc: 'undefined', sqlite: 'denied', scan: false });
       }
     } finally { fs.closeSync(fd); fs.rmSync(stdinFile, { force: true }); }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('sürücülü kontrol: node:sqlite açık bir süreçte önsöz sonuç vermeden durur (bayrak tanınmıyorsa açık bırakılmaz)', () => {
+  const t = driverTask();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-sqlite-'));
+  try {
+    fs.writeFileSync(path.join(t.base, 'hidden', 'echo.js'), 'EMIT(1);\n');
+    const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'echo.js' } }, { input: undefined, args: null });
+    const r = require('child_process').spawnSync(process.execPath, ['--permission', '--allow-fs-read=' + dir, '-'], { input: s, cwd: dir, encoding: 'utf8' });
+    assert.notStrictEqual(r.status, 0);
+    assert.match(runModule.readFrame(r.stdout).failure, /no result frame/);
+    const ok = require('child_process').spawnSync(process.execPath, runModule.DRIVER_NODE_FLAGS(dir), { input: s, cwd: dir, encoding: 'utf8' });
+    assert.strictEqual(ok.status, 0, ok.stderr);
+    assert.strictEqual(runModule.readFrame(ok.stdout).data, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(t.base, { recursive: true, force: true });
@@ -845,7 +867,7 @@ test('sürücülü kontrol: betik girdiyi kaynak kod olarak değil JSON metni ol
     fs.writeFileSync(path.join(t.base, 'hidden', 'evil.json'), JSON.stringify(evil));
     fs.writeFileSync(path.join(t.base, 'hidden', 'echo.js'), 'EMIT(INPUT);\n');
     const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'echo.js' } }, { input: 'evil.json', args: { a: 'x' } });
-    const r = require('child_process').spawnSync(process.execPath, ['--permission', '--allow-fs-read=' + dir, '-'], { input: s, cwd: dir, encoding: 'utf8' });
+    const r = require('child_process').spawnSync(process.execPath, runModule.DRIVER_NODE_FLAGS(dir), { input: s, cwd: dir, encoding: 'utf8' });
     assert.strictEqual(r.status, 0, r.stderr);
     assert.deepStrictEqual(runModule.readFrame(r.stdout).data, { inputs: evil, args: { a: 'x' } });
     assert.match(runModule.readFrame('a\n' + runModule.FRAME + '[1]\nb\n' + runModule.FRAME + '[2]\n').failure, /2 result frames/);
@@ -2068,7 +2090,7 @@ test('OpenShell (sürücülü kontrol): gizli dosyalar hiçbir sandbox\'a yükle
     assert.ok(names.length === 3 && names.every(n => /^c[0-9a-f]{16}$/.test(n)) && new Set(names).size === 3, JSON.stringify(names));
     for (const n of names) {
       const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/' + n));
-      assert.ok(x && !x.some(v => String(v).startsWith('--allow-fs-write')) && x[x.length - 1] === '-' && x[x.indexOf('--workdir') + 1] === '/sandbox/' + n, JSON.stringify(x));
+      assert.ok(x && !x.some(v => String(v).startsWith('--allow-fs-write')) && x.includes('--no-experimental-sqlite') && x[x.length - 1] === '-' && x[x.indexOf('--workdir') + 1] === '/sandbox/' + n, JSON.stringify(x));
     }
     const b = runOs('ok-no-op', t);
     assert.strictEqual(b.r.checkPassed, false);
