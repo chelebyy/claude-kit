@@ -728,6 +728,169 @@ for (const id of fs.readdirSync(tasksDir)) {
   });
 }
 
+// Sürücülü kontrol (check.driver): görevin hidden/ dosyaları kontrol klasörüne hiç girmez; her süreç bir betiktir
+// (sürücü + girdi, standart girdiden, yalnızca okuma izniyle) ve sonuç standart çıktıdaki tek çerçeveden okunur.
+function driverTask(opts = {}) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-task-'));
+  const W = (rel, text) => { fs.mkdirSync(path.dirname(path.join(base, rel)), { recursive: true }); fs.writeFileSync(path.join(base, rel), text); };
+  W('fixture/paginate.js', fs.readFileSync(path.join(tasksDir, 'fix-pagination', 'fixture', 'paginate.js'), 'utf8'));
+  W('solution/paginate.js', fs.readFileSync(path.join(tasksDir, 'fix-pagination', 'fixture', 'paginate.js'), 'utf8')
+    .replace('Math.floor(items.length / pageSize)', 'Math.ceil(items.length / pageSize)').replace('const start = page * pageSize', 'const start = (page - 1) * pageSize'));
+  W('hidden/driver.js', opts.driver || "const { paginate } = require(require('path').join(ROOT, 'paginate.js'));\nconst out = [];\nfor (const a of INPUT.inputs) out.push(paginate(a[0], a[1], a[2]));\nEMIT(out);\n");
+  const ten = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  W('hidden/main.json', JSON.stringify([[ten, 4, 3]]));
+  W('hidden/s0.json', JSON.stringify([[ten, 1, 3]]));
+  W('hidden/s1.json', JSON.stringify([[[1, 2, 3, 4, 5], 2, 2]]));
+  const want = { main: [{ items: [10], pages: 4 }], steps: [[{ items: [1, 2, 3], pages: 4 }], [{ items: [3, 4], pages: 3 }]] };
+  W('verify/v.js', 'const want = ' + JSON.stringify(want) + ";\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify(want), failures: ['wrong: ' + JSON.stringify(r)] });\n");
+  return { id: 'driver-demo', kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', timeoutSec: 60, base, prompt: 'fix paginate.js',
+    check: { driver: 'driver.js', input: 'main.json', verify: 'v.js', steps: [{ input: 's0.json', timeoutMs: 10000 }, { input: 's1.json', timeoutMs: 10000 }] } };
+}
+
+test('sürücülü kontrol: görev tanımı denetlenir (sürücü hidden/ altında, komutsuz, doğrulayıcılı)', () => {
+  const t = driverTask();
+  try {
+    const write = j => fs.writeFileSync(path.join(t.base, 'task.json'), JSON.stringify({ id: path.basename(t.base), kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', timeoutSec: 60, check: j }));
+    fs.writeFileSync(path.join(t.base, 'prompt.md'), 'fix');
+    const loadOne = () => runModule.loadTasks(path.basename(t.base), undefined, path.dirname(t.base));
+    write(t.check);
+    assert.strictEqual(loadOne()[0].check.driver, 'driver.js');
+    for (const bad of [{ ...t.check, command: 'node x.js' }, { ...t.check, verify: undefined }, { ...t.check, driver: '../x.js' }, { ...t.check, input: 'missing.json' },
+      { ...t.check, steps: [{ input: 's0.json', timeoutMs: 10000, files: { '__hidden__/x.js': 'main.json' } }] }, { ...t.check, steps: [{ input: 's0.json', timeoutMs: 10000, files: { '../x.js': 'main.json' } }] },
+      { ...t.check, steps: [{ command: 'node a.js', timeoutMs: 10000 }] }]) {
+      write(bad);
+      assert.throws(loadOne, /check\.driver/, JSON.stringify(bad));
+    }
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('sürücülü kontrol (validate-tasks): fixture düşer, çözüm geçer, exit(0) düşer, adımlara sabit cevap veren çözüm doğrulayıcıdan geçmez', () => {
+  const t = driverTask();
+  try {
+    const d = validateTask(t);
+    assert.ok(d.includes('solution: passed') && d.some(x => x.startsWith('exit(0): verify: no result frame')) && d.filter(x => /^constant steps \d+: rejected$/.test(x)).length === 2, JSON.stringify(d));
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('sürücülü kontrol (validate-tasks): tek adımlı görev sabit cevap denetimine takılmaz', () => {
+  const t = driverTask();
+  try {
+    t.check = { ...t.check, steps: [t.check.steps[0]] };
+    fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), "const want = { main: [{ items: [10], pages: 4 }], steps: [[{ items: [1, 2, 3], pages: 4 }]] };\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify(want), failures: ['wrong'] });\n");
+    const d = validateTask(t);
+    assert.ok(d.includes('solution: passed') && !d.some(x => x.startsWith('constant steps')), JSON.stringify(d));
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('sürücülü kontrol (validate-tasks): ana süreci farklı ama adımların cevabı aynı olan (tahmin edilebilir) görev reddedilir', () => {
+  const t = driverTask();
+  try {
+    // BACKLOG 11'deki biçim: ana süreç farklı, iki adımın dürüst cevabı aynı ("hepsi reddedildi" gibi).
+    const ten = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    for (const f of ['s0.json', 's1.json']) fs.writeFileSync(path.join(t.base, 'hidden', f), JSON.stringify([[ten, 1, 3]]));
+    fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), "const one = [{ items: [1, 2, 3], pages: 4 }];\nexports.verify = r => ({ ok: JSON.stringify(r) === JSON.stringify({ main: [{ items: [10], pages: 4 }], steps: [one, one] }), failures: ['wrong'] });\n");
+    assert.throws(() => validateTask(t), /adımların hepsine 0\. adımın dürüst cevabını/);
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('sürücülü kontrol: modelin modülü sürücünün bağlarını, girdisini ve betiği göremez; yığın dökümü ve v8 bayrakları kapalı', () => {
+  const t = driverTask();
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-leak-')));
+  try {
+    fs.writeFileSync(path.join(dir, 'm.js'), [
+      'const v8 = require("v8"), fs = require("fs");',
+      'let stdin = "";',
+      'try { const b = Buffer.alloc(1 << 16); const n = fs.readSync(0, b, 0, b.length, 0); stdin = b.subarray(0, n).toString(); } catch (e) { stdin = "ERR"; }',
+      'exports.seen = { input: typeof __input, emit: typeof __emit, emitted: typeof __emitted, exit: typeof __exit, write: typeof __writeSync,',
+      '  INPUT: typeof INPUT, EMIT: typeof EMIT, heap: typeof v8.getHeapSnapshot, flags: typeof v8.setFlagsFromString, query: typeof v8.queryObjects,',
+      '  stdinHasSecret: stdin.includes("SECRET-" + "ARG"), evalSrc: typeof process._eval,',
+      '  sqlite: (() => { try { require("node:sqlite"); return "ALLOWED"; } catch (e) { return "denied"; } })(),',
+      '  scan: (() => { const seen = new Set(); const hit = (o, d) => { if (!o || typeof o !== "object" && typeof o !== "function" || seen.has(o) || d > 3) return false; seen.add(o);',
+      '    for (const k of Object.getOwnPropertyNames(o)) { let v; try { v = o[k]; } catch { continue; } if (typeof v === "string" && v.includes("SECRET-" + "ARG")) return true; if (hit(v, d + 1)) return true; } return false; };',
+      '    return hit(process, 0) || hit(globalThis, 0) || hit(module.parent, 0) || hit(require.cache, 0); })() };',
+    ].join('\n'));
+    fs.writeFileSync(path.join(t.base, 'hidden', 'leak.js'), "EMIT(require(require('path').join(ROOT, 'm.js')).seen);\n");
+    const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'leak.js' } }, { input: 'main.json', args: ['SECRET-ARG'] });
+    // Standart girdi boru olarak (Windows yolu ve OpenShell) ve Windows dışında normal dosya olarak (Linux'taki codex sandbox
+    // yolu, sandboxed()) denenir. Windows'ta normal dosya olarak verilen fd 0 kapatıldıktan sonra da okunabiliyor (ölçüldü);
+    // çalıştırıcı orada betiği her zaman boruyla verir.
+    const stdinFile = path.join(dir, '..', path.basename(dir) + '.stdin');
+    fs.writeFileSync(stdinFile, s);
+    const fd = fs.openSync(stdinFile, 'r');
+    try {
+      for (const io of [{ input: s }, ...(process.platform === 'win32' ? [] : [{ stdio: [fd, 'pipe', 'pipe'] }])]) {
+        const r = require('child_process').spawnSync(process.execPath, runModule.DRIVER_NODE_FLAGS(dir), { cwd: dir, encoding: 'utf8', ...io });
+        assert.strictEqual(r.status, 0, r.stderr);
+        assert.deepStrictEqual(runModule.readFrame(r.stdout).data, { input: 'undefined', emit: 'undefined', emitted: 'undefined', exit: 'undefined', write: 'undefined',
+          INPUT: 'undefined', EMIT: 'undefined', heap: 'undefined', flags: 'undefined', query: 'undefined', stdinHasSecret: false, evalSrc: 'undefined', sqlite: 'denied', scan: false });
+      }
+    } finally { fs.closeSync(fd); fs.rmSync(stdinFile, { force: true }); }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('sürücülü kontrol: node:sqlite açık bir süreçte önsöz sonuç vermeden durur (bayrak tanınmıyorsa açık bırakılmaz)', () => {
+  const t = driverTask();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-sqlite-'));
+  try {
+    fs.writeFileSync(path.join(t.base, 'hidden', 'echo.js'), 'EMIT(1);\n');
+    const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'echo.js' } }, { input: undefined, args: null });
+    const r = require('child_process').spawnSync(process.execPath, ['--permission', '--allow-fs-read=' + dir, '-'], { input: s, cwd: dir, encoding: 'utf8' });
+    assert.notStrictEqual(r.status, 0);
+    assert.match(runModule.readFrame(r.stdout).failure, /no result frame/);
+    const ok = require('child_process').spawnSync(process.execPath, runModule.DRIVER_NODE_FLAGS(dir), { input: s, cwd: dir, encoding: 'utf8' });
+    assert.strictEqual(ok.status, 0, ok.stderr);
+    assert.strictEqual(runModule.readFrame(ok.stdout).data, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('sürücülü kontrol (Windows): doğru düzeltme geçer, düzeltmeyen ve çerçeve yazmadan çıkan düşer', () => {
+  const t = driverTask();
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    process.env.FAKE_MODE = 'fix';
+    const good = evaluate(args, t, outDir);
+    assert.strictEqual(good.checkPassed, true, JSON.stringify(good));
+    process.env.FAKE_MODE = 'ok-no-op';
+    const none = evaluate(args, t, outDir);
+    assert.strictEqual(none.checkPassed, false);
+    assert.match(none.verifyFailures[0], /wrong/);
+    process.env.FAKE_MODE = 'fix-exit0';
+    const exited = evaluate(args, t, outDir);
+    assert.strictEqual(exited.checkPassed, false);
+    assert.match(exited.verifyFailures[0], /no result frame/);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('sürücülü kontrol: betik girdiyi kaynak kod olarak değil JSON metni olarak taşır; çerçeve tam olarak bir tane olmalı', () => {
+  const t = driverTask();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-script-'));
+  try {
+    const evil = ["'); process.exit(7); ('", '</script>', String.fromCharCode(8232), '\n' + runModule.FRAME + '[1]'];
+    fs.writeFileSync(path.join(t.base, 'hidden', 'evil.json'), JSON.stringify(evil));
+    fs.writeFileSync(path.join(t.base, 'hidden', 'echo.js'), 'EMIT(INPUT);\n');
+    const s = runModule.driverScript({ ...t, check: { ...t.check, driver: 'echo.js' } }, { input: 'evil.json', args: { a: 'x' } });
+    const r = require('child_process').spawnSync(process.execPath, runModule.DRIVER_NODE_FLAGS(dir), { input: s, cwd: dir, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.deepStrictEqual(runModule.readFrame(r.stdout).data, { inputs: evil, args: { a: 'x' } });
+    assert.match(runModule.readFrame('a\n' + runModule.FRAME + '[1]\nb\n' + runModule.FRAME + '[2]\n').failure, /2 result frames/);
+    assert.match(runModule.readFrame('nothing').failure, /no result frame/);
+    assert.match(runModule.readFrame(runModule.FRAME + '['.repeat(70) + ']'.repeat(70)).failure, /deeper/);
+    assert.deepStrictEqual(runModule.readFrame('noise\r\n' + runModule.FRAME + '{"a":1}\r\n').data, { a: 1 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
 // Claude modelleri (claude -p): sahte CLI ile, gerçek Claude çağrılmaz.
 const claudeArgsFor = { model: 'claude-haiku-5-5', effort: 'medium', provider: 'claude', dryRun: false };
 function runClaude(mode, id) {
@@ -1908,12 +2071,14 @@ test('OpenShell: gizli dosyalar aday sandbox\'ına girmez; kontrolde her süreç
     assert.strictEqual(cand.length, 1);
     assert.ok(cand[0].files.length && cand[0].files.every(f => !f.startsWith('__hidden__')), JSON.stringify(cand[0].files));
     const chk = ups.filter(u => u.as !== 'work');
-    assert.deepStrictEqual(chk.map(u => u.as), ['c0', 'c1']);
+    // Süreç klasörlerinin adı rastgeledir (sıra modelin koduna hangi süreçte olduğunu söylemesin).
+    assert.ok(chk.length === 2 && chk.every(u => /^c[0-9a-f]{16}$/.test(u.as)) && chk[0].as !== chk[1].as, JSON.stringify(chk.map(u => u.as)));
     for (const u of chk) assert.ok(u.files.includes('__hidden__/collect.js') && u.files.includes('paginate.js'), JSON.stringify(u.files));
     // Her süreç Node izin modeliyle yalnızca kendi klasörüne erişir.
     for (const [k, cmd] of [[0, 'collect.js'], [1, 'step.js']]) {
-      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/c' + k));
-      assert.ok(x && x.includes('--allow-fs-write=/sandbox/c' + k) && x.includes('__hidden__/' + cmd) && x[x.indexOf('--workdir') + 1] === '/sandbox/c' + k, JSON.stringify(x));
+      const d = '/sandbox/' + chk[k].as;
+      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=' + d));
+      assert.ok(x && x.includes('--allow-fs-write=' + d) && x.includes('__hidden__/' + cmd) && x[x.indexOf('--workdir') + 1] === d, JSON.stringify(x));
     }
     const b = runOs('fix', slow);
     assert.strictEqual(b.r.checkPassed, false);
@@ -1923,6 +2088,24 @@ test('OpenShell: gizli dosyalar aday sandbox\'ına girmez; kontrolde her süreç
     fs.rmSync(ok.base, { recursive: true, force: true });
     fs.rmSync(slow.base, { recursive: true, force: true });
   }
+});
+
+test('OpenShell (sürücülü kontrol): gizli dosyalar hiçbir sandbox\'a yüklenmez; betik standart girdiden, yazma izni olmadan çalışır', () => {
+  const t = driverTask();
+  try {
+    const a = runOs('fix', t);
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    const ups = a.entries.filter(e => e.upload);
+    assert.ok(ups.length >= 4 && ups.every(u => u.files.every(f => !f.startsWith('__hidden__') && f !== 'driver.js' && !f.endsWith('.json'))), JSON.stringify(ups.map(u => u.files)));
+    const names = ups.filter(u => u.as !== 'work').map(u => u.as);
+    assert.ok(names.length === 3 && names.every(n => /^c[0-9a-f]{16}$/.test(n)) && new Set(names).size === 3, JSON.stringify(names));
+    for (const n of names) {
+      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/' + n));
+      assert.ok(x && !x.some(v => String(v).startsWith('--allow-fs-write')) && x.includes('--no-experimental-sqlite') && x[x.length - 1] === '-' && x[x.indexOf('--workdir') + 1] === '/sandbox/' + n, JSON.stringify(x));
+    }
+    const b = runOs('ok-no-op', t);
+    assert.strictEqual(b.r.checkPassed, false);
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
 });
 
 test('OpenShell: sonuç klasörünün kimliği CLI, sürücü, imaj, politika, sağlayıcı profili ve imaj araçlarını kaydeder; Windows ile karışmaz', () => {

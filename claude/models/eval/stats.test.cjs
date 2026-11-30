@@ -132,6 +132,7 @@ function frozenSummary(model, ids, passFor, over = {}) {
     model, effort: 'high', split: 'frozen', repeats: 3,
     taskVersions: Object.fromEntries(ids.map(id => [id, { split: 'frozen', version: 1 }])),
     tasks: ids.flatMap(id => runs(id, [1, 2, 3].map(k => passFor(id, k)))),
+    environment: { backend: 'openshell' },
     ...over,
   };
 }
@@ -144,6 +145,16 @@ test('onay: kilitli setin tamamı, 3 tam tekrar ve eşit sonuç geçer', () => {
   const a = frozenSummary('a', IDS, () => true), b = frozenSummary('gpt-base', IDS, () => true);
   const r = approvalCheck(a, b, EXP, OK);
   assert.strictEqual(r.blockers.length, 0, JSON.stringify(r.blockers));
+});
+
+test('onay: Codex modeli Windows arka ucunda ölçülmüşse geçmez (aday görev setini okuyabilir); Claude modeli için bu engel yok', () => {
+  const b = frozenSummary('gpt-base', IDS, () => true);
+  const win = frozenSummary('a', IDS, () => true, { environment: { backend: 'windows' } });
+  assert.ok(approvalCheck(win, b, EXP, OK).blockers.some(x => /A: Codex modeli OpenShell dışında/.test(x)));
+  assert.ok(approvalCheck(frozenSummary('a', IDS, () => true, { environment: undefined }), b, EXP, OK).blockers.some(x => /A: Codex modeli OpenShell dışında/.test(x)));
+  const reg = { codex: {}, claude: { 'claude-base': { status: 'approved', role: 'reviewer' } } };
+  const ca = frozenSummary('claude-a', IDS, () => true, { environment: { backend: 'windows' } }), cb = frozenSummary('claude-base', IDS, () => true, { environment: { backend: 'windows' } });
+  assert.ok(!approvalCheck(ca, cb, EXP, { role: 'reviewer', registry: reg }).blockers.some(x => /OpenShell/.test(x)));
 });
 
 test('onay: yarım kalmış çalıştırma (eksik görev ya da eksik deneme) geçmez', () => {

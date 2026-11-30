@@ -179,12 +179,24 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDir
       if (task.version !== undefined && !(Number.isInteger(task.version) && task.version >= 1)) throw new Error(`${e.name}: version pozitif bir tam sayı olmalı`);
       if (fs.existsSync(path.join(base, 'fixture', HIDDEN_DIR))) throw new Error(`${e.name}: fixture ${HIDDEN_DIR}/ içeremez`);
       if (task.check && task.check.verify !== undefined && (typeof task.check.verify !== 'string' || !/^[a-z0-9._-]+\.c?js$/.test(task.check.verify) || !fs.existsSync(path.join(base, 'verify', task.check.verify)))) throw new Error(`${e.name}: check.verify verify/ klasöründe bir dosya olmalı`);
-      if (task.check && task.check.steps !== undefined) {
+      if (task.check && task.check.steps !== undefined && task.check.driver === undefined) {
         const st = task.check.steps;
         const okStep = x => x && typeof x.command === 'string' && /^node [A-Za-z0-9_./ -]+$/.test(x.command) &&
           Number.isInteger(x.timeoutMs) && x.timeoutMs >= 1000 && x.timeoutMs <= 600000;
         if (!Array.isArray(st) || !st.length || st.length > 10 || !st.every(okStep) || !task.check.verify) {
           throw new Error(`${e.name}: check.steps 1-10 adım olmalı (node komutu, timeoutMs 1000-600000) ve check.verify gerektirir`);
+        }
+      }
+      if (task.check && task.check.driver !== undefined) {
+        const c = task.check, hid = path.join(base, 'hidden');
+        const okFile = f => typeof f === 'string' && HIDDEN_FILE.test(f) && !f.split('/').some(p => p === '.' || p === '..') && fs.statSync(path.join(hid, ...f.split('/')), { throwIfNoEntry: false })?.isFile();
+        const okFiles = x => x === undefined || (x && typeof x === 'object' && !Array.isArray(x) && Object.entries(x).every(([d, s]) => HIDDEN_FILE.test(d) && !d.split('/').some(p => p === '.' || p === '..' || p.toLowerCase() === '.codex' || p.toLowerCase() === HIDDEN_DIR) && okFile(s)));
+        const okInput = i => i === undefined || okFile(i) || (i && typeof i === 'object' && !Array.isArray(i) && Object.keys(i).length > 0 && Object.values(i).every(okFile));
+        const okProc = x => okInput(x.input) && okFiles(x.files);
+        const okStepD = x => x && x.command === undefined && Number.isInteger(x.timeoutMs) && x.timeoutMs >= 1000 && x.timeoutMs <= 600000 && okProc(x);
+        if (typeof c.driver !== 'string' || !DRIVER_NAME.test(c.driver) || !okFile(c.driver) || c.command !== undefined || !c.verify || !okProc(c) ||
+          (c.steps !== undefined && (!Array.isArray(c.steps) || !c.steps.length || c.steps.length > 10 || !c.steps.every(okStepD)))) {
+          throw new Error(`${e.name}: check.driver hidden/ altında bir dosya olmalı, check.command ile birlikte kullanılmaz, check.verify gerektirir; input ve files hidden/ dosyalarını gösterir; adımlar komutsuzdur (1-10, timeoutMs 1000-600000)`);
         }
       }
       if (task.check && task.check.fixturePasses !== undefined && !(task.check.fixturePasses === true && Array.isArray(task.claims) && task.claims.length)) {
@@ -560,6 +572,109 @@ function jsonShapeProblem(text) {
   }
   return null;
 }
+// --- Sürücülü kontrol (check.driver) ---
+// Gizli kontrolün güvenilen tarafı çalıştırıcıdadır: görevin hidden/ dosyaları kontrol klasörüne hiç kopyalanmaz ve
+// kontrol süreci diskten hiçbir şey geri okutmaz. Her süreç (ana kontrol ve her adım) için çalıştırıcı, sürücü kodunu
+// (hidden/<check.driver>) ve o sürecin girdisini taşıyan bir betik kurar; betik standart girdiden
+// `node --permission --allow-fs-read=<kontrol klasörü> -` ile çalışır (yazma, ağ, alt süreç, worker yok). Sürücü
+// modelin kodunu yükler, girdileri verir ve cevabı EMIT ile standart çıktıya tek bir çerçeveli satır olarak yazar.
+// Modelin kodu aynı süreçte çalıştığı için çerçeveyi kendisi de yazabilir: iki çerçeve başarısızlıktır, tek bir sahte
+// çerçeve ise ancak doğrulayıcının yeniden hesapladığı cevabın aynısını taşırsa geçer. Sözleşme bu yüzden "gizli girdiye
+// çalıştırıcının süre sınırı içinde doğru cevap"tır; cevabın modelin hangi fonksiyonundan geldiği ölçülmez (README).
+const FRAME = String.fromCharCode(30) + 'MODEL-EVAL-RESULT ';
+// Sürücülü kontrol sürecinin Node bayrakları (Windows, OpenShell ve validate-tasks aynısını kullanır): yalnızca okuma izni,
+// node:sqlite kapalı (izin modelinin dışında okur ve yazar), betik standart girdiden.
+const DRIVER_NODE_FLAGS = dir => ['--permission', `--allow-fs-read=${dir}`, '--no-experimental-sqlite', '-'];
+const DRIVER_NAME = /^[a-z0-9._-]+\.c?js$/;
+const HIDDEN_FILE = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
+// Sürücüden önce çalışan önsöz: kodlayıcı ve yazma işlevi modelin kodu yüklenmeden yakalanır; yığın dökümü veren v8
+// işlevleri kapatılır (girdiler betiğin içindedir; yığın dökümü onları modelin koduna gösterirdi).
+const DRIVER_PRELUDE = [
+  "'use strict';",
+  // Node betiğin tam metnini process._eval'da tutar (girdiler ve sürücü kaynağı); modelin kodu yüklenmeden silinir.
+  "delete process._eval; if ('_eval' in process) throw new Error('process._eval could not be removed');",
+  "const __fs = require('fs'), __v8 = require('v8'), __from = Buffer.from.bind(Buffer);",
+  // node:sqlite Node izin modelinin dışında okur ve yazar (ölçüldü); süreç --no-experimental-sqlite ile başlar ve yüklenebiliyorsa
+  // kontrol sonuç vermeden durur (bayrağı tanımayan bir Node sessizce açık bırakılmaz).
+  "let __sqlite = true; try { require('node:sqlite'); } catch { __sqlite = false; } if (__sqlite) throw new Error('node:sqlite is available; the check needs --no-experimental-sqlite');",
+  'const __writeSync = __fs.writeSync.bind(__fs), __exit = process.exit.bind(process);',
+  'const __quote = JSON.stringify, __keys = Object.keys, __isArr = Array.isArray, __desc = Object.getOwnPropertyDescriptor;',
+  'const __isFin = Number.isFinite, __Str = String, __has = Function.prototype.call.bind(Object.prototype.hasOwnProperty);',
+  // Standart girdi (betiğin kendisi) kapatılır: Linux'ta girdi normal bir dosyadır ve baştan yeniden okunabilirdi.
+  // Yalnızca normal dosyaysa: pipe ya da soket zaten sonuna kadar okunmuştur ve geri sarılamaz. Kapatılan fd 0 hemen izinli
+  // kontrol klasörüyle doldurulur (okuma EISDIR verir): boş kalırsa sonraki open() onu alıyor ve macOS'ta libuv o tanımlayıcıyı
+  // uv__close ile kapatırken süreci "fd > STDERR_FILENO" assert'iyle düşürüyordu (CI, Node 22 ve 26). Yol --allow-fs-read'deki
+  // haliyle açılır; '.' macOS'ta /private/var/... olarak çözülüp izin listesiyle eşleşmiyordu.
+  "try { if (__fs.fstatSync(0).isFile()) { __fs.closeSync(0); const __a = process.execArgv.find(a => a.startsWith('--allow-fs-read=')); if (__a !== undefined) { const __f = __fs.openSync(__a.slice('--allow-fs-read='.length), 'r'); if (__f !== 0) __fs.closeSync(__f); } } } catch {}",
+  "for (const k of ['getHeapSnapshot', 'writeHeapSnapshot', 'queryObjects', 'setHeapSnapshotNearHeapLimit', 'setFlagsFromString']) { try { Object.defineProperty(__v8, k, { value: undefined, writable: false, configurable: false }); } catch {} }",
+  'function __encode(v, depth) {',
+  "  if (depth > 64) throw new Error('result too deep');",
+  "  if (v === null || v === undefined) return 'null';",
+  '  const t = typeof v;',
+  "  if (t === 'string') return __quote(v);",
+  "  if (t === 'number') return __isFin(v) ? __Str(v) : 'null';",
+  "  if (t === 'boolean') return v ? 'true' : 'false';",
+  "  if (t !== 'object') return 'null';",
+  "  let s = __isArr(v) ? '[' : '{', first = true;",
+  '  if (__isArr(v)) {',
+  "    for (let i = 0; i < v.length; i++) { const d = __desc(v, __Str(i)); s += (i ? ',' : '') + (d && __has(d, 'value') ? __encode(d.value, depth + 1) : 'null'); }",
+  "    return s + ']';",
+  '  }',
+  '  const ks = __keys(v);',
+  "  for (let i = 0; i < ks.length; i++) { const d = __desc(v, ks[i]); if (!d || !__has(d, 'value')) continue; s += (first ? '' : ',') + __quote(__Str(ks[i])) + ':' + __encode(d.value, depth + 1); first = false; }",
+  "  return s + '}';",
+  '}',
+  'let __emitted = false;',
+  // Çerçeve parça parça yazılabilir (engellemeyen boru, EAGAIN): bütün baytlar yazılana kadar sürer.
+  "const __writeAll = s => { const b = __from(s, 'utf8'); let o = 0; while (o < b.length) { try { o += __writeSync(1, b, o, b.length - o); } catch (e) { if (!e || e.code !== 'EAGAIN') throw e; } } };",
+  "const __emit = v => { if (__emitted) throw new Error('EMIT called twice'); __emitted = true; __writeAll('\\n' + " + JSON.stringify(FRAME) + " + __encode(v, 0) + '\\n'); };",
+].join('\n');
+
+// Görevin süreçleri: ana kontrol (check.input, check.args) ve adımlar (steps[i].input/args/files). input: hidden/
+// altındaki bir JSON dosyası ya da { ad: dosya } eşlemi; args: düz değer; files: { <kontrol klasöründeki yol>: <hidden/ altındaki dosya> }
+// (o süreçten önce kontrol klasörüne konur, ör. test görevlerinde değişken uygulama).
+function driverProcs(task) {
+  const c = task.check;
+  const one = (x, i) => ({ input: x.input, args: x.args === undefined ? null : x.args, files: x.files || {}, timeoutMs: x.timeoutMs, step: i });
+  return [one(c, undefined), ...(Array.isArray(c.steps) ? c.steps : []).map((st, i) => one(st, i))];
+}
+function driverScript(task, proc) {
+  const hidden = path.join(task.base, 'hidden');
+  const src = fs.readFileSync(path.join(hidden, task.check.driver), 'utf8');
+  const readJson = f => JSON.parse(fs.readFileSync(path.join(hidden, ...f.split('/')), 'utf8'));
+  // input: tek dosya (inputs = içeriği) ya da { ad: dosya } (inputs = { ad: içerik }).
+  const inputs = !proc.input ? null : typeof proc.input === 'string' ? readJson(proc.input) : Object.fromEntries(Object.entries(proc.input).map(([k, f]) => [k, readJson(f)]));
+  // Girdi betiğe JSON metni olarak gömülür ve JSON.parse ile açılır (kaynak kod olarak yorumlanmaz).
+  const input = JSON.stringify(JSON.stringify({ inputs, args: proc.args }));
+  // Bütün betik tek bir fonksiyonun içindedir: `node -` betiğin üst düzey bağlarını global sözcüksel kapsama koyar ve
+  // modelin modülleri onları adıyla okuyabilirdi (girdiler, args, EMIT). Fonksiyon içindeki bağlara adla ulaşılamaz.
+  return '(function () {\n' + DRIVER_PRELUDE + '\nconst __input = JSON.parse(' + input + ');\n' +
+    '(function (INPUT, ROOT, EMIT, require) {\n' + src + '\n})(__input, process.cwd(), __emit, require);\n' +
+    "if (!__emitted) throw new Error('driver did not EMIT');\n__exit(0);\n})();\n";
+}
+// Standart çıktıdaki çerçeve: tam olarak bir tane olmalı; sonuç dosyasıyla aynı sınırlar.
+function readFrame(stdout) {
+  const frames = String(stdout || '').split(/\r?\n/).filter(l => l.startsWith(FRAME));
+  if (frames.length !== 1) return { failure: frames.length ? `${frames.length} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
+  const text = frames[0].slice(FRAME.length);
+  if (text.length > RESULTS_MAX) return { failure: 'result frame too large' };
+  const shape = jsonShapeProblem(text);
+  if (shape) return { failure: `result frame rejected: ${shape}` };
+  try { return { data: JSON.parse(text) }; } catch { return { failure: 'result frame is not valid JSON' }; }
+}
+// files girdisini kontrol klasörüne koyar (var olan dosyanın yerine). Sorun varsa nedenini döndürür.
+function applyDriverFiles(task, dir, files) {
+  try {
+    for (const [dst, src] of Object.entries(files)) {
+      const f = path.join(dir, ...dst.split('/'));
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.rmSync(f, { force: true });
+      fs.writeFileSync(f, fs.readFileSync(path.join(task.base, 'hidden', ...src.split('/'))), { flag: 'wx' });
+    }
+  } catch (e) { return e.code || e.message; }
+  return null;
+}
+
 // --- Birleşik diff (değişiklik kaydı) ---
 const PATCH_MAX = 1024 * 1024;
 const LCS_MAX = 4000000;
@@ -710,24 +825,30 @@ function readResultsFile(dir, name) {
 function runChecks(task, dirs, runOne) {
   const out = { passed: false };
   const steps = Array.isArray(task.check.steps) ? task.check.steps : [];
-  const procs = [{ command: task.check.command, timeoutMs: task.check.timeoutMs, results: 'results.json' },
-    ...steps.map((st, i) => ({ command: st.command, timeoutMs: st.timeoutMs, results: `results-step${i}.json`, step: i }))];
+  const driver = Boolean(task.check.driver);
+  // Sürücülü görevde (check.driver) her süreç bir betiktir (driverScript); runOne onu standart girdiden çalıştırır ve
+  // standart çıktıyı döndürür; sonuç çerçeveden okunur (readFrame). Eski biçimde sonuç __hidden__/results*.json'dur.
+  const procs = driver ? driverProcs(task).map(p => ({ ...p, script: driverScript(task, p) }))
+    : [{ command: task.check.command, timeoutMs: task.check.timeoutMs, results: 'results.json' },
+      ...steps.map((st, i) => ({ command: st.command, timeoutMs: st.timeoutMs, results: `results-step${i}.json`, step: i }))];
   const data = [];
   for (const p of procs) {
-    const d = dirs(data.length);
+    const d = dirs(data.length, p);
     if (d.env) return { environmentError: d.env };
     if (d.skip) return { checkSkipped: d.skip };
-    const c = runOne(p.command, p.timeoutMs, d.dir, p.results);
+    const c = runOne(p.command, p.timeoutMs, d.dir, p.results, p.script);
     if (c.sandboxError) return { sandboxError: c.sandboxError };
     if (!c.passed) {
       if (c.timedOut) { out.timedOut = true; if (p.step !== undefined) out.stepTimedOut = p.step; }
       else if (p.step !== undefined) out.stepFailed = p.step;
       return out;
     }
-    data.push(task.check.verify ? readResultsFile(d.dir, p.results) : { data: null });
+    data.push(driver ? readFrame(c.stdout) : task.check.verify ? readResultsFile(d.dir, p.results) : { data: null });
   }
   if (!task.check.verify) { out.passed = true; return out; }
   const failure = data.find(r => r.failure);
+  // validate-tasks için: sürücülü görevde her sürecin ayrıştırılmış cevabı (applyChecks kayda almaz).
+  if (driver && !failure) out.procData = data.map(r => r.data);
   if (failure) { out.verifyFailures = [failure.failure]; return out; }
   const v = verifyData(task, steps.length ? { main: data[0].data, steps: data.slice(1).map(r => r.data) } : data[0].data);
   out.passed = v.ok;
@@ -781,7 +902,8 @@ function openshellCheckTree(task, work, after) {
     files.set(rel, buf);
   }
   const src = path.join(task.base, 'hidden');
-  if (fs.existsSync(src)) {
+  // Sürücülü görevde gizli dosyalar kontrol ağacına girmez (driverScript).
+  if (!task.check.driver && fs.existsSync(src)) {
     try {
       for (const [rel, hash] of snapshot(src)) {
         if (hash === 'non-regular-entry') return { hiddenProblem: `${rel}: not a regular file` };
@@ -792,6 +914,17 @@ function openshellCheckTree(task, work, after) {
   return { tree: { files, dirs: new Set() } };
 }
 
+// Sürücülü görevin bir süreci için ağacın kopyası: files girdisindeki dosyalar hidden/'dan konur (var olanın yerine).
+function treeWithFiles(task, tree, files) {
+  const t = { files: new Map(tree.files), dirs: new Set(tree.dirs) };
+  for (const [dst, src] of Object.entries(files)) {
+    t.files.set(dst, fs.readFileSync(path.join(task.base, 'hidden', ...src.split('/'))));
+    const parts = dst.split('/');
+    for (let i = 1; i < parts.length; i++) t.dirs.add(parts.slice(0, i).join('/'));
+  }
+  return t;
+}
+
 // Kontrol, ayrı bir OpenShell sandbox'ında (sağlayıcısız, ağsız) runChecks ile; validate-tasks de bunu kullanır.
 // Kontrol sandbox'ı silindiği doğrulanamazsa sonuca cleanupError eklenir.
 function openshellRunChecks(session, task, tree) {
@@ -799,7 +932,8 @@ function openshellRunChecks(session, task, tree) {
   if (chk.sandboxError) return { sandboxError: chk.sandboxError, ...(chk.cleanupError ? { cleanupError: chk.cleanupError } : {}) };
   let c, err = null;
   try {
-    c = runChecks(task, chk.dirs, (command, ms, dir, results) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir, results));
+    const dirs = (i, p) => chk.dirs(i, p && p.files && Object.keys(p.files).length ? treeWithFiles(task, tree, p.files) : undefined);
+    c = runChecks(task, dirs, (command, ms, dir, results, script) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir, results, script));
   } finally { err = chk.close(); }
   return err ? { ...c, cleanupError: err } : c;
 }
@@ -910,12 +1044,14 @@ function runGroup(cmd, args, opts) {
 // karar yalnızca çıkış kodundadır (modelin kodu çıktıya ne yazarsa yazsın); zaman aşımı başarısızlıktır.
 const PROBE_OK = 42;
 
-function runCheck(command, work, timeout = 60000) {
+function runCheck(command, work, timeout = 60000, script) {
   const probe = sandboxed(work, process.execPath, ['-e', '0'], 30000);
   if (probe.error || probe.status !== 0) {
     const why = probe.error ? probe.error.message : `${probe.stderr}`.trim().split(/\r?\n/).pop();
     return { sandboxError: String(why || `exit ${probe.status}`).slice(0, 160) };
   }
+  // Sürücülü kontrol: betik standart girdiden, yalnızca okuma izniyle (yazma yok); çıktı çalıştırıcıya döner.
+  if (script !== undefined) command = 'node -';
   const [cmd, ...rest] = command.split(' ');
   const exe = cmd === 'node' ? process.execPath : resolveExe(cmd);
   const permission = ['--permission', `--allow-fs-read=${work}`, `--allow-fs-write=${work}`];
@@ -937,6 +1073,11 @@ function runCheck(command, work, timeout = 60000) {
     if (!flagKnown || p.error || p.status !== PROBE_OK) {
       return { sandboxError: 'Node permission model does not restrict network and child processes in this Node version' };
     }
+  }
+  if (script !== undefined) {
+    const r = sandboxed(work, exe, DRIVER_NODE_FLAGS(work), timeout, script);
+    if (r.error && r.error.code === 'ETIMEDOUT') return { passed: false, timedOut: true };
+    return { passed: !r.error && r.status === 0, stdout: r.stdout };
   }
   const args = cmd === 'node' ? [...permission, ...rest] : rest;
   const r = sandboxed(work, exe, args, timeout);
@@ -1133,7 +1274,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
         } else {
           // Gizli kontrol dosyaları (görevin hidden/ klasörü) modelin göremediği, yalnızca kontrol klasörüne
           // model çalışmasından sonra konan dosyalardır: model testi görüp ona göre kod yazamaz.
-          const hiddenProblem = copyHidden(task, prep.dir);
+          // Sürücülü görevde gizli dosyalar kontrol klasörüne hiç girmez; sürecin files girdisi dirFor'da konur.
+          const hiddenProblem = task.check.driver ? null : copyHidden(task, prep.dir);
           if (hiddenProblem) {
             result.environmentError = `hidden check files could not be copied (${hiddenProblem}); not a model result.`;
             result.pass = null;
@@ -1142,8 +1284,13 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
           // Ana kontrol ve adımlar (check.steps): her biri ayrı bir süreçte, dışarıdan uygulanan süre sınırıyla; karar
           // depodaki doğrulayıcıyla (check.verify) bu süreçte verilir (runChecks).
           // İlk süreç hazırlanmış klasörde; sonraki her süreç için aynı denetimlerle yeni bir klasör hazırlanır.
-          const dirFor = i => {
-            if (i === 0) return { dir: prep.dir };
+          const withFiles = (dir, p) => {
+            const fp = p && p.files && Object.keys(p.files).length ? applyDriverFiles(task, dir, p.files) : null;
+            // Model çalıştıktan sonraki arıza modelin sonucudur (OpenShell'de de başarısızlık): "ölçülmedi" seçici yeniden ölçüme açardı.
+            return fp ? { skip: `check files could not be placed (${fp})` } : { dir };
+          };
+          const dirFor = (i, proc) => {
+            if (i === 0) return withFiles(prep.dir, proc);
             const sub = {};
             (ctx.extraCheckDirs || (ctx.extraCheckDirs = [])).push(sub);
             const p = prepareCheckDir(work, after, sub);
@@ -1152,11 +1299,11 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
             if (p.foreign) return { skip: `check dir has unexpected content: ${p.foreign}` };
             const above = codexConfigAbove(p.dir);
             if (above) return { env: `Codex config found above the check dir (${above}); not a model result.` };
-            const hp = copyHidden(task, p.dir);
+            const hp = task.check.driver ? null : copyHidden(task, p.dir);
             if (hp) return { env: `hidden check files could not be copied (${hp}); not a model result.` };
-            return { dir: p.dir };
+            return withFiles(p.dir, proc);
           };
-          const c = runChecks(task, dirFor, (command, ms, dir) => runCheck(command, dir, testHooks.checkTimeoutMs || ms));
+          const c = runChecks(task, dirFor, (command, ms, dir, results, script) => runCheck(command, dir, testHooks.checkTimeoutMs || ms, script));
           if (applyChecks(result, c)) return result;
         }
       }
@@ -1531,7 +1678,7 @@ function mainRun(a) {
   if (!tasks.length) throw new Error('görev bulunamadı');
   if (a.provider === 'codex' && a.backend !== 'openshell') codexIsolation(a); // ayar seçenekleri eksikse hiçbir deneme başlamadan dur
   if (a.backend === 'openshell') {
-    const bad = tasks.find(t => t.check && t.check.command.split(' ')[0] !== 'node');
+    const bad = tasks.find(t => t.check && !t.check.driver && t.check.command.split(' ')[0] !== 'node');
     if (bad) throw new Error(`${bad.id}: OpenShell arka ucu yalnızca node kontrol komutlarını çalıştırır`);
   }
   const roleIssue = securityRoleProblem(a, tasks, loadRegistry());
@@ -1588,5 +1735,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, codexConfigAbove, lockDown };
+    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

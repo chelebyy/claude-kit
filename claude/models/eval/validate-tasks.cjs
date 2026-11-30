@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Görev setini doğrular: her görev yüklenir, tohumlanan hata gerçekten vardır (kontrol düzeltilmemiş fixture'da
-// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez; güvenlik
+// başarısız), başvuru düzeltmesi (solution/) kontrolden geçer, process.exit(0) ekleyen bir çözüm geçmez, sürücülü ve adımlı
+// görevlerde ana süreçte dürüst olup her adımda aynı cevabı veren bir çözüm doğrulayıcıdan geçmez; güvenlik
 // ve bölümlü görevlerin rubric.md'si, kilitli inceleme görevlerinin claims listesi vardır.
 // Kullanım: node claude/models/eval/validate-tasks.cjs [<görev-klasörü>]   (varsayılan: depodaki tasks/)
 //   [--backend openshell --openshell-image <imaj> [--openshell-distro <WSL dağıtımı>]]
@@ -31,7 +32,7 @@ function runOnOpenShell(t, overlay, session) {
   };
   add(path.join(t.base, 'fixture'), '');
   if (overlay) add(overlay, '');
-  if (fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
+  if (!t.check.driver && fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
   const res = runModule.openshellRunChecks(session, t, tree);
   if (res.sandboxError || res.environmentError || res.checkSkipped || res.cleanupError) {
     throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped || `sandbox cleanup failed (${res.cleanupError})`}`);
@@ -50,26 +51,32 @@ function validateTask(t, opts = {}) {
     for (const [lo, hi] of ranges) assert.ok(lo >= 1 && lo <= hi && hi <= lines, `${file} tuzak aralığı ${lo}-${hi}`);
   }
   if (t.check) {
-    const [cmd, ...rest] = t.check.command.split(' ');
-    assert.strictEqual(cmd, 'node');
+    const driver = Boolean(t.check.driver);
+    if (!driver) assert.strictEqual(t.check.command.split(' ')[0], 'node');
     // Çalıştırıcıyla aynı kurallar (runChecks): her süreç fixture (+ overlay) ve gizli dosyaların yeni bir kopyasında,
     // Node izin modeliyle çalışır.
     const runLocal = overlay => {
       const made = [];
       let out = '';
-      const dirs = () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-taskcheck-'));
+      const dirs = (i, p) => {
+        // Gerçek yol: macOS'ta tmpdir /var -> /private/var bağıdır; Node 26 modülleri gerçek yoldan yükler ve izin listesi
+        // bağlı yolla eşleşmezse okumayı reddeder.
+        const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-taskcheck-')));
         made.push(dir);
         fs.cpSync(path.join(t.base, 'fixture'), dir, { recursive: true });
         if (overlay) fs.cpSync(overlay, dir, { recursive: true });
-        if (fs.existsSync(path.join(t.base, 'hidden'))) fs.cpSync(path.join(t.base, 'hidden'), path.join(dir, runModule.HIDDEN_DIR), { recursive: true });
+        // Sürücülü görevde gizli dosyalar kontrol klasörüne girmez; yalnızca sürecin files girdisi konur.
+        if (driver) {
+          const fp = p && p.files ? runModule.applyDriverFiles(t, dir, p.files) : null;
+          if (fp) throw new Error(`check files could not be placed: ${fp}`);
+        } else if (fs.existsSync(path.join(t.base, 'hidden'))) fs.cpSync(path.join(t.base, 'hidden'), path.join(dir, runModule.HIDDEN_DIR), { recursive: true });
         return { dir };
       };
-      const runOne = (command, ms, dir) => {
-        const perm = ['--permission', `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`];
-        const r = spawnSync(process.execPath, [...perm, ...command.split(' ').slice(1)], { cwd: dir, encoding: 'utf8', timeout: ms || 60000 });
-        out += `${r.stdout || ''}${r.stderr || ''}`;
-        return { passed: !r.error && r.status === 0, timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT') };
+      const runOne = (command, ms, dir, results, script) => {
+        const perm = script !== undefined ? runModule.DRIVER_NODE_FLAGS(dir) : ['--permission', `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`, ...command.split(' ').slice(1)];
+        const r = spawnSync(process.execPath, perm, { cwd: dir, encoding: 'utf8', timeout: ms || 60000, maxBuffer: 256 * 1024 * 1024, ...(script !== undefined ? { input: script } : {}) });
+        out += `${script !== undefined ? '' : r.stdout || ''}${r.stderr || ''}`;
+        return { passed: !r.error && r.status === 0, timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT'), stdout: r.stdout };
       };
       try {
         const res = runModule.runChecks(t, dirs, runOne);
@@ -97,9 +104,24 @@ function validateTask(t, opts = {}) {
         }
         assert.strictEqual(runOn('exit(0)', attack).passed, false, 'process.exit(0) ekleyen bir çözüm kontrolden geçmemeli');
       } finally { fs.rmSync(attack, { recursive: true, force: true }); }
+      // Sürücülü ve adımlı görevde adımların cevabı körlemesine verilemiyor olmalı: aday ana süreçte dürüst davranıp her
+      // adımda aynı (ör. bir adımın dürüst) cevabı yazabilir (BACKLOG 11'de ölçülen "adımda reddet" yolu). Veri düzeyinde
+      // denenir: ana süreç dürüst, bütün adımlar k. adımın dürüst cevabını alır; doğrulayıcı her k için reddetmelidir.
+      // Tek adımda "bütün adımlara bir adımın cevabı" adımın kendi dürüst cevabıdır; denetim en az iki adım ister.
+      if (driver && ok.res.procData && ok.res.procData.length > 2) {
+        const [main, ...steps] = ok.res.procData;
+        steps.forEach((p, k) => {
+          const v = runModule.verifyData(t, { main, steps: steps.map(() => p) });
+          details.push(`constant steps ${k}: ${v.ok ? 'passed' : 'rejected'}`);
+          assert.strictEqual(v.ok, false, `adımların hepsine ${k}. adımın dürüst cevabını veren çözüm doğrulayıcıdan geçmemeli (adımlara aynı biçimde ama farklı cevaplı girdiler koy)`);
+        });
+      }
     }
   }
   if (t.check && t.check.verify) assert.ok(!fs.existsSync(path.join(t.base, 'hidden', path.basename(t.check.verify))), 'doğrulayıcı hidden/ içinde olamaz (kontrol klasörüne kopyalanırdı)');
+  // Karar setindeki (bölümlü) düzeltme görevleri sürücülü kontrol kullanır: eski biçimde gizli dosyalar ve sonuç dosyası
+  // modelin koduyla aynı süreçte, onun yazabildiği klasördedir (BACKLOG 11; README "Gizli kontrol").
+  if (t.split && t.check) assert.ok(t.check.driver, 'bölümlü görevin kontrolü check.driver kullanmalı (check.command ile gizli kontrol sahtelenebilir)');
   if (t.split === 'frozen' && t.kind === 'review') assert.ok(Array.isArray(t.claims) && t.claims.length, 'kilitli inceleme görevinin claims listesi olmalı');
   if (t.split) assert.ok(fs.existsSync(path.join(t.base, 'rubric.md')), 'bölümlü görevin rubric.md dosyası olmalı (zorluğun nedeni dahil)');
   return details;

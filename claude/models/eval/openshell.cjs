@@ -603,7 +603,7 @@ class OpenShellSession {
 
   // Kontrol sandbox'ı: sağlayıcısız, ağsız. tree: { files: Map(göreli yol -> içerik), dirs } (gizli dosyalar dahil).
   // Dönüş { sandboxError } ya da run.cjs runChecks için { dirs, runOne, close }. Her süreç kendi klasöründe
-  // (/sandbox/c<i>, yeni bir yükleme) ve Node izin modeliyle çalışır: okuma ve yazma yalnızca o klasör, ağ ve alt
+  // (/sandbox/c<rastgele>, yeni bir yükleme) ve Node izin modeliyle çalışır: okuma ve yazma yalnızca o klasör, ağ ve alt
   // süreç kapalı (Windows'taki kontrolle aynı kurallar). Sonuç dosyaları süreç biter bitmez indirilip doğrulanır.
   openCheck(tree) {
     const box = this.create('check', false, 7200);
@@ -622,18 +622,30 @@ class OpenShellSession {
       return { sandboxError: (p1 ? 'Node permission model probe failed (' : 'sandbox isolation probe failed (') + (p1 || p2) + ')', ...(err ? { cleanupError: err } : {}) };
     }
     const map = new Map();
-    let k = 0;
-    const dirs = () => {
-      const name = 'c' + (k++);
-      const problem = this.stageUpload(box, tree, name);
+    // overlay: o sürecin ağacı (sürücülü görevde files girdisi konmuş kopya); verilmezse ortak ağaç.
+    // Süreç klasörünün adı rastgeledir: sıralı bir ad (c0 ana kontrol, c1… adımlar) modelin koduna hangi süreçte
+    // çalıştığını söylerdi (sürücülü kontrolde süreçler birbirinden ayırt edilemez olmalı; run.cjs driverScript).
+    const dirs = (i, overlay) => {
+      const name = 'c' + crypto.randomBytes(8).toString('hex');
+      const problem = this.stageUpload(box, overlay || tree, name);
       if (problem) return { skip: 'check dir not usable: ' + problem };
       const ld = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-oscheck-'));
       locals.push(ld);
       map.set(ld, { sb: SB_ROOT + '/' + name, name });
       return { dir: ld };
     };
-    const runOne = (command, ms, ld, results) => {
+    const runOne = (command, ms, ld, results, script) => {
       const t = map.get(ld);
+      // Sürücülü kontrol (run.cjs driverScript): betik standart girdiden, yalnızca okuma izniyle; standart çıktı döner,
+      // hiçbir dosya indirilmez.
+      if (script !== undefined) {
+        const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--no-experimental-sqlite', '-'];
+        const t0 = Date.now();
+        const r = this.exec(box, argv, { workdir: t.sb, input: script, timeoutMs: ms + this.marginMs });
+        const elapsed = Date.now() - t0;
+        if ((r.error && r.error.code === 'ETIMEDOUT') || ((r.status === 124 || r.status === 137) && elapsed >= ms)) return { passed: false, timedOut: true };
+        return { passed: !r.error && r.status === 0, stdout: r.stdout };
+      }
       const [cmd, ...rest] = command.split(' ');
       if (cmd !== 'node') return { sandboxError: 'the OpenShell backend runs only node check commands' };
       const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--allow-fs-write=' + t.sb, ...rest];
