@@ -116,6 +116,7 @@ test('karşılaştırılabilirlik: farklı bölüm, tekrar sayısı ya da görev
   assert.throws(() => compatibility(s(), s({ repeats: 5 })), /tekrar sayıları farklı/);
   assert.throws(() => compatibility(s(), s({ taskVersions: { a: { split: 'frozen', version: 2 } } })), /sürümleri farklı/);
   assert.throws(() => compatibility(s(), s({ taskVersions: {} })), /taskVersions'ta yok/);
+  assert.throws(() => compatibility(s({ tier: 'default' }), s({ tier: 'fast' })), /katmanlar farklı/);
 });
 
 test('karşılaştırılabilirlik: aynı deneme iki kez ya da tekrar sayısını aşan deneme reddedilir', () => {
@@ -129,7 +130,7 @@ const { approvalCheck } = require('./stats.cjs');
 
 function frozenSummary(model, ids, passFor, over = {}) {
   return {
-    model, effort: 'high', split: 'frozen', repeats: 3,
+    model, effort: 'high', tier: 'default', split: 'frozen', repeats: 3,
     taskVersions: Object.fromEntries(ids.map(id => [id, { split: 'frozen', version: 1 }])),
     tasks: ids.flatMap(id => runs(id, [1, 2, 3].map(k => passFor(id, k)))),
     environment: { backend: 'openshell' },
@@ -145,6 +146,16 @@ test('onay: kilitli setin tamamı, 3 tam tekrar ve eşit sonuç geçer', () => {
   const a = frozenSummary('a', IDS, () => true), b = frozenSummary('gpt-base', IDS, () => true);
   const r = approvalCheck(a, b, EXP, OK);
   assert.strictEqual(r.blockers.length, 0, JSON.stringify(r.blockers));
+});
+
+test('onay: katmanlar farklıysa ya da Codex modeli default dışında ölçülmüşse geçmez', () => {
+  const b = frozenSummary('gpt-base', IDS, () => true);
+  const fastA = frozenSummary('a', IDS, () => true, { tier: 'fast' });
+  const r = approvalCheck(fastA, b, EXP, OK);
+  assert.ok(r.blockers.some(x => /katmanlar farklı/.test(x)), JSON.stringify(r.blockers));
+  assert.ok(r.blockers.some(x => /A: Codex modeli fast katmanda/.test(x)), JSON.stringify(r.blockers));
+  const bothFast = approvalCheck(fastA, frozenSummary('gpt-base', IDS, () => true, { tier: 'fast' }), EXP, OK);
+  assert.ok(bothFast.blockers.some(x => /B: Codex modeli fast katmanda/.test(x)), JSON.stringify(bothFast.blockers));
 });
 
 test('onay: Codex modeli Windows arka ucunda ölçülmüşse geçmez (aday görev setini okuyabilir); Claude modeli için bu engel yok', () => {

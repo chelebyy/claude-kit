@@ -22,7 +22,7 @@
       "efforts": [
         "xhigh"
       ],
-      "serviceTier": "fast",
+      "serviceTier": "default",
       "since": "2026-11-07",
       "evidence": "grandfathered: in use before the qualification process existed",
       "evaluated": [
@@ -63,7 +63,7 @@
         "high",
         "xhigh"
       ],
-      "serviceTier": "fast",
+      "serviceTier": "default",
       "since": "2026-11-08",
       "evidence": "claude/models/eval/results/2026-11-08-terra-fast-and-workhorse.md",
       "note": "Replaced gpt-6-luna in the fast role: blind rubric 21 vs 11 at medium. Also level with gpt-6.1-sol at xhigh (20.5 vs 19), not enough to move the workhorse role on one run; re-measure before considering it. Efforts measured: medium and xhigh; high is approved as in between; low was not measured.",

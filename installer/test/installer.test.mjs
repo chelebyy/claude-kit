@@ -114,23 +114,34 @@ test('hookCommand: Windows ters bölülerini düzeltir', () => {
 });
 
 test('inspectCodexTier: yalnızca en üst düzeydeki service_tier sayılır', () => {
-  assert.deepEqual(inspectCodexTier(null), { exists: false, tier: null, needsFix: true, fastModeOff: false, count: 0, ambiguous: false });
-  assert.equal(inspectCodexTier('service_tier = "fast"\n').needsFix, false);
-  assert.equal(inspectCodexTier('service_tier = "priority"\n').needsFix, false);
+  // Kit normal katmanı kullanır: dosya ya da satır yoksa (Codex varsayılanı) düzeltme gerekmez; fast ve priority düzeltilir.
+  assert.deepEqual(inspectCodexTier(null), { exists: false, tier: null, needsFix: false, fastModeOff: false, count: 0, ambiguous: false });
+  assert.equal(inspectCodexTier('service_tier = "fast"\n').needsFix, true);
+  assert.equal(inspectCodexTier('service_tier = "priority"\n').needsFix, true);
   assert.equal(inspectCodexTier('model = "x"\nservice_tier = "default"\n').tier, 'default');
+  assert.equal(inspectCodexTier('model = "x"\nservice_tier = "default"\n').needsFix, false);
+  assert.equal(inspectCodexTier('model = "x"\n').needsFix, false);
+  // TOML'da "fast" olan ama basit olmayan yazımlar sessizce geçmez: anlaşılmamış sayılır, düzeltilmez.
+  for (const odd of ['service_tier = """fast"""\n', "service_tier = '''fast'''\n", 'service_tier = "\\u0066ast"\n', 'service_tier = "fast" "x"\n']) {
+    const r = inspectCodexTier(odd);
+    assert.equal(r.ambiguous, true, JSON.stringify(odd));
+    assert.equal(r.needsFix, true, JSON.stringify(odd));
+    assert.throws(() => fixCodexTier(odd), /güvenle/, JSON.stringify(odd));
+  }
+  assert.equal(inspectCodexTier("service_tier = 'fast'  # yorum\n").tier, 'fast');
   const inTable = inspectCodexTier('[profiles.x]\nservice_tier = "fast"\n');
   assert.equal(inTable.tier, null);
-  assert.equal(inTable.needsFix, true);
+  assert.equal(inTable.needsFix, false, 'profil tablosundaki satır varsayılan katmanı değiştirmez');
   assert.equal(inspectCodexTier('service_tier = "fast"\n[features]\nfast_mode = false\n').fastModeOff, true);
   assert.equal(inspectCodexTier('[other]\nfast_mode = false\n').fastModeOff, false);
 });
 
 test('fixCodexTier: satırı değiştirir ya da tablolardan önce ekler, satır sonlarını korur', () => {
-  assert.equal(fixCodexTier(null), 'service_tier = "fast"\n');
-  assert.equal(fixCodexTier('a = 1\r\nservice_tier = "default"\r\n[x]\r\n'), 'a = 1\r\nservice_tier = "fast"\r\n[x]\r\n');
-  const added = fixCodexTier('[features]\nservice_tier = "default"\n');
-  assert.equal(added, 'service_tier = "fast"\n[features]\nservice_tier = "default"\n');
-  assert.equal(inspectCodexTier(added).tier, 'fast');
+  assert.equal(fixCodexTier(null), 'service_tier = "default"\n');
+  assert.equal(fixCodexTier('a = 1\r\nservice_tier = "fast"\r\n[x]\r\n'), 'a = 1\r\nservice_tier = "default"\r\n[x]\r\n');
+  const added = fixCodexTier('[features]\nservice_tier = "fast"\n');
+  assert.equal(added, 'service_tier = "default"\n[features]\nservice_tier = "fast"\n');
+  assert.equal(inspectCodexTier(added).tier, 'default');
 });
 
 test('answersFromFlags: eksik bayrakları listeler, gereksiz soruları atlar', () => {
@@ -526,17 +537,17 @@ test('mergeSettings: geniş izin birden çok kez yazılmışsa hepsi kaldırıl�
 });
 
 test('codex config: çok satırlı metindeki [satır] ve tırnaklı anahtar doğru okunur, dosya bozulmaz', () => {
-  const text = 'model = "x"\ndeveloper_instructions = """\n[Review rules]\nservice_tier = "yanlis"\n"""\nservice_tier = "default"\n[features]\nx = 1\n';
+  const text = 'model = "x"\ndeveloper_instructions = """\n[Review rules]\nservice_tier = "yanlis"\n"""\nservice_tier = "fast"\n[features]\nx = 1\n';
   const i = inspectCodexTier(text);
-  assert.equal(i.tier, 'default');
+  assert.equal(i.tier, 'fast');
   assert.equal(i.count, 1);
   const fixed = fixCodexTier(text);
-  assert.equal(fixed, text.replace('service_tier = "default"', 'service_tier = "fast"'));
+  assert.equal(fixed, text.replace('service_tier = "fast"', 'service_tier = "default"'));
   assert.ok(fixed.includes('[Review rules]\nservice_tier = "yanlis"'), 'metnin içi değişmez');
   assert.equal(inspectCodexTier('"service_tier" = "fast"\n').tier, 'fast');
   const arr = 'list = [\n  [1, 2],\n]\nservice_tier = "default"\n';
   assert.equal(inspectCodexTier(arr).tier, 'default', 'çok satırlı dizideki [ satırı tablo sayılmaz');
-  assert.throws(() => fixCodexTier('service_tier = "default"\nservice_tier = "flex"\n'), /güvenle düzeltilemedi/);
+  assert.throws(() => fixCodexTier('service_tier = "fast"\nservice_tier = "flex"\n'), /güvenle düzeltilemedi/);
 });
 
 test('plan: korunan kural dosyası skill\'leri hâlâ sormadan kurdurtuyorsa uyarır', () => {
@@ -612,10 +623,10 @@ test('ajanlar: Explore kayıtta keşif için onaylı Haiku ile, yalnızca okuma 
 });
 
 test('codex config: metin ve yorum içindeki [ ve """ yapı sayılmaz; anlaşılmayan dosya düzeltilmez', () => {
-  const t1 = 'notify = ["echo", "["]\nservice_tier = "default"\n';
-  assert.equal(inspectCodexTier(t1).tier, 'default');
-  assert.equal(fixCodexTier(t1), 'notify = ["echo", "["]\nservice_tier = "fast"\n');
-  const t2 = 'service_tier = "fast"\n# belgeler: """\n[features]\nfast_mode = false\n';
+  const t1 = 'notify = ["echo", "["]\nservice_tier = "fast"\n';
+  assert.equal(inspectCodexTier(t1).tier, 'fast');
+  assert.equal(fixCodexTier(t1), 'notify = ["echo", "["]\nservice_tier = "default"\n');
+  const t2 = 'service_tier = "default"\n# belgeler: """\n[features]\nfast_mode = false\n';
   const i2 = inspectCodexTier(t2);
   assert.equal(i2.fastModeOff, true, 'yorumdaki """ fast_mode = false satırını gizlememeli');
   assert.equal(i2.needsFix, false);
