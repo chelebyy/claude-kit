@@ -57,6 +57,12 @@
 - Düz yazılmış betik çalıştırıcıları: bash `eval "codex exec -m <onaysız> -"` ve PowerShell `iex "codex exec -m <onaysız> -"` (`Invoke-Expression` dahil) engellenmez. Model adı düz yazılmış olsa da betik tırnaklı tek bir sözcük olarak gelir ve komut olarak taranmaz.
 - PowerShell bloklarında ikinci çağrı: bir sözcük listesinde ilk `codex`/`claude` sözcüğünden sonra tarama durur; bu sözcük bir çağrı kaydı üretse de (onaylı `claude -p …`, `codex exec … -- …`) üretmese de (`codex --version`). `{ … }` blokları liste ayırıcı olmadığı için `if ($x) { codex --version } else { codex exec -m <onaysız> - }` ve `if ($false) { claude -p --model opus "ok" } else { codex exec -m <onaysız> -c model_reasoning_effort=high - }` engellenmez. Ayraca bitişik program adı (`if ($x) {codex exec -m <onaysız> -}`) da tanınmaz. bash'te `;` komutları ayırdığı için aynı biçim engellenir.
 - Komutun başındaki yönlendirme: metin aracı denetimi ilk sözcüğe bakar; `>/tmp/x/cat sh -c "codex exec -m <onaysız> -"` içinde yönlendirme hedefi `cat` metin aracı sanılır ve iç içe kabuk taranmaz.
+- İç içe kabukta betik bayrağından sonraki yönlendirme (2026-12-01'de doğrulandı): `bash -c > /dev/null 'codex exec -m <onaysız> …'` içinde yönlendirme betik sanılır, asıl betik taranmaz.
+- bash süreç ikamesi (2026-12-01): `codex exec … -o >(cat) -c model=<onaysız> -c service_tier=fast -` lexer'da iki komuta bölünür; `)` sonrasındaki seçenekler denetlenmez, Codex ise hepsini tek çağrıda alır.
+- bash'te `*>` (2026-12-01): lexer `*` önekini her kabukta yönlendirmenin parçası sayar; bash'te `*` bir glob argümanıdır ve çalışma klasöründe `-cservice_tier=fast` (ya da `-cmodel=…`) adlı bir dosya varsa o seçeneğe açılır. Bunun için o klasöre dosya koyabilmek gerekir.
+- Doğrulanmamış (Codex tarafı ölçülmedi): `-c` anahtarındaki Unicode boşluk (`<U+FEFF>service_tier`, `<U+0085>service_tier`) hook ile Codex'te farklı ayrışabilir; `-c profile=<ad>` bir profildeki `service_tier`'ı `-c service_tier`'ın önüne geçirebilir.
+
+Bu boşluklar katman denetimine özgü değildir: aynı girdiler model ve efor denetimini de atlatır. Katman denetimi olağan çağrılardaki yanlış ya da eksik katmanı (dikkatsizlik, repo `.codex/config.toml` varsayılanı) yakalar; bilerek hazırlanmış bir komutu her biçimde durdurmaz.
 
 ## Kapsam dışı aileler
 

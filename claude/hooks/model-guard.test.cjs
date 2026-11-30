@@ -1002,6 +1002,10 @@ test('çok değerli seçenekten sonraki exec de denetlenir', () => {
   // exec/review geçmeyen codex komutları çağrı sayılmaz.
   allowed(bash('codex login'));
   allowed(bash('codex sandbox -P :workspace -C w node x.js'));
+  // Çok değerli seçenek yokken alt komut ilk sözcüktür: yardım hedefi ve istem metni çağrı sayılmaz.
+  allowed(bash('codex help exec'));
+  allowed(bash('codex resume --last review'));
+  denied(bash('codex --enable=x y exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
 });
 
 test('heredoc/here-string önündeki sayı ve {ad} öneki ayırt edilemediği için engellenir', () => {

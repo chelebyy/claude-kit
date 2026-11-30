@@ -445,15 +445,20 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           }
           cw.push(words[j]);
         }
-        let sub = null;
+        let sub = null, sawMulti = false;
         for (let j = 0; j < cw.length; j++) {
-          if (cw[j].startsWith('-')) { if (CODEX_VALUE_FLAGS.has(cw[j])) j++; continue; }
+          if (cw[j].startsWith('-')) {
+            if (/^--(?:enable|disable)(?:=|$)/.test(cw[j])) sawMulti = true;
+            if (CODEX_VALUE_FLAGS.has(cw[j])) j++;
+            continue;
+          }
           sub = cw[j]; break;
         }
-        // Bazı seçenekler birden çok değer alır (--disable apps plugins exec …): alt komut ilk değer sanılırsa gerçek
-        // exec denetlenmezdi. Listede exec/e/review geçiyorsa çağrı Codex çalıştırması sayılır (yanlış alarm güvenli
-        // taraftadır: model verilmemiş bir exec gibi engellenir).
-        if (!['exec', 'e', 'review'].includes(sub)) sub = cw.find(w => w === 'exec' || w === 'e' || w === 'review') ?? sub;
+        // --enable ve --disable birden çok değer alır (codex 0.172.0'da ölçüldü: codex --disable apps plugins exec …
+        // exec çalıştırır): alt komut ilk değer sanılırsa gerçek exec denetlenmezdi. Yalnızca bu seçeneklerden sonra
+        // listede exec/e/review geçiyorsa çağrı Codex çalıştırması sayılır (codex help exec, codex resume … review
+        // gibi çağrılar etkilenmez; yanlış alarm güvenli taraftadır).
+        if (sawMulti && !['exec', 'e', 'review'].includes(sub)) sub = cw.find(w => w === 'exec' || w === 'e' || w === 'review') ?? sub;
         if (fdAmbiguous && ['exec', 'e', 'review'].includes(sub)) out.push({ kind: 'opaque', reason: 'a number or {name} right before a heredoc, here-string or redirection of a codex call cannot be told apart from an argument; remove it or put the redirection after the codex arguments' });
         if (['exec', 'e', 'review'].includes(sub)) {
           // args: security rolündeki modelin çağrı sözleşmesi için (bkz. roleProblem).
