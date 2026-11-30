@@ -967,3 +967,15 @@ test('katman denetimi: kayıtta serviceTier yoksa ya da geçersizse katman zorun
   assert.deepStrictEqual(check(bash('codex exec -m gpt-x -c model_reasoning_effort=high -'), reg), []);
   assert.deepStrictEqual(check(bash('codex exec -m gpt-y -c model_reasoning_effort=high -'), reg), []);
 });
+
+test('yönlendirme hedefi model, efor ya da katman sayılmaz', () => {
+  // Hedef dosya Codex'e gitmez: model, efor ve katman config varsayılanından gelirdi.
+  denied(bash('codex exec > -mgpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'), /without a model/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high > -cservice_tier=default -'), /without a service tier/);
+  denied(bash('codex exec -m gpt-6-astra 2> -cmodel_reasoning_effort=high -c service_tier=default -'), /without an effort/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high >> -c service_tier=default -'), /without a service tier/);
+  denied(ps('codex exec -m gpt-6-astra -c model_reasoning_effort=high > -cservice_tier=default -'), /without a service tier/);
+  // Gerçek argümanlar yönlendirmeden önce ya da sonra olsa da okunur.
+  allowed(bash('codex exec -m gpt-6-astra > log -c model_reasoning_effort=high -c service_tier=default -'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 2>&1 > out.md'));
+});

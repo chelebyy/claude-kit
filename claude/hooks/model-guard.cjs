@@ -441,6 +441,10 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           for (let j = i + 1; j < end; j++) {
             const w = words[j];
             if (w === '--') break; // sonrası istem metni
+            // Yönlendirme ve hedefi Codex'e argüman olarak gitmez (codex exec > -mgpt-x: model, efor ve katman
+            // config varsayılanından gelir); alt komut aramasındaki gibi atlanır.
+            if (w === HEREDOC) continue;
+            if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
             if (w === '-m' || w === '--model') inv.models.push(words[++j] ?? '');
             else if (w.startsWith('--model=')) inv.models.push(w.slice(8));
             else if (/^-m[^-]/.test(w)) inv.models.push(w.slice(2).replace(/^=/, ''));
