@@ -62,6 +62,8 @@
 - bash'te `*>` (2026-12-01): lexer `*` önekini her kabukta yönlendirmenin parçası sayar; bash'te `*` bir glob argümanıdır ve çalışma klasöründe `-cservice_tier=fast` (ya da `-cmodel=…`) adlı bir dosya varsa o seçeneğe açılır. Bunun için o klasöre dosya koyabilmek gerekir.
 - Doğrulanmamış (Codex tarafı ölçülmedi): `-c` anahtarındaki Unicode boşluk (`<U+FEFF>service_tier`, `<U+0085>service_tier`) hook ile Codex'te farklı ayrışabilir; `-c profile=<ad>` bir profildeki `service_tier`'ı `-c service_tier`'ın önüne geçirebilir.
 
+Bilinen yanlış alarm (2026-12-01): hangi sözcüğün Codex alt komutu olduğu metinden güvenle çıkarılamadığı için (`--image a.png login -m … exec`: `login` bir görüntü değeridir) içinde `exec`, `e` ya da `review` sözcüğü geçen her `codex` komutu çağrı sayılır; `codex help exec` ve `codex resume --last review` bu yüzden "modelsiz çağrı" diye engellenir. Bunları kendi terminalinde çalıştır.
+
 Bu boşluklar katman denetimine özgü değildir: aynı girdiler model ve efor denetimini de atlatır. Katman denetimi olağan çağrılardaki yanlış ya da eksik katmanı (dikkatsizlik, repo `.codex/config.toml` varsayılanı) yakalar; bilerek hazırlanmış bir komutu her biçimde durdurmaz.
 
 ## Kapsam dışı aileler

@@ -1002,9 +1002,13 @@ test('çok değerli seçenekten sonraki exec de denetlenir', () => {
   // exec/review geçmeyen codex komutları çağrı sayılmaz.
   allowed(bash('codex login'));
   allowed(bash('codex sandbox -P :workspace -C w node x.js'));
-  // Çok değerli seçenek yokken alt komut ilk sözcüktür: yardım hedefi ve istem metni çağrı sayılmaz.
-  allowed(bash('codex help exec'));
-  allowed(bash('codex resume --last review'));
+  // Hangi sözcüğün alt komut olduğu metinden çıkarılamaz (--image a.png login … exec): exec/review geçen her codex
+  // komutu çağrı sayılır. Bilinen yanlış alarmlar, güvenli taraf:
+  denied(bash('codex help exec'), /without a model/);
+  denied(bash('codex resume --last review'), /without a model/);
+  denied(bash('codex --image a.png login -m gpt-0-unapproved exec -'), /gpt-0-unapproved/);
+  denied(bash('codex --disable help exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex --disable apps --image a.png resume --no-alt-screen exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex --enable=x y exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   // -i/--image da birden çok değer alır; konumsal bir sözcük de exec'ten önce gelebilir.
   denied(bash('codex --image a.png b.png -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=fast exec -'), /service tier "fast"/);
