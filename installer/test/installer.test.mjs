@@ -121,6 +121,14 @@ test('inspectCodexTier: yalnızca en üst düzeydeki service_tier sayılır', ()
   assert.equal(inspectCodexTier('model = "x"\nservice_tier = "default"\n').tier, 'default');
   assert.equal(inspectCodexTier('model = "x"\nservice_tier = "default"\n').needsFix, false);
   assert.equal(inspectCodexTier('model = "x"\n').needsFix, false);
+  // TOML'da "fast" olan ama basit olmayan yazımlar sessizce geçmez: anlaşılmamış sayılır, düzeltilmez.
+  for (const odd of ['service_tier = """fast"""\n', "service_tier = '''fast'''\n", 'service_tier = "\\u0066ast"\n', 'service_tier = "fast" "x"\n']) {
+    const r = inspectCodexTier(odd);
+    assert.equal(r.ambiguous, true, JSON.stringify(odd));
+    assert.equal(r.needsFix, true, JSON.stringify(odd));
+    assert.throws(() => fixCodexTier(odd), /güvenle/, JSON.stringify(odd));
+  }
+  assert.equal(inspectCodexTier("service_tier = 'fast'  # yorum\n").tier, 'fast');
   const inTable = inspectCodexTier('[profiles.x]\nservice_tier = "fast"\n');
   assert.equal(inTable.tier, null);
   assert.equal(inTable.needsFix, false, 'profil tablosundaki satır varsayılan katmanı değiştirmez');

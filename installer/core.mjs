@@ -389,7 +389,9 @@ function tomlLines(text) {
   return { lines: out, ambiguous };
 }
 
-const TIER_KEY = /^(?:service_tier|"service_tier"|'service_tier')\s*=\s*["']([^"']*)["']/;
+// Yalnızca kaçışsız, tek satırlık basit bir değer okunur ("fast", 'default'). Üçlü tırnak, kaçışlı yazım ya da
+// başka bir biçim TOML'da yine "fast" olabilir; taramanın okuyamadığı her değer anlaşılmamış sayılır.
+const TIER_KEY = /^(?:service_tier|"service_tier"|'service_tier')\s*=\s*(?:"([a-z]+)"|'([a-z]+)')\s*(?:#.*)?$/;
 const TIER_LINE = /^(?:service_tier|"service_tier"|'service_tier')\s*=/;
 
 // `ambiguous`: dosya bu taramayla güvenle okunamadı; sonuçlara güvenilmez, dosya düzeltilmez.
@@ -407,7 +409,10 @@ export function inspectCodexTier(text) {
     if (/^["'][^=]*\\/.test(t)) ambiguous = true;
     if (/^(?:features|"features"|'features')\s*[.=]/.test(t)) ambiguous = true; // noktalı ya da tek satırlık tablo
     if (/^(?:service_tier|"service_tier"|'service_tier')\s*\./.test(t)) ambiguous = true;
-    if (l.table === null && TIER_LINE.test(t)) { count++; const m = TIER_KEY.exec(t); tier = m ? m[1] : null; }
+    if (l.table === null && TIER_LINE.test(t)) {
+      count++; const m = TIER_KEY.exec(t);
+      if (m) tier = m[1] ?? m[2]; else { tier = null; ambiguous = true; }
+    }
     else if (l.table === 'features' && FAST_OFF.test(t)) fastModeOff = true;
   }
   // Kit bütün Codex modellerini normal katmanda çalıştırır; yalnızca kotayı hızlı tüketen katmanlar düzeltilir
