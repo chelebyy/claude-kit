@@ -46,7 +46,7 @@ Hook'lar Node'un mutlak yoluyla kaydedilir. Node'u başka bir yere taşır ya da
 - `codex@openai-codex` plugin'i.
 - `security-review-gate` skill'i ve okuduğu dosyalar.
 - `postgres-schema` skill'inin Codex kopyası (`~/.agents/skills/postgres-schema`).
-- `service_tier` denetimi (`~/.codex/config.toml`).
+- `service_tier` denetimi (`~/.codex/config.toml`): kit bütün Codex modellerini normal katmanda (`default`) çalıştırır; satır `fast` ya da `priority` ise (kotayı hızlı tüketir) program `default`'a çevirmeyi önerir.
 
 **Sorulanlar:**
 

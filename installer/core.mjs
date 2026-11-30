@@ -95,7 +95,7 @@ export const QUESTIONS = [
     ask: a => a.codex, skip: false, def: () => false },
   { key: 'installCodexCli', flag: 'install-codex-cli', type: 'bool', text: 'Codex CLI bulunamadı. `npm i -g @openai/codex` ile kurulsun mu?',
     ask: (a, c) => a.codex && !c.codexOnPath, skip: false, def: () => true, optional: true },
-  { key: 'fixCodexTier', flag: 'fix-codex-tier', type: 'bool', text: '~/.codex/config.toml içinde service_tier "fast" değil. Düzeltilsin mi (yedek alınır)?',
+  { key: 'fixCodexTier', flag: 'fix-codex-tier', type: 'bool', text: '~/.codex/config.toml içinde service_tier "fast" ya da "priority" (kotayı hızlı tüketir). "default" yapılsın mı (yedek alınır)?',
     ask: (a, c) => a.codex && c.codexTier.needsFix && !c.codexTier.ambiguous, skip: false, def: () => true, optional: true },
   { key: 'autoMode', flag: 'auto-mode', type: 'bool', text: 'Claude Code varsayılan olarak auto modda çalışsın mı (permissions.defaultMode = auto)?',
     help: 'Auto modda araç çağrıları sınıflandırıcı denetiminde onay sorulmadan çalışır. Hayır dersen ve makinede auto açıksa kapatılır.', def: () => true },
@@ -394,7 +394,7 @@ const TIER_LINE = /^(?:service_tier|"service_tier"|'service_tier')\s*=/;
 
 // `ambiguous`: dosya bu taramayla güvenle okunamadı; sonuçlara güvenilmez, dosya düzeltilmez.
 export function inspectCodexTier(text) {
-  if (text == null) return { exists: false, tier: null, needsFix: true, fastModeOff: false, count: 0, ambiguous: false };
+  if (text == null) return { exists: false, tier: null, needsFix: false, fastModeOff: false, count: 0, ambiguous: false };
   let tier = null; let fastModeOff = false; let count = 0;
   const parsed = tomlLines(text);
   let ambiguous = parsed.ambiguous;
@@ -410,27 +410,29 @@ export function inspectCodexTier(text) {
     if (l.table === null && TIER_LINE.test(t)) { count++; const m = TIER_KEY.exec(t); tier = m ? m[1] : null; }
     else if (l.table === 'features' && FAST_OFF.test(t)) fastModeOff = true;
   }
-  return { exists: true, tier, needsFix: ambiguous || !(tier === 'fast' || tier === 'priority'), fastModeOff, count, ambiguous };
+  // Kit bütün Codex modellerini normal katmanda çalıştırır; yalnızca kotayı hızlı tüketen katmanlar düzeltilir
+  // (satır yoksa Codex normal katmanı kullanır).
+  return { exists: true, tier, needsFix: ambiguous || tier === 'fast' || tier === 'priority' || (count > 0 && tier === null), fastModeOff, count, ambiguous };
 }
 
-// Düzeltilmiş metin yeniden denetlenir: en üst düzeyde tam bir service_tier = "fast" yoksa ya da
+// Düzeltilmiş metin yeniden denetlenir: en üst düzeyde tam bir service_tier = "default" yoksa ya da
 // dosya bu taramanın anlayamayacağı biçimdeyse hata verilir ve dosya yazılmaz.
 export function fixCodexTier(text) {
   let out;
-  if (text == null) out = 'service_tier = "fast"\n';
+  if (text == null) out = 'service_tier = "default"\n';
   else {
     const eol = text.includes('\r\n') ? '\r\n' : '\n';
     const { lines } = tomlLines(text);
-    if (inspectCodexTier(text).ambiguous) throw new Error('config.toml güvenle okunamadı; service_tier = "fast" satırını kendin ekle');
+    if (inspectCodexTier(text).ambiguous) throw new Error('config.toml güvenle okunamadı; service_tier = "default" satırını kendin yaz');
     const i = lines.findIndex(l => l.code && l.table === null && TIER_LINE.test(l.raw.trim()));
     if (i >= 0) {
       const raw = lines.map(l => l.raw);
-      raw[i] = 'service_tier = "fast"';
+      raw[i] = 'service_tier = "default"';
       out = raw.join(eol);
-    } else out = `service_tier = "fast"${eol}${text}`;
+    } else out = `service_tier = "default"${eol}${text}`;
   }
   const check = inspectCodexTier(out);
-  if (check.ambiguous || check.count !== 1 || check.tier !== 'fast') throw new Error('config.toml güvenle düzeltilemedi; service_tier = "fast" satırını kendin ekle');
+  if (check.ambiguous || check.count !== 1 || check.tier !== 'default') throw new Error('config.toml güvenle düzeltilemedi; service_tier = "default" satırını kendin yaz');
   return out;
 }
 

@@ -206,12 +206,11 @@ export function buildPlan(a, m) {
     const t = m.codexTier;
     if (t.ambiguous) {
       steps.push({ group: 'codex', label: '~/.codex/config.toml', status: 'manual',
-        manual: 'dosya güvenle okunamadı (karmaşık TOML); en üst düzeyde service_tier = "fast" olduğunu ve [features] altında fast_mode = false olmadığını kendin kontrol et' });
+        manual: 'dosya güvenle okunamadı (karmaşık TOML); en üst düzeyde service_tier "fast" ya da "priority" olmadığını kendin kontrol et (kit normal katmanı, "default", kullanır)' });
     } else if (t.needsFix) {
       steps.push({ group: 'codex', label: `~/.codex/config.toml service_tier (şu an: ${t.exists ? (t.tier ?? 'yok') : 'dosya yok'})`,
-        status: a.fixCodexTier ? 'update' : 'skip', detail: a.fixCodexTier ? 'service_tier = "fast"' : 'düzeltilmedi; Sol ve Terra fast katmanda çalışmaz' });
-    } else steps.push({ group: 'codex', label: `~/.codex/config.toml service_tier = ${t.tier}`, status: 'same' });
-    if (t.fastModeOff) steps.push({ group: 'codex', label: '[features] fast_mode = false', status: 'manual', manual: '~/.codex/config.toml içinde [features] altındaki fast_mode = false satırını kaldır; katman ayarları bu özelliğe bağlı.' });
+        status: a.fixCodexTier ? 'update' : 'skip', detail: a.fixCodexTier ? 'service_tier = "default"' : 'düzeltilmedi; codex-rescue ile çağrılan modeller hızlı katmanda çalışır ve kotayı hızlı tüketir' });
+    } else steps.push({ group: 'codex', label: `~/.codex/config.toml service_tier = ${t.exists ? (t.tier ?? 'yok (default)') : 'dosya yok (default)'}`, status: 'same' });
     if (!m.codexOnPath) {
       steps.push(a.installCodexCli
         ? { group: 'codex', label: 'Codex CLI', status: 'run', argv: ['npm', 'i', '-g', '@openai/codex'] }

@@ -135,9 +135,8 @@ export function doctor({ home, kitRoot, run = runCommand, env = process.env }) {
   }
   if (a.codex) {
     const t = m.codexTier;
-    if (t.ambiguous) add('codex-config', 'warn', '~/.codex/config.toml güvenle okunamadı; service_tier ve fast_mode ayarlarını kendin kontrol et');
-    else add('codex-tier', t.needsFix ? 'warn' : 'ok', `~/.codex/config.toml service_tier = ${t.tier ?? 'yok'}${t.needsFix ? ' (fast olmalı)' : ''}`);
-    if (t.fastModeOff) add('codex-fast-mode', 'warn', '[features] fast_mode = false: katman ayarları yok sayılır');
+    if (t.ambiguous) add('codex-config', 'warn', '~/.codex/config.toml güvenle okunamadı; service_tier ayarını kendin kontrol et (fast ya da priority olmamalı)');
+    else add('codex-tier', t.needsFix ? 'warn' : 'ok', `~/.codex/config.toml service_tier = ${t.tier ?? 'yok (default)'}${t.needsFix ? ' (kotayı hızlı tüketir; default olmalı)' : ''}`);
   }
   return checks;
 }
