@@ -428,28 +428,31 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
       // Bu sözcükten sonrakiler çağrının argümanlarıdır; komutun kalanı bir kez taranır.
       const end = words.length;
       if (name === 'codex') {
-        let sub = null;
+        // Kabuk yönlendirmeleri ve hedeflerini çıkarıp kalanı Codex'e verir (codex -c >log service_tier=fast exec …
+        // Codex'e -c service_tier=fast olarak gider). Bayrak/değer çiftleri bu yüzden yönlendirmeler ayıklanmış
+        // listede okunur; yoksa yönlendirme bir bayrağın değeri, hedefi de seçenek ya da alt komut sanılırdı.
+        const cw = [];
         for (let j = i + 1; j < end; j++) {
-          if (words[j] === HEREDOC) continue; // yönlendirmeler alt komut değildir (codex >log exec …)
+          if (words[j] === HEREDOC) continue;
           if (words[j].includes(REDIR)) { if (redirTargetIsNext(words[j])) j++; continue; }
-          if (words[j].startsWith('-')) { if (CODEX_VALUE_FLAGS.has(words[j])) j++; continue; }
-          sub = words[j]; break;
+          cw.push(words[j]);
+        }
+        let sub = null;
+        for (let j = 0; j < cw.length; j++) {
+          if (cw[j].startsWith('-')) { if (CODEX_VALUE_FLAGS.has(cw[j])) j++; continue; }
+          sub = cw[j]; break;
         }
         if (['exec', 'e', 'review'].includes(sub)) {
           // args: security rolündeki modelin çağrı sözleşmesi için (bkz. roleProblem).
           const inv = { kind: 'codex', sub, args: words.slice(i + 1, end), models: [], efforts: [], tiers: [], profile: false };
-          for (let j = i + 1; j < end; j++) {
-            const w = words[j];
+          for (let j = 0; j < cw.length; j++) {
+            const w = cw[j];
             if (w === '--') break; // sonrası istem metni
-            // Yönlendirme ve hedefi Codex'e argüman olarak gitmez (codex exec > -mgpt-x: model, efor ve katman
-            // config varsayılanından gelir); alt komut aramasındaki gibi atlanır.
-            if (w === HEREDOC) continue;
-            if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
-            if (w === '-m' || w === '--model') inv.models.push(words[++j] ?? '');
+            if (w === '-m' || w === '--model') inv.models.push(cw[++j] ?? '');
             else if (w.startsWith('--model=')) inv.models.push(w.slice(8));
             else if (/^-m[^-]/.test(w)) inv.models.push(w.slice(2).replace(/^=/, ''));
             else if (w === '-c' || w === '--config' || w.startsWith('--config=') || /^-c[^-]/.test(w)) {
-              const kv = (w.startsWith('--config=') ? w.slice(9) : /^-c[^-]/.test(w) ? w.slice(2).replace(/^=/, '') : words[++j] ?? '').match(/^\s*(review_model|model|model_reasoning_effort|service_tier)\s*=\s*([\s\S]*)$/);
+              const kv = (w.startsWith('--config=') ? w.slice(9) : /^-c[^-]/.test(w) ? w.slice(2).replace(/^=/, '') : cw[++j] ?? '').match(/^\s*(review_model|model|model_reasoning_effort|service_tier)\s*=\s*([\s\S]*)$/);
               if (kv && kv[1] === 'model_reasoning_effort') inv.efforts.push(unquote(kv[2]));
               else if (kv && kv[1] === 'service_tier') inv.tiers.push(unquote(kv[2]));
               else if (kv) inv.models.push(unquote(kv[2]));

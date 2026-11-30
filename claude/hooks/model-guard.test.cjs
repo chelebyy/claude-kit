@@ -979,3 +979,17 @@ test('yönlendirme hedefi model, efor ya da katman sayılmaz', () => {
   allowed(bash('codex exec -m gpt-6-astra > log -c model_reasoning_effort=high -c service_tier=default -'));
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 2>&1 > out.md'));
 });
+
+test('yönlendirme bayrakla değeri arasına ya da alt komuttan önce girse de değer okunur', () => {
+  // Kabuk yönlendirmeyi çıkarır: Codex -c service_tier=fast alır.
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c > -cservice_tier=default service_tier=fast -'), /service tier "fast"/);
+  denied(bash('codex exec -cmodel=gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c >out model=gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex exec -m >log gpt-0-unapproved -c model_reasoning_effort=high -c service_tier=default -'), /gpt-0-unapproved/);
+  denied(ps('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c > x service_tier=fast -'), /service tier "fast"/);
+  // Alt komut aramasında da: codex -m >log gpt-x exec … Codex'e codex -m gpt-x exec … olarak gider.
+  denied(bash('codex -m >log gpt-0-unapproved exec -'), /gpt-0-unapproved/);
+  denied(bash('codex -c >log service_tier=fast exec -m gpt-6-astra -c model_reasoning_effort=high -'), /service tier "fast"/);
+  // Yönlendirme araya girse de doğru değer geçer.
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c >out service_tier=default -'));
+  allowed(bash('codex exec -m 2>err gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'));
+});
