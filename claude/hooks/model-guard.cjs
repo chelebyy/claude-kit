@@ -437,7 +437,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         }
         if (['exec', 'e', 'review'].includes(sub)) {
           // args: security rolündeki modelin çağrı sözleşmesi için (bkz. roleProblem).
-          const inv = { kind: 'codex', sub, args: words.slice(i + 1, end), models: [], efforts: [], profile: false };
+          const inv = { kind: 'codex', sub, args: words.slice(i + 1, end), models: [], efforts: [], tiers: [], profile: false };
           for (let j = i + 1; j < end; j++) {
             const w = words[j];
             if (w === '--') break; // sonrası istem metni
@@ -445,8 +445,9 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
             else if (w.startsWith('--model=')) inv.models.push(w.slice(8));
             else if (/^-m[^-]/.test(w)) inv.models.push(w.slice(2).replace(/^=/, ''));
             else if (w === '-c' || w === '--config' || w.startsWith('--config=') || /^-c[^-]/.test(w)) {
-              const kv = (w.startsWith('--config=') ? w.slice(9) : /^-c[^-]/.test(w) ? w.slice(2).replace(/^=/, '') : words[++j] ?? '').match(/^\s*(review_model|model|model_reasoning_effort)\s*=\s*([\s\S]*)$/);
+              const kv = (w.startsWith('--config=') ? w.slice(9) : /^-c[^-]/.test(w) ? w.slice(2).replace(/^=/, '') : words[++j] ?? '').match(/^\s*(review_model|model|model_reasoning_effort|service_tier)\s*=\s*([\s\S]*)$/);
               if (kv && kv[1] === 'model_reasoning_effort') inv.efforts.push(unquote(kv[2]));
+              else if (kv && kv[1] === 'service_tier') inv.tiers.push(unquote(kv[2]));
               else if (kv) inv.models.push(unquote(kv[2]));
             } else if (w === '-p' || w === '--profile' || w.startsWith('--profile=')) inv.profile = true;
           }
@@ -526,6 +527,22 @@ function effortProblemUncached(registry, id, efforts, flag) {
   for (const v of efforts) {
     if (DYNAMIC_RE.test(v)) return `effort "${v.slice(0, 40)}" is not a literal; write one of the registry efforts for "${id}": ${list}`;
     if (!e.efforts.includes(v)) return `effort "${v.slice(0, 40)}" is not approved for model "${id}" in the model registry; use one of: ${list}`;
+  }
+  return null;
+}
+
+// Onaylı bir Codex modelinin kaydında serviceTier varsa çağrı katmanı açıkça ve bu değerle vermelidir (kota: fast
+// katmanı kotayı çok daha hızlı tüketir). Katman verilmezse Codex config'deki (kullanıcı ya da repo .codex/config.toml)
+// varsayılanı kullanır ve denetlenemez. Birden çok değer verilirse hepsi denetlenir (Codex sonuncuyu kullanır).
+function tierProblem(registry, value, tiers) {
+  const id = stripSuffix(value);
+  const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, id) && registry.codex[id];
+  if (!e || e.status !== 'approved' || typeof e.serviceTier !== 'string' || !/^[a-z]+$/.test(e.serviceTier)) return null;
+  const want = e.serviceTier;
+  if (!tiers.length) return `model "${id}" is called without a service tier, so the Codex config default (which a repository can change) would be used; pass -c service_tier="${want}"`;
+  for (const v of tiers) {
+    if (DYNAMIC_RE.test(v)) return `service tier "${v.slice(0, 40)}" is not a literal; write -c service_tier="${want}" for "${id}"`;
+    if (v !== want) return `service tier "${v.slice(0, 40)}" is not the registry tier for model "${id}"; use -c service_tier="${want}"`;
   }
   return null;
 }
@@ -743,11 +760,12 @@ function check(input, registry) {
       const checked = new Set();
       const effortCache = new Map();
       const efforts = inv.efforts ? [...new Set(inv.efforts)] : [];
+      const tiers = inv.tiers ? [...new Set(inv.tiers)] : [];
       if (inv.kind === 'codex') { const x = expandableArg(inv.args); if (x) issues.push(x); }
       for (const v of inv.models) {
         if (checked.has(v)) continue;
         checked.add(v);
-        const p = problem(registry, inv.kind, v) || (inv.kind === 'codex' ? roleProblem(registry, inv, v) || effortProblem(registry, v, efforts, '-c model_reasoning_effort="<effort>"', effortCache) : null);
+        const p = problem(registry, inv.kind, v) || (inv.kind === 'codex' ? roleProblem(registry, inv, v) || effortProblem(registry, v, efforts, '-c model_reasoning_effort="<effort>"', effortCache) || tierProblem(registry, v, tiers) : null);
         if (p) issues.push(p);
         // Ad komutta harfiyen geçmese de (tırnakla bölünmüş: gpt-x-"y"-latest) lexer'ın okuduğu değer
         // security modeliyse ham komut kalıba uymalıdır.
