@@ -24,8 +24,8 @@ const denied = (input, re) => {
 test('kurallardaki onaylı Codex çağrıları geçer', () => {
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check -'));
   allowed(bash('codex review --uncommitted -c review_model="gpt-6-astra" -c model_reasoning_effort="high" -c service_tier="default" -c sandbox_mode="read-only"'));
-  allowed(bash('codex exec -m gpt-6.1-sol -c model_reasoning_effort="xhigh" -c service_tier="fast" -s workspace-write -C ../wt -'));
-  allowed(ps('& codex exec --model gpt-6-astra -c model_reasoning_effort=high -s read-only -'));
+  allowed(bash('codex exec -m gpt-6.1-sol -c model_reasoning_effort="xhigh" -c service_tier="default" -s workspace-write -C ../wt -'));
+  allowed(ps('& codex exec --model gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -s read-only -'));
   // CLAUDE.md'deki Codex güvenlik incelemesi komutu, gerçek kayıtla.
   allowed(bash('codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt - < C:/Users/u/AppData/Local/Temp/claude/s/req.txt > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
   allowed(ps('Get-Content -Raw C:/Users/u/AppData/Local/Temp/claude/s/req.txt | codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="xhigh" -c service_tier="default" -s read-only -C C:/All_Project/wt - > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
@@ -49,7 +49,7 @@ test('bitişik -c model değeri denetlenir', () => {
   denied(bash('codex review -c=review_model=gpt-0-unapproved --uncommitted'), /gpt-0-unapproved/);
   denied(bash('codex exec -cmodel=gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex review -creview_model="gpt-0-unapproved" --uncommitted'), /gpt-0-unapproved/);
-  allowed(bash('codex exec -cmodel_reasoning_effort=high -m gpt-6-astra -'));
+  allowed(bash('codex exec -cmodel_reasoning_effort=high -c service_tier="default" -m gpt-6-astra -'));
 });
 
 test('nesne prototipindeki adlar kabuk sanılıp denetimi çökertmez', () => {
@@ -82,14 +82,14 @@ test('& içeren yönlendirmeden sonraki argümanlar da denetlenir', () => {
   // Alt komuttan önceki yönlendirme alt komut sayılmaz.
   denied(bash('codex >log exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex 2>&1 exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
-  allowed(ps('if ($x) { codex exec -m gpt-6-astra -c model_reasoning_effort=high - }'));
-  allowed(bash('echo a & codex exec -m gpt-6-astra -c model_reasoning_effort=high - &> log'));
+  allowed(ps('if ($x) { codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - }'));
+  allowed(bash('echo a & codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - &> log'));
   denied(bash('codex exec 2>&1 -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex exec >&2 -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex exec &>log -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(ps('& codex exec 2>&1 -m gpt-0-unapproved -'), /gpt-0-unapproved/);
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high - 2>&1 | tail -5'));
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high - > log 2>&1 & codex exec -m gpt-6.1-terra -c model_reasoning_effort=medium -'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - 2>&1 | tail -5'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - > log 2>&1 & codex exec -m gpt-6.1-terra -c model_reasoning_effort=medium -c service_tier="default" -'));
   denied(bash('codex exec -m gpt-6-astra - > log 2>&1 & codex exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
 });
 
@@ -116,8 +116,8 @@ test('tırnak içindeki metin komut sayılmaz (commit, PR, echo)', () => {
   allowed(bash('echo "Örnek: codex review -c review_model=gpt-0-unapproved"'));
   allowed(bash('gh pr create --title x --body "Denies codex exec -m gpt-0-x calls; see README"'));
   allowed(bash("rg 'codex exec -m' claude/CLAUDE.md"));
-  allowed(ps('Write-Output "x@"\ncodex exec -m gpt-6-astra -c model_reasoning_effort=high -'));
-  allowed(bash('echo "use <<EOF here"\ncodex exec -m gpt-6-astra -c model_reasoning_effort=high -'));
+  allowed(ps('Write-Output "x@"\ncodex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
+  allowed(bash('echo "use <<EOF here"\ncodex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
 });
 
 test('tırnak içindeki ayırıcı çağrıyı bölmez', () => {
@@ -130,7 +130,7 @@ test('tırnaklı codex yolu ve alt komuttan önceki bayraklar denetlenir', () =>
   denied(bash('codex -c model="gpt-0-unapproved" exec -'), /unapproved/);
   denied(bash('codex -m gpt-0-unapproved exec -'), /unapproved/);
   denied(bash('codex exec -mgpt-0-unapproved -'), /unapproved/);
-  allowed(bash('codex -c service_tier="fast" exec -m gpt-6-astra -c model_reasoning_effort=high -'));
+  allowed(bash('codex -c service_tier="default" exec -m gpt-6-astra -c model_reasoning_effort=high -'));
 });
 
 test('komut ikamesi içindeki çağrı denetlenir', () => {
@@ -138,7 +138,7 @@ test('komut ikamesi içindeki çağrı denetlenir', () => {
   denied(bash('out=$(codex exec -m gpt-0-unapproved -)'), /unapproved/);
   denied(bash('echo "`codex exec -m gpt-0-unapproved -`"'), /unapproved/);
   denied(ps('$r = $(codex exec -m gpt-0-unapproved -)'), /unapproved/);
-  allowed(bash('out="$(codex exec -m gpt-6-astra -c model_reasoning_effort=high -)"'));
+  allowed(bash('out="$(codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -)"'));
 });
 
 test('Claude Code commit kalıbı: heredoc gövdesi komut sayılmaz, sonraki satır denetlenir', () => {
@@ -146,7 +146,7 @@ test('Claude Code commit kalıbı: heredoc gövdesi komut sayılmaz, sonraki sat
   allowed(bash(commit('Block codex exec -m gpt-0-unapproved calls')));
   allowed(bash(commit('says "hi')));
   denied(bash(commit('says "hi') + '\ncodex exec -m gpt-0-unapproved -'), /unapproved/);
-  allowed(bash(commit('Mentions codex exec -m gpt-0-unapproved') + '\ncodex exec -m gpt-6-astra -c model_reasoning_effort=high -'));
+  allowed(bash(commit('Mentions codex exec -m gpt-0-unapproved') + '\ncodex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
 });
 
 test('iç içe kabuk betikleri denetlenir', () => {
@@ -154,7 +154,7 @@ test('iç içe kabuk betikleri denetlenir', () => {
   denied(bash("sh -c 'codex exec -m gpt-0-unapproved -'"), /unapproved/);
   denied(ps('pwsh -NoProfile -Command "codex exec -m gpt-0-unapproved -"'), /unapproved/);
   denied(ps('cmd /c codex exec -m gpt-0-unapproved -'), /unapproved/);
-  allowed(bash('bash -c "codex exec -m gpt-6-astra -c model_reasoning_effort=high -"'));
+  allowed(bash('bash -c "codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -"'));
 });
 
 test('tırnaksız PowerShell -Command betiğinin tamamı denetlenir', () => {
@@ -179,7 +179,7 @@ test('iç içe sınırı aşılan komut denetlenemediği için engellenir (fail-
   denied(bash('cmd /c '.repeat(34) + 'codex exec -m gpt-0-unapproved -'), deep);
   // Sınırın altında normal denetim sürer.
   denied(bash('"$('.repeat(5) + 'codex exec -m gpt-0-unapproved -' + ')"'.repeat(5)), /unapproved/);
-  allowed(bash('"$('.repeat(5) + 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -' + ')"'.repeat(5)));
+  allowed(bash('"$('.repeat(5) + 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -' + ')"'.repeat(5)));
 });
 
 test('PowerShell betik bayrağının tüm yazımları ve kodlanmış betik', () => {
@@ -285,7 +285,7 @@ test('PowerShell dizi argümanları ayrı sözcüklerdir', () => {
   denied(ps("Start-Process powershell -ArgumentList '-NoProfile','-Command','codex exec -m gpt-0-unapproved -'"), /unapproved/);
   denied(ps('Start-Process pwsh -ArgumentList "-NoProfile", "-Command", "codex exec -m gpt-0-unapproved -"'), /unapproved/);
   denied(ps("Start-Process codex -ArgumentList 'exec','-m','gpt-0-unapproved','-'"), /unapproved/);
-  allowed(ps("Start-Process codex -ArgumentList 'exec','-m','gpt-6-astra','-c','model_reasoning_effort=high','-'"));
+  allowed(ps("Start-Process codex -ArgumentList 'exec','-m','gpt-6-astra','-c','model_reasoning_effort=high','-c','service_tier=default','-'"));
 });
 
 test('bash seçenek ayrıştırması ilk betik dosyasında biter', () => {
@@ -337,12 +337,12 @@ test('CRLF satır devamı', () => {
 test('kaçışlı tırnaklar tırnak açmaz', () => {
   denied(bash('echo \\"; codex exec -m gpt-0-unapproved -'), /unapproved/);
   denied(ps('Write-Output "a`"b"; codex exec -m gpt-0-unapproved -'), /unapproved/);
-  allowed(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high 'don'\\''t use -m gpt-0 here'"));
-  allowed(ps("codex exec -m gpt-6-astra -c model_reasoning_effort=high 'don''t use -m gpt-0 here'"));
+  allowed(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default 'don'\\''t use -m gpt-0 here'"));
+  allowed(ps("codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default 'don''t use -m gpt-0 here'"));
 });
 
 test('-- sonrası istem metni bayrak sayılmaz', () => {
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -- -p is a flag name'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -- -p is a flag name'));
 });
 
 test('çok uzun komutlar hızlı işlenir', () => {
@@ -367,9 +367,9 @@ test('değerlendirme çalıştırıcısı adayla çalışabilir', () => {
 });
 
 test('stdin ile verilen görev metnindeki bayraklar okunmaz', () => {
-  allowed(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high -s read-only - <<'Q'\nCompare: codex exec -m gpt-0-unapproved\nQ"));
-  allowed(bash('echo "use -m gpt-0-unapproved" | codex exec -m gpt-6-astra -c model_reasoning_effort=high -'));
-  allowed(ps("@'\ncodex exec -m gpt-0-unapproved\n'@ | codex exec -m gpt-6-astra -c model_reasoning_effort=high -s read-only -"));
+  allowed(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -s read-only - <<'Q'\nCompare: codex exec -m gpt-0-unapproved\nQ"));
+  allowed(bash('echo "use -m gpt-0-unapproved" | codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
+  allowed(ps("@'\ncodex exec -m gpt-0-unapproved\n'@ | codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -s read-only -"));
 });
 
 test('heredoc bittikten sonraki komut yine denetlenir', () => {
@@ -507,7 +507,7 @@ test('tekrarlanan kabuk seçenekleri taramayı karesel yavaşlatıp hook zaman a
     assert.ok(ms < 4000, `hook ${n} tekrarda ${ms} ms sürdü`);
   }
   // Sıradan bir komut bundan etkilenmez.
-  allowed(bash('set -o pipefail; bash -o errexit -c "ls"; codex exec -m gpt-6-astra -c model_reasoning_effort=high -'));
+  allowed(bash('set -o pipefail; bash -o errexit -c "ls"; codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
 });
 
 test('yorum içine yazılmış onaysız çağrı da engellenir (güvenli tarafta kalır)', () => {
@@ -551,7 +551,7 @@ test('süreç: engellemede deny JSON yazar, çıkış kodu 0', () => {
 });
 
 test('süreç: izin verilen çağrıda hiçbir şey yazmaz', () => {
-  const r = runHook(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -'));
+  const r = runHook(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
   assert.strictEqual(r.status, 0);
   assert.strictEqual(r.stdout, '');
 });
@@ -707,10 +707,10 @@ test('security rolündeki model başka çağrı biçiminde engellenir', () => {
   denied(bash("codex >'>' exec -s read-only -"), /without a model/);
   denied(bash("codex >'>' exec -m gpt-daybreak-blue-'latest' -s danger-full-access edit"), /security role/);
   // Gerçek yönlendirmeler eskisi gibi.
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high - >> log 2>&1'));
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high - >&2'));
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high - &>log'));
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high - >| log'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - >> log 2>&1'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - >&2'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - &>log'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - >| log'));
   // Bitişik yönlendirmeler: son operatörün hedefi sonraki sözcüktür.
   denied(bash('codex 2>&1> /tmp/out exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex 2>&1>> /tmp/out exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
@@ -725,7 +725,7 @@ test('security rolündeki model başka çağrı biçiminde engellenir', () => {
   denied(ps(`cmd /c 'echo&>x powershell -NoProfile -c "codex exec -m gpt-0-unapproved -"'`), /gpt-0-unapproved/);
   denied(ps(`cmd /c 'echo&>x bash -c "codex exec -m gpt-0-unapproved -"'`), /gpt-0-unapproved/);
   denied(ps(`cmd /c 'echo &>x powershell -NoProfile -c "codex exec -m gpt-0-unapproved -"'`), /gpt-0-unapproved/);
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -&>log'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -&>log'));
   denied(bash('codex 2>&1>/tmp/out exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex <<<x exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
   denied(bash('codex <<< x exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
@@ -761,11 +761,11 @@ test('security rolündeki model başka çağrı biçiminde engellenir', () => {
 
 test('Codex eforu kayıttaki efforts listesinden olmalı', () => {
   // Kayıttaki listeler: Terra medium|high|xhigh, Sol yalnızca xhigh, Astra low…ultra.
-  allowed(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort="medium" -c service_tier="fast" -s read-only -'));
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort="low" -s read-only -'));
-  allowed(bash('codex exec -m gpt-6.1-sol --config model_reasoning_effort=xhigh -s workspace-write -'));
-  allowed(bash('codex exec -m gpt-6.1-sol -cmodel_reasoning_effort=xhigh -'));
-  allowed(bash("codex exec -m gpt-6-astra -c 'model_reasoning_effort=\"max\"' -"));
+  allowed(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort="medium" -c service_tier="default" -s read-only -'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort="low" -c service_tier="default" -s read-only -'));
+  allowed(bash('codex exec -m gpt-6.1-sol --config model_reasoning_effort=xhigh -c service_tier="default" -s workspace-write -'));
+  allowed(bash('codex exec -m gpt-6.1-sol -cmodel_reasoning_effort=xhigh -c service_tier="default" -'));
+  allowed(bash("codex exec -m gpt-6-astra -c 'model_reasoning_effort=\"max\"' -c service_tier=default -"));
   denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort="low" -c service_tier="fast" -s read-only -'), /effort "low" is not approved for model "gpt-6.1-terra"/);
   denied(bash('codex exec -m gpt-6.1-sol -c model_reasoning_effort="high" -'), /effort "high" is not approved for model "gpt-6.1-sol"/);
   denied(bash('codex exec -m gpt-6.1-sol --config=model_reasoning_effort=medium -'), /not approved for model "gpt-6.1-sol"/);
@@ -812,10 +812,10 @@ test('kabuğun genişletebileceği codex argümanı engellenir', () => {
   denied(ps('codex exec -m gpt-6-astra -c model_reasoning_effort=high @a -'), /can be expanded/);
   denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high "$(cat args)" -'), /can be expanded/);
   // Yönlendirme hedefi ve heredoc gövdesi argüman değildir.
-  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high - < $REQ > $OUT 2>&1'));
-  allowed(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high - <<'Q'\nuse $HOME and *.js\nQ"));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - < $REQ > $OUT 2>&1'));
+  allowed(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - <<'Q'\nuse $HOME and *.js\nQ"));
   // PowerShell blok ayraçları tek başına sözcüktür, genişletme değildir.
-  allowed(ps('if ($x) { codex exec -m gpt-6-astra -c model_reasoning_effort=high - }'));
+  allowed(ps('if ($x) { codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - }'));
 });
 
 test('çok sayıda tekrarlanan model ve efor denetimi zaman aşımına sokmaz', () => {
@@ -848,7 +848,7 @@ test('bash extglob argümanı genişletilebilir sayılır', () => {
   denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort=high x@(-m|y) -'), /can be expanded/);
   denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort=high !(a) -'), /can be expanded/);
   // Sıradan alt kabuk grubu eskisi gibi ayrı komuttur.
-  allowed(bash('(codex exec -m gpt-6-astra -c model_reasoning_effort=high -)'));
+  allowed(bash('(codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -)'));
 });
 
 test('extglob grubu program adını gizlemez', () => {
@@ -936,4 +936,92 @@ test('agy (Antigravity) her biçimde engellenir', () => {
   allowed(bash('git log --grep=strategy'));
   allowed(bash('cat legacy.txt'));
   allowed(bash('git commit -F C:/tmp/msg.txt'));
+});
+
+test('Codex katmanı açıkça ve kayıttaki değerle verilmeli (kota)', () => {
+  allowed(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort="medium" -c service_tier="default" -s read-only -'));
+  allowed(bash('codex exec -m gpt-6.1-sol --config service_tier=default -c model_reasoning_effort=xhigh -'));
+  allowed(bash('codex -c service_tier="default" exec -m gpt-6-astra -c model_reasoning_effort=high -'));
+  allowed(bash('codex review --uncommitted -c review_model="gpt-6-astra" -c model_reasoning_effort="high" -c service_tier="default"'));
+  allowed(ps("Start-Process codex -ArgumentList 'exec','-m','gpt-6.1-terra','-c','model_reasoning_effort=high','-c','service_tier=default','-'"));
+  // Verilmezse config varsayılanı (repo .codex/config.toml ile değişebilir) kullanılır.
+  denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort="medium" -s read-only -'), /without a service tier/);
+  denied(bash('codex review --uncommitted -c review_model="gpt-6-astra" -c model_reasoning_effort="high"'), /without a service tier/);
+  // Kayıttakinden farklı katman, her yazımıyla.
+  denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort="medium" -c service_tier="fast" -'), /service tier "fast" is not the registry tier for model "gpt-6.1-terra"/);
+  denied(bash('codex exec -m gpt-6.1-sol -c model_reasoning_effort=xhigh -cservice_tier=priority -'), /service tier "priority"/);
+  denied(bash('codex exec -m gpt-6.1-sol -c model_reasoning_effort=xhigh --config=service_tier=fast -'), /service tier "fast"/);
+  denied(bash('codex -c service_tier=fast exec -m gpt-6-astra -c model_reasoning_effort=high -'), /service tier "fast"/);
+  denied(ps("codex exec -m gpt-6-astra -c model_reasoning_effort=high -c 'service_tier=\"fast\"' -"), /service tier "fast"/);
+  // Birden çok değer: Codex sonuncuyu kullanır, hepsi denetlenir.
+  denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort=medium -c service_tier=default -c service_tier=fast -'), /service tier "fast"/);
+  denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort=medium -c service_tier=fast -c service_tier=default -'), /service tier "fast"/);
+  // Çalışırken belirlenen değer denetlenemez.
+  denied(bash('codex exec -m gpt-6.1-terra -c model_reasoning_effort=medium -c service_tier=$T -'), /service tier "\$T" is not a literal|can be expanded by the shell/);
+  // Onaylı olmayan model zaten engellenir; katman iletisi ona eklenmez.
+  denied(bash('codex exec -m gpt-0-unapproved -c service_tier=default -'), /gpt-0-unapproved/);
+});
+
+test('katman denetimi: kayıtta serviceTier yoksa ya da geçersizse katman zorunlu değil', () => {
+  const reg = { codex: { 'gpt-x': { status: 'approved', role: 'fast', efforts: ['high'] }, 'gpt-y': { status: 'approved', role: 'fast', efforts: ['high'], serviceTier: 'Fast Tier' } }, claude: {} };
+  assert.deepStrictEqual(check(bash('codex exec -m gpt-x -c model_reasoning_effort=high -'), reg), []);
+  assert.deepStrictEqual(check(bash('codex exec -m gpt-y -c model_reasoning_effort=high -'), reg), []);
+});
+
+test('yönlendirme hedefi model, efor ya da katman sayılmaz', () => {
+  // Hedef dosya Codex'e gitmez: model, efor ve katman config varsayılanından gelirdi.
+  denied(bash('codex exec > -mgpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'), /without a model/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high > -cservice_tier=default -'), /without a service tier/);
+  denied(bash('codex exec -m gpt-6-astra 2> -cmodel_reasoning_effort=high -c service_tier=default -'), /without an effort/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high >> -c service_tier=default -'), /without a service tier/);
+  denied(ps('codex exec -m gpt-6-astra -c model_reasoning_effort=high > -cservice_tier=default -'), /without a service tier/);
+  // Gerçek argümanlar yönlendirmeden önce ya da sonra olsa da okunur.
+  allowed(bash('codex exec -m gpt-6-astra > log -c model_reasoning_effort=high -c service_tier=default -'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 2>&1 > out.md'));
+});
+
+test('yönlendirme bayrakla değeri arasına ya da alt komuttan önce girse de değer okunur', () => {
+  // Kabuk yönlendirmeyi çıkarır: Codex -c service_tier=fast alır.
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c > -cservice_tier=default service_tier=fast -'), /service tier "fast"/);
+  denied(bash('codex exec -cmodel=gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c >out model=gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex exec -m >log gpt-0-unapproved -c model_reasoning_effort=high -c service_tier=default -'), /gpt-0-unapproved/);
+  denied(ps('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c > x service_tier=fast -'), /service tier "fast"/);
+  // Alt komut aramasında da: codex -m >log gpt-x exec … Codex'e codex -m gpt-x exec … olarak gider.
+  denied(bash('codex -m >log gpt-0-unapproved exec -'), /gpt-0-unapproved/);
+  denied(bash('codex -c >log service_tier=fast exec -m gpt-6-astra -c model_reasoning_effort=high -'), /service tier "fast"/);
+  // Yönlendirme araya girse de doğru değer geçer.
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c >out service_tier=default -'));
+  allowed(bash('codex exec -m 2>err gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'));
+});
+
+test('çok değerli seçenekten sonraki exec de denetlenir', () => {
+  // --disable birden çok değer alır: plugins alt komut değildir, Codex exec çalıştırır.
+  denied(bash('codex --disable apps plugins exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=fast -'), /service tier "fast"/);
+  denied(bash('codex --enable a b c exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  allowed(bash('codex --disable apps plugins exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'));
+  // exec/review geçmeyen codex komutları çağrı sayılmaz.
+  allowed(bash('codex login'));
+  allowed(bash('codex sandbox -P :workspace -C w node x.js'));
+  // Hangi sözcüğün alt komut olduğu metinden çıkarılamaz (--image a.png login … exec): exec/review geçen her codex
+  // komutu çağrı sayılır. Bilinen yanlış alarmlar, güvenli taraf:
+  denied(bash('codex help exec'), /without a model/);
+  denied(bash('codex resume --last review'), /without a model/);
+  denied(bash('codex --image a.png login -m gpt-0-unapproved exec -'), /gpt-0-unapproved/);
+  denied(bash('codex --disable help exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex --disable apps --image a.png resume --no-alt-screen exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex --enable=x y exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  // -i/--image da birden çok değer alır; konumsal bir sözcük de exec'ten önce gelebilir.
+  denied(bash('codex --image a.png b.png -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=fast exec -'), /service tier "fast"/);
+  denied(bash('codex -i a.png b.png e -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex hello exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex hello review -c review_model=gpt-0-unapproved'), /gpt-0-unapproved/);
+});
+
+test('heredoc/here-string önündeki sayı ve {ad} öneki ayırt edilemediği için engellenir', () => {
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c 0<<<hello service_tier=fast -'), /cannot be told apart/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c {fd}>x service_tier=fast -'), /cannot be told apart/);
+  denied(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c 0<<'Q' service_tier=fast -\nbody\nQ"), /cannot be told apart/);
+  // Sayısız yönlendirmeler ve bitişik sayılı > yönlendirmesi sorun değil.
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - <<<hello'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 2>err'));
 });

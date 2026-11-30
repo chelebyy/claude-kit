@@ -428,25 +428,48 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
       // Bu sözcükten sonrakiler çağrının argümanlarıdır; komutun kalanı bir kez taranır.
       const end = words.length;
       if (name === 'codex') {
-        let sub = null;
+        // Kabuk yönlendirmeleri ve hedeflerini çıkarıp kalanı Codex'e verir (codex -c >log service_tier=fast exec …
+        // Codex'e -c service_tier=fast olarak gider). Bayrak/değer çiftleri bu yüzden yönlendirmeler ayıklanmış
+        // listede okunur; yoksa yönlendirme bir bayrağın değeri, hedefi de seçenek ya da alt komut sanılırdı.
+        const cw = [];
+        let fdAmbiguous = false;
         for (let j = i + 1; j < end; j++) {
-          if (words[j] === HEREDOC) continue; // yönlendirmeler alt komut değildir (codex >log exec …)
-          if (words[j].includes(REDIR)) { if (redirTargetIsNext(words[j])) j++; continue; }
-          if (words[j].startsWith('-')) { if (CODEX_VALUE_FLAGS.has(words[j])) j++; continue; }
-          sub = words[j]; break;
+          if (words[j] === HEREDOC || words[j].includes(REDIR)) {
+            // Lexer heredoc/here-string önündeki sayıyı (0<<<x, 0 <<<x) ve {ad}> önekini her zaman ayrı sözcük verir:
+            // yönlendirmenin parçası mı (kabuk siler) argüman mı (Codex'e gider) ayırt edilemez.
+            const prev = j > i + 1 ? words[j - 1] : '';
+            const here = words[j] === HEREDOC || words[j].startsWith(REDIR + '<' + REDIR + '<');
+            if ((here && /^\d+$/.test(prev)) || /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(prev)) fdAmbiguous = true;
+            if (words[j] !== HEREDOC && redirTargetIsNext(words[j])) j++;
+            continue;
+          }
+          cw.push(words[j]);
         }
+        let sub = null;
+        for (let j = 0; j < cw.length; j++) {
+          if (cw[j].startsWith('-')) { if (CODEX_VALUE_FLAGS.has(cw[j])) j++; continue; }
+          sub = cw[j]; break;
+        }
+        // İlk konumsal sözcük her zaman alt komut değildir: çok değerli seçenekler (--enable, --disable, -i/--image; her
+        // değer bir alt komut adı da olabilir) ve konumsal sözcükler exec'ten önce gelebilir (codex 0.172.0'da ölçüldü:
+        // codex --disable apps plugins exec …, codex --image a.png login -m … exec …, codex hello exec …). Hangi sözcüğün
+        // alt komut olduğu metinden güvenle çıkarılamaz: listede exec/e/review geçiyorsa çağrı her zaman Codex
+        // çalıştırması sayılır. Bilinen yanlış alarmlar (güvenli taraf): codex help exec, codex resume --last review.
+        if (!['exec', 'e', 'review'].includes(sub)) sub = cw.find(w => w === 'exec' || w === 'e' || w === 'review') ?? sub;
+        if (fdAmbiguous && ['exec', 'e', 'review'].includes(sub)) out.push({ kind: 'opaque', reason: 'a number or {name} right before a heredoc, here-string or redirection of a codex call cannot be told apart from an argument; remove it or put the redirection after the codex arguments' });
         if (['exec', 'e', 'review'].includes(sub)) {
           // args: security rolündeki modelin çağrı sözleşmesi için (bkz. roleProblem).
-          const inv = { kind: 'codex', sub, args: words.slice(i + 1, end), models: [], efforts: [], profile: false };
-          for (let j = i + 1; j < end; j++) {
-            const w = words[j];
+          const inv = { kind: 'codex', sub, args: words.slice(i + 1, end), models: [], efforts: [], tiers: [], profile: false };
+          for (let j = 0; j < cw.length; j++) {
+            const w = cw[j];
             if (w === '--') break; // sonrası istem metni
-            if (w === '-m' || w === '--model') inv.models.push(words[++j] ?? '');
+            if (w === '-m' || w === '--model') inv.models.push(cw[++j] ?? '');
             else if (w.startsWith('--model=')) inv.models.push(w.slice(8));
             else if (/^-m[^-]/.test(w)) inv.models.push(w.slice(2).replace(/^=/, ''));
             else if (w === '-c' || w === '--config' || w.startsWith('--config=') || /^-c[^-]/.test(w)) {
-              const kv = (w.startsWith('--config=') ? w.slice(9) : /^-c[^-]/.test(w) ? w.slice(2).replace(/^=/, '') : words[++j] ?? '').match(/^\s*(review_model|model|model_reasoning_effort)\s*=\s*([\s\S]*)$/);
+              const kv = (w.startsWith('--config=') ? w.slice(9) : /^-c[^-]/.test(w) ? w.slice(2).replace(/^=/, '') : cw[++j] ?? '').match(/^\s*(review_model|model|model_reasoning_effort|service_tier)\s*=\s*([\s\S]*)$/);
               if (kv && kv[1] === 'model_reasoning_effort') inv.efforts.push(unquote(kv[2]));
+              else if (kv && kv[1] === 'service_tier') inv.tiers.push(unquote(kv[2]));
               else if (kv) inv.models.push(unquote(kv[2]));
             } else if (w === '-p' || w === '--profile' || w.startsWith('--profile=')) inv.profile = true;
           }
@@ -526,6 +549,22 @@ function effortProblemUncached(registry, id, efforts, flag) {
   for (const v of efforts) {
     if (DYNAMIC_RE.test(v)) return `effort "${v.slice(0, 40)}" is not a literal; write one of the registry efforts for "${id}": ${list}`;
     if (!e.efforts.includes(v)) return `effort "${v.slice(0, 40)}" is not approved for model "${id}" in the model registry; use one of: ${list}`;
+  }
+  return null;
+}
+
+// Onaylı bir Codex modelinin kaydında serviceTier varsa çağrı katmanı açıkça ve bu değerle vermelidir (kota: fast
+// katmanı kotayı çok daha hızlı tüketir). Katman verilmezse Codex config'deki (kullanıcı ya da repo .codex/config.toml)
+// varsayılanı kullanır ve denetlenemez. Birden çok değer verilirse hepsi denetlenir (Codex sonuncuyu kullanır).
+function tierProblem(registry, value, tiers) {
+  const id = stripSuffix(value);
+  const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, id) && registry.codex[id];
+  if (!e || e.status !== 'approved' || typeof e.serviceTier !== 'string' || !/^[a-z]+$/.test(e.serviceTier)) return null;
+  const want = e.serviceTier;
+  if (!tiers.length) return `model "${id}" is called without a service tier, so the Codex config default (which a repository can change) would be used; pass -c service_tier="${want}"`;
+  for (const v of tiers) {
+    if (DYNAMIC_RE.test(v)) return `service tier "${v.slice(0, 40)}" is not a literal; write -c service_tier="${want}" for "${id}"`;
+    if (v !== want) return `service tier "${v.slice(0, 40)}" is not the registry tier for model "${id}"; use -c service_tier="${want}"`;
   }
   return null;
 }
@@ -743,11 +782,12 @@ function check(input, registry) {
       const checked = new Set();
       const effortCache = new Map();
       const efforts = inv.efforts ? [...new Set(inv.efforts)] : [];
+      const tiers = inv.tiers ? [...new Set(inv.tiers)] : [];
       if (inv.kind === 'codex') { const x = expandableArg(inv.args); if (x) issues.push(x); }
       for (const v of inv.models) {
         if (checked.has(v)) continue;
         checked.add(v);
-        const p = problem(registry, inv.kind, v) || (inv.kind === 'codex' ? roleProblem(registry, inv, v) || effortProblem(registry, v, efforts, '-c model_reasoning_effort="<effort>"', effortCache) : null);
+        const p = problem(registry, inv.kind, v) || (inv.kind === 'codex' ? roleProblem(registry, inv, v) || effortProblem(registry, v, efforts, '-c model_reasoning_effort="<effort>"', effortCache) || tierProblem(registry, v, tiers) : null);
         if (p) issues.push(p);
         // Ad komutta harfiyen geçmese de (tırnakla bölünmüş: gpt-x-"y"-latest) lexer'ın okuduğu değer
         // security modeliyse ham komut kalıba uymalıdır.
