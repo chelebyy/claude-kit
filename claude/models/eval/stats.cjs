@@ -173,6 +173,7 @@ function compatibility(a, b) {
   if (split(a) !== split(b)) throw new Error(`bölümler farklı: ${split(a)} / ${split(b)}`);
   if (reps(a) !== reps(b)) throw new Error(`tekrar sayıları farklı: ${reps(a)} / ${reps(b)}`);
   if ((a.effort || null) !== (b.effort || null)) throw new Error(`eforlar farklı: ${a.effort} / ${b.effort}`);
+  if ((a.tier || null) !== (b.tier || null)) throw new Error(`katmanlar farklı: ${a.tier} / ${b.tier}`);
   const va = a.taskVersions || {}, vb = b.taskVersions || {};
   for (const s of [a, b]) {
     if (s.taskVersions) for (const r of s.tasks) if (!Object.prototype.hasOwnProperty.call(s.taskVersions, r.id)) throw new Error(`${s.model}: ${r.id} taskVersions'ta yok`);
@@ -264,6 +265,7 @@ function approvalCheck(a, b, expected, opts = {}) {
   const bp = baselineProblem(a, b, opts.role, registry);
   if (bp) reasons.push(bp);
   if ((a.effort || null) !== (b.effort || null)) reasons.push(`eforlar farklı: A ${a.effort}, B ${b.effort}`);
+  if ((a.tier || null) !== (b.tier || null)) reasons.push(`katmanlar farklı: A ${a.tier || 'yok'}, B ${b.tier || 'yok'}`);
   const needsGrades = Object.keys(expected).filter(id => expected[id].claims);
   if (needsGrades.length && (opts.gradesA === undefined || opts.gradesB === undefined)) reasons.push(`rubrik maddeli görevlerde kör not zorunlu (--grades): ${needsGrades.join(', ')}`);
   else if (needsGrades.length && opts.gradesVerified !== true) reasons.push('kör notlar doğrulanmadı (--key ile imza ve cevap özeti denetlenmeli)');
@@ -274,6 +276,8 @@ function approvalCheck(a, b, expected, opts = {}) {
     // Windows arka ucunda Codex sandbox'ı okumayı kısıtlamaz: aday, özel görev setindeki cevap anahtarını (hidden/, verify/,
     // solution/) arayıp okuyabilir. Codex modellerinin rol kanıtı yalnızca OpenShell'de ölçülür (README "OpenShell arka ucu").
     if (!String(s.model || '').startsWith('claude-') && !(s.environment && s.environment.backend === 'openshell')) reasons.push(`${side}: Codex modeli OpenShell dışında ölçülmüş (environment.backend ${s.environment && s.environment.backend || 'yok'}); Windows'ta aday görev setini okuyabilir`);
+    // Kit Codex'i yalnızca normal katmanda kullanır; rol kanıtı da o katmanda ölçülür (README "Karar").
+    if (!String(s.model || '').startsWith('claude-') && s.tier !== 'default') reasons.push(`${side}: Codex modeli ${s.tier || 'katmansız'} katmanda ölçülmüş (default olmalı)`);
     if (s.repeats !== APPROVAL.repeats) reasons.push(`${side}: tekrar ${s.repeats === undefined ? 1 : s.repeats} (${APPROVAL.repeats} olmalı)`);
     const tv = s.taskVersions || {};
     const tvIds = Object.keys(tv).sort();
