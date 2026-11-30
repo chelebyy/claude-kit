@@ -601,11 +601,11 @@ const DRIVER_PRELUDE = [
   'const __quote = JSON.stringify, __keys = Object.keys, __isArr = Array.isArray, __desc = Object.getOwnPropertyDescriptor;',
   'const __isFin = Number.isFinite, __Str = String, __has = Function.prototype.call.bind(Object.prototype.hasOwnProperty);',
   // Standart girdi (betiğin kendisi) kapatılır: Linux'ta girdi normal bir dosyadır ve baştan yeniden okunabilirdi.
-  'try { __fs.closeSync(0); } catch {}',
-  // fd 0 boş kalırsa sonraki open() onu alır; macOS'ta libuv kendi iç tanımlayıcısını fd 0'a alıp uv__close ile kapatırken
-  // "fd > STDERR_FILENO" assert'iyle süreci düşürüyordu (CI, Node 26). fd 0 hemen okunabilir bir şey taşımayan çalışma
-  // klasörüyle doldurulur (okuma EISDIR verir); başka bir numaraya düşerse o tanımlayıcı kapatılır.
-  "try { const __f = __fs.openSync('.', 'r'); if (__f !== 0) __fs.closeSync(__f); } catch {}",
+  // Yalnızca normal dosyaysa: pipe ya da soket zaten sonuna kadar okunmuştur ve geri sarılamaz. Kapatılan fd 0 hemen izinli
+  // kontrol klasörüyle doldurulur (okuma EISDIR verir): boş kalırsa sonraki open() onu alıyor ve macOS'ta libuv o tanımlayıcıyı
+  // uv__close ile kapatırken süreci "fd > STDERR_FILENO" assert'iyle düşürüyordu (CI, Node 22 ve 26). Yol --allow-fs-read'deki
+  // haliyle açılır; '.' macOS'ta /private/var/... olarak çözülüp izin listesiyle eşleşmiyordu.
+  "try { if (__fs.fstatSync(0).isFile()) { __fs.closeSync(0); const __a = process.execArgv.find(a => a.startsWith('--allow-fs-read=')); if (__a !== undefined) { const __f = __fs.openSync(__a.slice('--allow-fs-read='.length), 'r'); if (__f !== 0) __fs.closeSync(__f); } } } catch {}",
   "for (const k of ['getHeapSnapshot', 'writeHeapSnapshot', 'queryObjects', 'setHeapSnapshotNearHeapLimit', 'setFlagsFromString']) { try { Object.defineProperty(__v8, k, { value: undefined, writable: false, configurable: false }); } catch {} }",
   'function __encode(v, depth) {',
   "  if (depth > 64) throw new Error('result too deep');",
