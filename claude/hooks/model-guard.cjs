@@ -432,9 +432,17 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         // Codex'e -c service_tier=fast olarak gider). Bayrak/değer çiftleri bu yüzden yönlendirmeler ayıklanmış
         // listede okunur; yoksa yönlendirme bir bayrağın değeri, hedefi de seçenek ya da alt komut sanılırdı.
         const cw = [];
+        let fdAmbiguous = false;
         for (let j = i + 1; j < end; j++) {
-          if (words[j] === HEREDOC) continue;
-          if (words[j].includes(REDIR)) { if (redirTargetIsNext(words[j])) j++; continue; }
+          if (words[j] === HEREDOC || words[j].includes(REDIR)) {
+            // Lexer heredoc/here-string önündeki sayıyı (0<<<x, 0 <<<x) ve {ad}> önekini her zaman ayrı sözcük verir:
+            // yönlendirmenin parçası mı (kabuk siler) argüman mı (Codex'e gider) ayırt edilemez.
+            const prev = j > i + 1 ? words[j - 1] : '';
+            const here = words[j] === HEREDOC || words[j].startsWith(REDIR + '<' + REDIR + '<');
+            if ((here && /^\d+$/.test(prev)) || /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(prev)) fdAmbiguous = true;
+            if (words[j] !== HEREDOC && redirTargetIsNext(words[j])) j++;
+            continue;
+          }
           cw.push(words[j]);
         }
         let sub = null;
@@ -442,6 +450,11 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           if (cw[j].startsWith('-')) { if (CODEX_VALUE_FLAGS.has(cw[j])) j++; continue; }
           sub = cw[j]; break;
         }
+        // Bazı seçenekler birden çok değer alır (--disable apps plugins exec …): alt komut ilk değer sanılırsa gerçek
+        // exec denetlenmezdi. Listede exec/e/review geçiyorsa çağrı Codex çalıştırması sayılır (yanlış alarm güvenli
+        // taraftadır: model verilmemiş bir exec gibi engellenir).
+        if (!['exec', 'e', 'review'].includes(sub)) sub = cw.find(w => w === 'exec' || w === 'e' || w === 'review') ?? sub;
+        if (fdAmbiguous && ['exec', 'e', 'review'].includes(sub)) out.push({ kind: 'opaque', reason: 'a number or {name} right before a heredoc, here-string or redirection of a codex call cannot be told apart from an argument; remove it or put the redirection after the codex arguments' });
         if (['exec', 'e', 'review'].includes(sub)) {
           // args: security rolündeki modelin çağrı sözleşmesi için (bkz. roleProblem).
           const inv = { kind: 'codex', sub, args: words.slice(i + 1, end), models: [], efforts: [], tiers: [], profile: false };

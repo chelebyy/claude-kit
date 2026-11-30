@@ -993,3 +993,22 @@ test('yönlendirme bayrakla değeri arasına ya da alt komuttan önce girse de d
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c >out service_tier=default -'));
   allowed(bash('codex exec -m 2>err gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'));
 });
+
+test('çok değerli seçenekten sonraki exec de denetlenir', () => {
+  // --disable birden çok değer alır: plugins alt komut değildir, Codex exec çalıştırır.
+  denied(bash('codex --disable apps plugins exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=fast -'), /service tier "fast"/);
+  denied(bash('codex --enable a b c exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  allowed(bash('codex --disable apps plugins exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'));
+  // exec/review geçmeyen codex komutları çağrı sayılmaz.
+  allowed(bash('codex login'));
+  allowed(bash('codex sandbox -P :workspace -C w node x.js'));
+});
+
+test('heredoc/here-string önündeki sayı ve {ad} öneki ayırt edilemediği için engellenir', () => {
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c 0<<<hello service_tier=fast -'), /cannot be told apart/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c {fd}>x service_tier=fast -'), /cannot be told apart/);
+  denied(bash("codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -c 0<<'Q' service_tier=fast -\nbody\nQ"), /cannot be told apart/);
+  // Sayısız yönlendirmeler ve bitişik sayılı > yönlendirmesi sorun değil.
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - <<<hello'));
+  allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 2>err'));
+});
