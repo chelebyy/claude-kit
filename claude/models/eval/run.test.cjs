@@ -795,7 +795,7 @@ test('sürücülü kontrol (validate-tasks): ana süreci farklı ama adımların
 
 test('sürücülü kontrol: modelin modülü sürücünün bağlarını, girdisini ve betiği göremez; yığın dökümü ve v8 bayrakları kapalı', () => {
   const t = driverTask();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-leak-'));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-driver-leak-')));
   try {
     fs.writeFileSync(path.join(dir, 'm.js'), [
       'const v8 = require("v8"), fs = require("fs");',

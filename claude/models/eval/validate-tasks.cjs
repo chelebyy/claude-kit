@@ -59,7 +59,9 @@ function validateTask(t, opts = {}) {
       const made = [];
       let out = '';
       const dirs = (i, p) => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-taskcheck-'));
+        // Gerçek yol: macOS'ta tmpdir /var -> /private/var bağıdır; Node 26 modülleri gerçek yoldan yükler ve izin listesi
+        // bağlı yolla eşleşmezse okumayı reddeder.
+        const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-taskcheck-')));
         made.push(dir);
         fs.cpSync(path.join(t.base, 'fixture'), dir, { recursive: true });
         if (overlay) fs.cpSync(overlay, dir, { recursive: true });
