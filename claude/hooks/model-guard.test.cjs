@@ -1006,6 +1006,11 @@ test('çok değerli seçenekten sonraki exec de denetlenir', () => {
   allowed(bash('codex help exec'));
   allowed(bash('codex resume --last review'));
   denied(bash('codex --enable=x y exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  // -i/--image da birden çok değer alır; konumsal bir sözcük de exec'ten önce gelebilir.
+  denied(bash('codex --image a.png b.png -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=fast exec -'), /service tier "fast"/);
+  denied(bash('codex -i a.png b.png e -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex hello exec -m gpt-0-unapproved -'), /gpt-0-unapproved/);
+  denied(bash('codex hello review -c review_model=gpt-0-unapproved'), /gpt-0-unapproved/);
 });
 
 test('heredoc/here-string önündeki sayı ve {ad} öneki ayırt edilemediği için engellenir', () => {

@@ -284,6 +284,10 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
 
 const baseName = w => w.split(/[\\/]/).pop().toLowerCase().replace(/\.(cmd|exe|js|ps1|bat)$/, '');
 // codex'in değer alan bayrakları: alt komutu bulurken değerleri atlanır.
+// codex 0.172.0 --help'teki exec/e/review dışındaki alt komutlar (takma adlar dahil).
+const CODEX_OTHER_SUBS = new Set(['agents', 'login', 'logout', 'mcp', 'plugin', 'app-server', 'remote-control', 'app', 'completion',
+  'update', 'doctor', 'sandbox', 'debug', 'apply', 'a', 'resume', 'queue', 'archive', 'delete', 'migrate-rollouts', 'migrate-nfs-db',
+  'unarchive', 'fork', 'cloud', 'exec-server', 'features', 'help']);
 const CODEX_VALUE_FLAGS = new Set(['-c', '--config', '-m', '--model', '-p', '--profile', '-C', '--cd', '-s', '--sandbox',
   '-a', '--ask-for-approval', '-i', '--image', '--enable', '--disable', '--add-dir', '--local-provider', '--cyber-access-program', '--remote', '--remote-auth-token-env']);
 // Argümanı ayrı bir betik olan kabuklar: bash -c "…", pwsh -Command "…", cmd /c …
@@ -445,20 +449,17 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           }
           cw.push(words[j]);
         }
-        let sub = null, sawMulti = false;
+        let sub = null;
         for (let j = 0; j < cw.length; j++) {
-          if (cw[j].startsWith('-')) {
-            if (/^--(?:enable|disable)(?:=|$)/.test(cw[j])) sawMulti = true;
-            if (CODEX_VALUE_FLAGS.has(cw[j])) j++;
-            continue;
-          }
+          if (cw[j].startsWith('-')) { if (CODEX_VALUE_FLAGS.has(cw[j])) j++; continue; }
           sub = cw[j]; break;
         }
-        // --enable ve --disable birden çok değer alır (codex 0.172.0'da ölçüldü: codex --disable apps plugins exec …
-        // exec çalıştırır): alt komut ilk değer sanılırsa gerçek exec denetlenmezdi. Yalnızca bu seçeneklerden sonra
-        // listede exec/e/review geçiyorsa çağrı Codex çalıştırması sayılır (codex help exec, codex resume … review
-        // gibi çağrılar etkilenmez; yanlış alarm güvenli taraftadır).
-        if (sawMulti && !['exec', 'e', 'review'].includes(sub)) sub = cw.find(w => w === 'exec' || w === 'e' || w === 'review') ?? sub;
+        // İlk konumsal sözcük her zaman alt komut değildir: çok değerli seçenekler (--enable, --disable, -i/--image)
+        // ve konumsal sözcükler exec'ten önce gelebilir (codex 0.172.0'da ölçüldü: codex --disable apps plugins exec …,
+        // codex hello exec …). İlk sözcük bilinen başka bir alt komut değilse ve listede exec/e/review geçiyorsa çağrı
+        // Codex çalıştırması sayılır. Bilinen alt komutlar (codex help exec, codex resume … review) etkilenmez; yeni
+        // bir alt komut yanlış alarm verir, bu güvenli taraftır.
+        if (sub !== null && !['exec', 'e', 'review'].includes(sub) && !CODEX_OTHER_SUBS.has(sub)) sub = cw.find(w => w === 'exec' || w === 'e' || w === 'review') ?? sub;
         if (fdAmbiguous && ['exec', 'e', 'review'].includes(sub)) out.push({ kind: 'opaque', reason: 'a number or {name} right before a heredoc, here-string or redirection of a codex call cannot be told apart from an argument; remove it or put the redirection after the codex arguments' });
         if (['exec', 'e', 'review'].includes(sub)) {
           // args: security rolündeki modelin çağrı sözleşmesi için (bkz. roleProblem).
