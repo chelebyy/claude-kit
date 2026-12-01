@@ -32,7 +32,7 @@ Hook'lar Node'un mutlak yoluyla kaydedilir. Node'u başka bir yere taşır ya da
 
 - Kurallar: `~/.claude/CLAUDE.md`, `~/.claude/rules/context7.md` ve kurulum profili `~/.claude/rules/claude-kit-profile.md`.
 - Hook'lar:
-  - `model-guard`: kayıtta onaylı olmayan model ya da efor kullanan çağrıları ve Antigravity (`agy`) çağrılarını engeller.
+  - `model-guard`: kayıtta onaylı olmayan model ya da efor kullanan çağrıları engeller.
   - `model-watch`: kayıtta olmayan yeni Codex modellerini bildirir.
   - `auto-plugins`: projeye göre, yalnızca makinende kurulu olan plugin ve skill'leri açar.
 - Model kaydı: `~/.claude/models/registry.json`.
