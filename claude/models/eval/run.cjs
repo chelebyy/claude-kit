@@ -3,7 +3,7 @@
 // Kullanım:
 //   node claude/models/eval/run.cjs --model <slug> --effort <efor> --tier <fast|default>
 //     [--cyber-access-program <standard|daybreak_blue|daybreak_red>] [--task <id>] [--split <dev|frozen>]
-//     [--repeats <1-10>] [--tasks <görev-klasörü>] [--results <sonuç-klasörü>] [--dry-run]
+//     [--repeats <1-10>] [--tasks <görev-klasörü>] [--results <sonuç-klasörü>] [--dry-run] [--untrusted]
 //     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör>
 //       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu>] [--openshell-provider <sağlayıcı, varsayılan codex-eval>]
 // --tasks: depo dışındaki (ör. özel) bir görev seti; verilirse sonuçlar varsayılan olarak onun yanındaki results/
@@ -44,6 +44,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--dry-run') a.dryRun = true;
+    else if (k === '--untrusted') a.untrusted = true;
     else if (['--model', '--effort', '--tier', '--task'].includes(k)) a[k.slice(2)] = argv[++i];
     else if (k === '--cyber-access-program') a.cyber = argv[++i];
     else if (k === '--split') a.split = argv[++i];
@@ -165,19 +166,95 @@ function snapshot(root) {
 }
 
 // resultsDirName: görev setinin doğrudan altındaki sonuç kökünün adı (resultsLayout); görev sayılmaz.
-function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDirName = null) {
+// Yazarı güvenilmeyen görev seti: görev yazarı başlatıcısının (author.cjs) özel kökünün altındaki her set ya da --untrusted.
+// Yolu yazar değiştiremez (yazar yalnızca kendi çalışma klasörüne yazar). Böyle bir setin kontrolleri yalnızca OpenShell'de
+// çalışır (Windows sandbox'ı okumayı ve ağı kısıtlamaz) ve eski biçimdeki check.command (görevin seçtiği bir program) yasaktır.
+const PRIVATE_AUTHOR_DIR = 'model-eval-private';
+function untrustedTaskSet(tasksRoot, home = os.homedir()) {
+  const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const root = real(path.join(home, PRIVATE_AUTHOR_DIR));
+  const r = path.relative(root, real(tasksRoot));
+  // Yalnızca tam bir `..` bileşeni üst klasöre çıkar (`..pilot` kökün içindeki bir addır).
+  const up = r === '..' || r.startsWith('..' + path.sep) || r.startsWith('../');
+  return r === '' || (!up && !path.isAbsolute(r));
+}
+// Yazarı güvenilmeyen bir görev klasörünün tamamı, hiçbir dosyası okunmadan önce taranır: bağlantı, junction ya da sabit
+// bağlantı (ör. ana makinedeki bir dosyaya bağlı prompt.md, istem olarak model sağlayıcısına giderdi) ve sınırları aşan ağaç
+// (bellek ya da süre tüketimi) reddedilir. Görev kimliği sıkı biçimdedir (içeriksiz çıktıya metin taşımasın).
+const UNTRUSTED_LIMITS = Object.freeze({ files: 5000, dirs: 2000, depth: 30, bytes: 64 * 1024 * 1024, fileBytes: 16 * 1024 * 1024 });
+function untrustedTreeProblem(base) {
+  let files = 0, dirs = 0, bytes = 0;
+  // realDir: dir'in gerçek yolu. Alt klasörün gerçek yolu realDir + ad olmalı; değilse bağlantı ya da junction'dır. Kısa (8.3)
+  // adlı bir kök (ör. C:\Users\RUNNER~1) de böylece yanlış alarm vermez: iki taraf aynı biçimde çözülür.
+  const sameP = (a, b) => (IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const walk = (dir, depth, realDir) => {
+    if (depth > UNTRUSTED_LIMITS.depth) return 'too deep';
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return 'unreadable (' + (e.code || e.message) + ')'; }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      let st;
+      try { st = fs.lstatSync(p); } catch (x) { return 'unreadable (' + (x.code || x.message) + ')'; }
+      if (st.isSymbolicLink()) return 'link';
+      if (st.isDirectory()) {
+        if (++dirs > UNTRUSTED_LIMITS.dirs) return 'too many folders';
+        let real;
+        try { real = fs.realpathSync.native(p); } catch { return 'unresolvable folder'; }
+        if (!sameP(real, path.join(realDir, e.name))) return 'junction';
+        const w = walk(p, depth + 1, real);
+        if (w) return w;
+        continue;
+      }
+      if (!st.isFile() || st.nlink > 1) return 'not a regular file';
+      if (++files > UNTRUSTED_LIMITS.files) return 'too many files';
+      if (st.size > UNTRUSTED_LIMITS.fileBytes) return 'file too large';
+      bytes += st.size;
+      if (bytes > UNTRUSTED_LIMITS.bytes) return 'task too large';
+    }
+    return null;
+  };
+  let realBase;
+  try { realBase = fs.realpathSync.native(base); } catch { return 'unresolvable folder'; }
+  return walk(base, 0, realBase);
+}
+function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDirName = null, { untrusted = false } = {}) {
   const dir = tasksRoot;
+  // Yazarı güvenilmeyen setin kökünde yalnızca görev klasörleri (ve sonuç klasörü) olur: kökteki başka bir dosya ya da
+  // bağlantı, görevler taranmadan okunurdu (ör. setin içerik özeti).
+  if (untrusted) {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const isRes = resultsDirName !== null && (IS_WIN ? e.name.toLowerCase() === resultsDirName.toLowerCase() : e.name === resultsDirName);
+      if (isRes) continue;
+      if (!e.isDirectory() || fs.lstatSync(path.join(dir, e.name)).isSymbolicLink()) throw new Error('yazarı güvenilmeyen setin kökünde görev klasörlerinden başka bir şey var');
+    }
+  }
   const isResults = n => resultsDirName !== null && (IS_WIN ? n.toLowerCase() === resultsDirName.toLowerCase() : n === resultsDirName);
   return fs.readdirSync(dir, { withFileTypes: true })
     .filter(e => e.isDirectory() && !isResults(e.name) && (!only || e.name === only))
     .map(e => {
       const base = path.join(dir, e.name);
-      const task = JSON.parse(fs.readFileSync(path.join(base, 'task.json'), 'utf8'));
+      if (untrusted) {
+        if (!SLUG_RE.test(e.name)) throw new Error('yazarı güvenilmeyen sette görev klasörünün adı geçersiz');
+        const tp = untrustedTreeProblem(base);
+        if (tp) throw new Error(`${e.name}: yazarı güvenilmeyen görev reddedildi (${tp})`);
+      }
+      let task;
+      try { task = JSON.parse(fs.readFileSync(path.join(base, 'task.json'), 'utf8')); } catch (x) { if (untrusted) throw new Error(`${e.name}: task.json okunamadı`); throw x; }
+      if (untrusted) {
+        // expect kalıpları yazarın düzenli ifadesidir ve ana makinede, süre sınırı olmadan cevaba uygulanırdı (geri izleme
+        // ile kilitleme, hata mesajında kontrol karakteri): güvenilmeyen sette yasaktır; puan kör notlardan (claims) gelir.
+        if (task.expect !== undefined) throw new Error(`${e.name}: yazarı güvenilmeyen sette expect kullanılmaz (puan claims ile)`);
+        const ids = Array.isArray(task.claims) ? task.claims : [];
+        if (!ids.every(x => typeof x === 'string' && SLUG_RE.test(x))) throw new Error(`${e.name}: claims kimlikleri kısa ve sade olmalı (a-z0-9._-)`);
+      }
       if (task.id !== e.name) throw new Error(`${e.name}: task.json id klasör adıyla aynı olmalı`);
       if (!SANDBOXES.has(task.sandbox)) throw new Error(`${e.name}: sandbox read-only ya da workspace-write olmalı`);
       if (task.split !== undefined && !SPLITS.has(task.split)) throw new Error(`${e.name}: split dev ya da frozen olmalı`);
       if (task.version !== undefined && !(Number.isInteger(task.version) && task.version >= 1)) throw new Error(`${e.name}: version pozitif bir tam sayı olmalı`);
       if (fs.existsSync(path.join(base, 'fixture', HIDDEN_DIR))) throw new Error(`${e.name}: fixture ${HIDDEN_DIR}/ içeremez`);
+      if (untrusted && task.check && (task.check.driver === undefined || task.check.command !== undefined || (Array.isArray(task.check.steps) && task.check.steps.some(s => s && s.command !== undefined)))) {
+        throw new Error(`${e.name}: yazarı güvenilmeyen sette kontrol yalnızca check.driver ile olur (check.command ve komutlu adım yasak)`);
+      }
       if (task.check && task.check.verify !== undefined && (typeof task.check.verify !== 'string' || !/^[a-z0-9._-]+\.c?js$/.test(task.check.verify) || !fs.existsSync(path.join(base, 'verify', task.check.verify)))) throw new Error(`${e.name}: check.verify verify/ klasöründe bir dosya olmalı`);
       if (task.check && task.check.steps !== undefined && task.check.driver === undefined) {
         const st = task.check.steps;
@@ -203,7 +280,7 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDir
         throw new Error(`${e.name}: check.fixturePasses yalnızca true olabilir ve claims gerektirir`);
       }
       if (task.check && task.check.timeoutMs !== undefined && !(Number.isInteger(task.check.timeoutMs) && task.check.timeoutMs >= 1000 && task.check.timeoutMs <= 600000)) throw new Error(`${e.name}: check.timeoutMs 1000-600000 olmalı`);
-      return { ...task, base, prompt: fs.readFileSync(path.join(base, 'prompt.md'), 'utf8') };
+      return { ...task, base, prompt: fs.readFileSync(path.join(base, 'prompt.md'), 'utf8'), ...(untrusted ? { untrusted: true } : {}) };
     })
     // split verilmemiş görevler eski settir (ön kontrol); --split verilince yalnızca o bölüm çalışır.
     .filter(t => !split || t.split === split);
@@ -822,7 +899,7 @@ function readResultsFile(dir, name) {
 // dosyalarını, toplayıcısını ya da sonucunu değiştiremez. Her sürecin sonucu kendi klasöründen, süreç biter bitmez okunur.
 // dirs(i) => { dir } | { skip: neden } | { env: neden }; runOne(command, timeoutMs, dir, results) => { passed, timedOut, sandboxError }
 // (results: o sürecin beklenen sonuç dosyasının adı; OpenShell yalnızca onu indirir).
-function runChecks(task, dirs, runOne) {
+function runChecks(task, dirs, runOne, opts = {}) {
   const out = { passed: false };
   const steps = Array.isArray(task.check.steps) ? task.check.steps : [];
   const driver = Boolean(task.check.driver);
@@ -850,18 +927,108 @@ function runChecks(task, dirs, runOne) {
   // validate-tasks için: sürücülü görevde her sürecin ayrıştırılmış cevabı (applyChecks kayda almaz).
   if (driver && !failure) out.procData = data.map(r => r.data);
   if (failure) { out.verifyFailures = [failure.failure]; return out; }
-  const v = verifyData(task, steps.length ? { main: data[0].data, steps: data.slice(1).map(r => r.data) } : data[0].data);
+  // Doğrulayıcı görevin yazarının kodudur: çalıştırıcının sürecinde değil, ayrı bir süreçte ve yalnızca verify/
+  // dosyalarının kopyasını taşıyan yeni bir klasörde çalışır (dirs(VERIFY, { verify: true })). OpenShell'de bu, adayın
+  // kodunun çalıştığı kutudan ayrı yeni bir kutudur (openshellRunChecks).
+  const v = verifyIsolated(task, dirs, runOne, steps.length ? { main: data[0].data, steps: data.slice(1).map(r => r.data) } : data[0].data);
+  if (v.environmentError || v.sandboxError || v.checkSkipped) return v;
   out.passed = v.ok;
-  if (!v.ok) out.verifyFailures = v.failures.slice(0, 20);
+  // Yazarı güvenilmeyen sette doğrulayıcının notları (yazarın metni; gizli içerik ya da talimat taşıyabilir) kayda ve çıktıya
+  // girmez: yalnızca karar kalır.
+  if (!v.ok) out.verifyFailures = opts.contentFree ? [UNTRUSTED_VERIFY_NOTE] : v.failures.slice(0, 20);
+  // validate-tasks için: aynı doğrulayıcının başka cevaplara (ör. adımlara sabit cevap) kararı, aynı yalıtımla.
+  if (opts.variants && out.procData) {
+    out.variantResults = [];
+    for (const payload of opts.variants(out.procData)) {
+      const w = verifyIsolated(task, dirs, runOne, payload);
+      if (w.environmentError || w.sandboxError || w.checkSkipped) return w;
+      out.variantResults.push({ ok: w.ok });
+    }
+  }
   return out;
 }
 
-// Doğrulayıcı (verify/, depodan yüklenir) adım yoksa ana sonucu, varsa { main, steps } alır.
-function verifyData(task, data) {
-  const verifier = require(path.join(task.base, 'verify', path.basename(task.check.verify)));
-  let r;
-  try { r = verifier.verify(data); } catch (e) { return { ok: false, failures: [`verifier rejected the results: ${e && e.message}`] }; }
-  return { ok: Boolean(r && r.ok === true), failures: Array.isArray(r && r.failures) ? r.failures.map(String) : [] };
+// --- Yalıtılmış doğrulayıcı ---
+const VERIFY = 'verify';
+const UNTRUSTED_VERIFY_NOTE = 'verifier rejected the results (notes withheld: untrusted task set)';
+const VERIFY_TIMEOUT_MS = 60000;
+const VERIFY_MAX_FILES = 200;
+const VERIFY_MAX_BYTES = 16 * 1024 * 1024;
+// Doğrulayıcı kutusunun ağacı: verify/ ve (varsa) hidden/ yan yana. Doğrulayıcı beklenen cevabı gizli girdilerden yeniden
+// hesaplayabilir (ör. ../hidden/inputs.json); fixture/ ve adayın dosyaları bu kutuya girmez. Yalnızca normal dosyalar (bağlantı,
+// junction ya da sabit bağlantı yok), ad ve boyut sınırlı. Kutu adayın kodunun çalıştığı yerden ayrıdır (gizli dosyalar
+// adaya görünmez kalır).
+function verifyTree(task) {
+  const tree = { files: new Map(), dirs: new Set() };
+  let bytes = 0;
+  const walk = (dir, rel) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const r = rel + '/' + e.name;
+      if (!HIDDEN_FILE.test(r) || r.split('/').some(p => p === '.' || p === '..')) return 'unsafe name: ' + r;
+      const st = fs.lstatSync(path.join(dir, e.name));
+      if (st.isSymbolicLink()) return 'link: ' + r;
+      if (st.isDirectory()) { tree.dirs.add(r); const p = walk(path.join(dir, e.name), r); if (p) return p; continue; }
+      if (!st.isFile() || st.nlink > 1) return 'not a regular file: ' + r;
+      bytes += st.size;
+      if (tree.files.size >= VERIFY_MAX_FILES || bytes > VERIFY_MAX_BYTES) return 'verify/ and hidden/ too large';
+      tree.files.set(r, fs.readFileSync(path.join(dir, e.name)));
+    }
+    return null;
+  };
+  try {
+    for (const top of ['verify', 'hidden']) {
+      const root = path.join(task.base, top);
+      if (top === 'hidden' && !fs.existsSync(root)) continue;
+      const st = fs.lstatSync(root);
+      if (st.isSymbolicLink() || !st.isDirectory()) return { problem: top + '/ is not a directory' };
+      tree.dirs.add(top);
+      const p = walk(root, top);
+      if (p) return { problem: p };
+    }
+    return { tree };
+  } catch (e) { return { problem: e.code || e.message }; }
+}
+// Doğrulayıcı betiği: sürücüyle aynı önsöz (yazma, ağ, alt süreç yok; process._eval silinir); veri JSON metni olarak
+// gömülür. Doğrulayıcı çalışma klasöründeki verify/ kopyasından yüklenir; karar tek çerçeveyle döner.
+function verifierScript(task, payload) {
+  return '(function () {\n' + DRIVER_PRELUDE + '\nconst __data = JSON.parse(' + JSON.stringify(JSON.stringify(payload === undefined ? null : payload)) + ');\n' +
+    "const __v = require(require('path').join(process.cwd(), 'verify', " + JSON.stringify(path.basename(task.check.verify)) + '));\n' +
+    "let __r; try { __r = __v.verify(__data); } catch (e) { __r = { ok: false, failures: ['verifier rejected the results: ' + __Str(e && e.message)] }; }\n" +
+    'const __f = __r && __isArr(__r.failures) ? __r.failures : [];\n' +
+    "const __out = []; for (let i = 0; i < __f.length && i < 20; i++) __out.push(__Str(__f[i]).slice(0, 500));\n" +
+    '__emit({ ok: Boolean(__r && __r.ok === true), failures: __out });\n__exit(0);\n})();\n';
+}
+// Karar çerçevesi: tam olarak bir çerçeve, { ok: boolean, failures: string[] (en çok 20) }; başka her şey başarısızlık.
+function readVerdict(stdout) {
+  const f = readFrame(stdout);
+  if (f.failure) return { ok: false, failures: ['verifier: ' + f.failure] };
+  const d = f.data;
+  const keys = d && typeof d === 'object' && !Array.isArray(d) ? Object.keys(d).sort().join(',') : '';
+  if (keys !== 'failures,ok' || typeof d.ok !== 'boolean' || !Array.isArray(d.failures) || d.failures.length > 20 || !d.failures.every(x => typeof x === 'string' && x.length <= 500)) {
+    return { ok: false, failures: ['verifier result has the wrong shape'] };
+  }
+  return { ok: d.ok, failures: d.failures };
+}
+// Bir veriyle doğrulayıcıyı yalıtılmış çalıştırır. Klasör hazırlanamazsa ya da sandbox açılamazsa "ölçülmedi"
+// (environmentError/sandboxError), verify/ kullanılamazsa başarısızlık (checkSkipped); zaman aşımı başarısızlıktır.
+function verifyIsolated(task, dirs, runOne, payload) {
+  const d = dirs(VERIFY, { verify: true });
+  if (d.env) return { environmentError: d.env };
+  if (d.skip) return { checkSkipped: d.skip };
+  const c = runOne(undefined, testHooks.verifyTimeoutMs || VERIFY_TIMEOUT_MS, d.dir, undefined, verifierScript(task, payload));
+  if (c.sandboxError) return { sandboxError: c.sandboxError };
+  if (c.timedOut) return { ok: false, failures: ['verifier timed out'] };
+  return readVerdict(c.stdout);
+}
+// Yerel (Windows arka ucu ve yerel validate-tasks) doğrulayıcı klasörü: gerçek yolu çözülmüş yeni bir geçici klasör.
+function localVerifyDir(task, made) {
+  const vt = verifyTree(task);
+  if (vt.problem) return { skip: 'verifier files not usable: ' + (task.untrusted ? 'rejected' : vt.problem) };
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(testHooks.checkRoot || os.tmpdir(), 'model-eval-verify-')));
+  made.push(dir);
+  for (const d of vt.tree.dirs) fs.mkdirSync(path.join(dir, ...d.split('/')), { recursive: true });
+  for (const [rel, buf] of vt.tree.files) fs.writeFileSync(path.join(dir, ...rel.split('/')), buf, { flag: 'wx' });
+  return { dir };
 }
 
 // runChecks sonucunu deneme sonucuna yazar. Sonuç "ölçülmedi"yse (ortam ya da kontrol sandbox'ı arızası) true döner:
@@ -927,15 +1094,39 @@ function treeWithFiles(task, tree, files) {
 
 // Kontrol, ayrı bir OpenShell sandbox'ında (sağlayıcısız, ağsız) runChecks ile; validate-tasks de bunu kullanır.
 // Kontrol sandbox'ı silindiği doğrulanamazsa sonuca cleanupError eklenir.
-function openshellRunChecks(session, task, tree) {
+// Doğrulayıcı (yazarın kodu) adayın kodunun çalıştığı kutuda değil, yalnızca verify/ kopyasını taşıyan ayrı ve yeni bir
+// kutuda çalışır: kutudan kaçan aday kodu doğrulayıcıyı değiştiremez ya da cevap anahtarını okuyamaz.
+function openshellRunChecks(session, task, tree, opts = {}) {
   const chk = session.openCheck(tree);
   if (chk.sandboxError) return { sandboxError: chk.sandboxError, ...(chk.cleanupError ? { cleanupError: chk.cleanupError } : {}) };
   let c, err = null;
+  const errs = [];
+  let vchk = null;
+  const vdirs = new Set();
   try {
-    const dirs = (i, p) => chk.dirs(i, p && p.files && Object.keys(p.files).length ? treeWithFiles(task, tree, p.files) : undefined);
-    c = runChecks(task, dirs, (command, ms, dir, results, script) => chk.runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir, results, script));
-  } finally { err = chk.close(); }
-  return err ? { ...c, cleanupError: err } : c;
+    const dirs = (i, p) => {
+      if (p && p.verify) {
+        if (!vchk) {
+          const vt = verifyTree(task);
+          if (vt.problem) return { skip: 'verifier files not usable: ' + (task.untrusted ? 'rejected' : vt.problem) };
+          vchk = session.openCheck(vt.tree);
+          if (vchk.sandboxError) { if (vchk.cleanupError) errs.push(vchk.cleanupError); const e = vchk.sandboxError; vchk = { failed: e }; return { env: 'Verifier sandbox could not start (' + e + '); not a model result.' }; }
+        }
+        if (vchk.failed) return { env: 'Verifier sandbox could not start (' + vchk.failed + '); not a model result.' };
+        const d = vchk.dirs(i);
+        if (d.dir) vdirs.add(d.dir);
+        return d;
+      }
+      return chk.dirs(i, p && p.files && Object.keys(p.files).length ? treeWithFiles(task, tree, p.files) : undefined);
+    };
+    const runOne = (command, ms, dir, results, script) => (vdirs.has(dir) ? vchk : chk).runOne(command, testHooks.checkTimeoutMs || ms || 60000, dir, results, script);
+    c = runChecks(task, dirs, runOne, opts);
+  } finally {
+    err = chk.close();
+    if (err) errs.push(err);
+    if (vchk && !vchk.failed) { const e2 = vchk.close(); if (e2) errs.push(e2); }
+  }
+  return errs.length ? { ...c, cleanupError: errs.join('; ') } : c;
 }
 
 // OpenShell: bir sandbox'ın silindiği doğrulanamadıysa (cleanupError) deneme, bütünlük arızası (kural ihlali, drift,
@@ -975,7 +1166,7 @@ function openshellCheck(a, task, work, after, osRun, result, ctx) {
     result.pass = null;
     return;
   }
-  const c = openshellRunChecks(a.openshell, task, t.tree);
+  const c = openshellRunChecks(a.openshell, task, t.tree, { contentFree: Boolean(task.untrusted) });
   if (c.cleanupError) (ctx.osCleanup || (ctx.osCleanup = [])).push(c.cleanupError);
   applyChecks(result, c);
 }
@@ -1103,6 +1294,7 @@ function evaluate(a, task, outDir) {
     if (!c.checkDir) continue;
     try { fs.rmSync(c.checkDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch { result.leftoverCheckDir = c.checkDir; }
   }
+  for (const d of ctx.verifyDirs || []) { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch { result.leftoverCheckDir = d; } }
   try { fs.rmSync(lastMsgFile, { force: true }); } catch {}
   return result;
 }
@@ -1290,6 +1482,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
             return fp ? { skip: `check files could not be placed (${fp})` } : { dir };
           };
           const dirFor = (i, proc) => {
+            if (proc && proc.verify) return localVerifyDir(task, ctx.verifyDirs || (ctx.verifyDirs = []));
             if (i === 0) return withFiles(prep.dir, proc);
             const sub = {};
             (ctx.extraCheckDirs || (ctx.extraCheckDirs = [])).push(sub);
@@ -1303,7 +1496,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
             if (hp) return { env: `hidden check files could not be copied (${hp}); not a model result.` };
             return withFiles(p.dir, proc);
           };
-          const c = runChecks(task, dirFor, (command, ms, dir, results, script) => runCheck(command, dir, testHooks.checkTimeoutMs || ms, script));
+          const c = runChecks(task, dirFor, (command, ms, dir, results, script) => runCheck(command, dir, testHooks.checkTimeoutMs || ms, script), { contentFree: Boolean(task.untrusted) });
           if (applyChecks(result, c)) return result;
         }
       }
@@ -1674,7 +1867,10 @@ function mainRun(a) {
   const resultsRoot = a.resultsDir || (a.tasksDir ? path.join(path.dirname(a.tasksDir), 'results') : path.join(ROOT, 'results'));
   // Sonuç kökünün yeri görev dosyaları okunmadan denetlenir.
   const resultsDirName = resultsLayout(tasksRoot, resultsRoot);
-  const tasks = loadTasks(a.task, a.split, tasksRoot, resultsDirName);
+  // Yazarı güvenilmeyen set (özel kök ya da --untrusted): kontroller yalnızca OpenShell'de; görev dosyaları okunmadan denetlenir.
+  const untrusted = Boolean(a.untrusted) || untrustedTaskSet(tasksRoot);
+  if (untrusted && a.backend !== 'openshell') throw new Error('yazarı güvenilmeyen görev seti yalnızca --backend openshell ile çalışır (Windows sandbox\'ı okumayı ve ağı kısıtlamaz; doğrulayıcı ve sürücü yazarın kodudur)');
+  const tasks = loadTasks(a.task, a.split, tasksRoot, resultsDirName, { untrusted });
   if (!tasks.length) throw new Error('görev bulunamadı');
   if (a.provider === 'codex' && a.backend !== 'openshell') codexIsolation(a); // ayar seçenekleri eksikse hiçbir deneme başlamadan dur
   if (a.backend === 'openshell') {
@@ -1735,5 +1931,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, copyHidden, runChecks, verifyData, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, runCheck, codexConfigAbove, lockDown };
 }
