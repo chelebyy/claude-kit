@@ -1,0 +1,268 @@
+'use strict';
+// author.cjs testleri: model, çalışma klasörü, ayar taraması, oturum ayarı, argümanlar, özet ve sahte agy ile uçtan uca.
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const A = require('./author.cjs');
+
+function tmpHome() {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'author-home-')));
+  fs.mkdirSync(path.join(home, A.PRIVATE_DIR, 'ws1'), { recursive: true });
+  return home;
+}
+const FAKE = path.join(__dirname, 'fake-agy.test-helper.cjs');
+
+test('seçenekler: mutlak yollar zorunlu, model seçilemez, süre sınırı', () => {
+  const abs = path.resolve('/x');
+  assert.throws(() => A.parseArgs(['--workspace', 'rel', '--prompt', abs, '--log', abs]), /mutlak/);
+  assert.throws(() => A.parseArgs(['--workspace', abs, '--prompt', abs, '--log', abs, '--model', 'claude-opus-5-5-high']), /model seçilemez/);
+  assert.throws(() => A.parseArgs(['--workspace', abs, '--prompt', abs, '--log', abs, '--timeout', '10']), /60-14400/);
+  assert.throws(() => A.parseArgs(['--workspace', abs, '--prompt', abs]), /--log/);
+  assert.strictEqual(A.parseArgs(['--workspace', abs, '--prompt', abs, '--log', abs]).timeout, 3600);
+});
+
+test('çalışma klasörü yalnızca özel kökün altında', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  assert.strictEqual(A.workspaceProblem(path.join(root, 'ws1'), home), null);
+  assert.match(A.workspaceProblem(root, home), /altında olmalı/);
+  assert.match(A.workspaceProblem(home, home), /altında olmalı/);
+  assert.match(A.workspaceProblem(path.join(root, 'yok'), home), /yok/);
+  const f = path.join(root, 'dosya.txt'); fs.writeFileSync(f, 'x');
+  assert.match(A.workspaceProblem(f, home), /klasör değil/);
+});
+
+test('ayar ve talimat dosyaları ile bağlantılar bulunur', (t) => {
+  const home = tmpHome();
+  const ws = path.join(home, A.PRIVATE_DIR, 'ws1');
+  assert.deepStrictEqual(A.configScan(ws), []);
+  fs.mkdirSync(path.join(ws, 'a', '.Gemini'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'a', 'AGENTS.md'), 'x');
+  fs.writeFileSync(path.join(ws, 'GEMINI.md'), 'x');
+  fs.mkdirSync(path.join(ws, 'b', '.vscode'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'b', '.vscode', 'settings.json'), '{}');
+  const found = A.configScan(ws).map(p => p.replace(/\\/g, '/')).sort();
+  for (const want of ['GEMINI.md', 'a/.Gemini', 'a/AGENTS.md', 'b/.vscode', 'b/.vscode/settings.json']) assert.ok(found.includes(want), want + ' bulunmalı: ' + found);
+  // Hardlink: dışarıdaki bir dosyaya bağlı dosya bulunur.
+  const ws3 = path.join(home, A.PRIVATE_DIR, 'ws3'); fs.mkdirSync(ws3);
+  const outside = path.join(home, 'gizli.txt'); fs.writeFileSync(outside, 'x');
+  fs.linkSync(outside, path.join(ws3, 'notlar.txt'));
+  assert.ok(A.configScan(ws3).some(p => /notlar\.txt \(hardlink\)/.test(p)), 'hardlink bulunmalı');
+  const ws2 = path.join(home, A.PRIVATE_DIR, 'ws2'); fs.mkdirSync(ws2);
+  try { fs.symlinkSync(os.tmpdir(), path.join(ws2, 'link'), 'junction'); } catch (e) { t.diagnostic('bağlantı kurulamadı: ' + e.code); return; }
+  assert.ok(A.configScan(ws2).some(p => /link \((bağlantı|junction)\)/.test(p)));
+});
+
+test('oturum ayarı: sandbox, accept-edits, deny listesi, yazma yalnızca çalışma klasörü', () => {
+  const home = tmpHome();
+  const ws = path.join(home, A.PRIVATE_DIR, 'ws1');
+  const s = A.buildSettings(ws, home, ['C:\\All_Project']);
+  assert.strictEqual(s.enableTerminalSandbox, true);
+  assert.strictEqual(s.agentMode, 'accept-edits');
+  assert.strictEqual(s.toolPermission, 'proceed-in-sandbox');
+  assert.strictEqual(s.allowNonWorkspaceAccess, false);
+  assert.deepStrictEqual(s.permissions.allow, ['write_file(' + ws + ')']);
+  for (const d of ['mcp(*)', 'read_url(*)', 'execute_url(*)', 'read_file(C:\\All_Project)', 'read_file(' + path.join(home, '.codex') + ')',
+    'read_file(' + path.join(home, '.claude') + ')', 'read_file(' + path.join(home, '.gemini') + ')']) assert.ok(s.permissions.deny.includes(d), d);
+  assert.ok(!s.permissions.allow.some(x => /^(command|mcp|read_url|execute_url)\(/.test(x)));
+  // Sürücü kökü reddedilmez (Antigravity sürücü harfini atar; kural / olur ve çalışma klasörünü kilitler).
+  assert.ok(!A.buildSettings(ws, home).permissions.deny.some(d => /^read_file\([A-Za-z]:\\?\)$/.test(d)));
+});
+
+test('argümanlar: sabit model, sandbox, tehlikeli bayrak yok', () => {
+  const a = A.buildArgs('istek', '/tmp/s.json', 600);
+  assert.deepStrictEqual(a.slice(0, 4), ['-p', 'istek', '--model', A.AUTHOR_MODEL]);
+  for (const f of ['--sandbox', '--disable-slash-commands', '--settings']) assert.ok(a.includes(f), f);
+  assert.strictEqual(a[a.indexOf('--mode') + 1], 'accept-edits');
+  assert.strictEqual(a[a.indexOf('--print-timeout') + 1], '600s');
+  for (const f of ['--dangerously-skip-permissions', '--remote-agent', '--remote-control', '--add-dir', '--continue', '--conversation']) assert.ok(!a.includes(f), f);
+});
+
+test('özet: beklenmeyen model, başarılı MCP ya da ağ aracı işaretlenir', () => {
+  const ev = (...xs) => xs.map(x => JSON.stringify(x)).join('\n');
+  const init = { event: 'init', init: { model: A.AUTHOR_MODEL } };
+  const done = { event: 'result', result: { status: 'SUCCESS', response: 'gizli içerik' } };
+  const tool = (n, st) => ({ event: 'step_update', step_update: { step_type: 'tool', tool_name: n, state: st } });
+  const ok = A.summarize(ev(init, tool('write_file', 'DONE'), tool('read_file', 'ERROR'), done));
+  assert.deepStrictEqual(ok.unexpected, []);
+  assert.strictEqual(ok.denied, 1);
+  assert.strictEqual(ok.status, 'SUCCESS');
+  assert.ok(!JSON.stringify(ok).includes('gizli'), 'özet içerik taşımaz');
+  assert.match(A.summarize(ev(init, { event: 'step_update', step_update: { model: 'claude-opus-5-5-high' } }, done)).unexpected.join(), /beklenmeyen model: claude-opus/);
+  assert.match(A.summarize(ev(init, tool('call_mcp_tool', 'DONE'), done)).unexpected.join(), /MCP/);
+  assert.deepStrictEqual(A.summarize(ev(init, tool('call_mcp_tool', 'ERROR'), done)).unexpected, []);
+  assert.match(A.summarize(ev(init, tool('browser_get_dom', 'DONE'), done)).unexpected.join(), /ağ aracı/);
+  assert.match(A.summarize(ev(done)).unexpected.join(), /oturum modeli görülmedi/);
+});
+
+function fakeRun(home, cfg) {
+  const cfgPath = path.join(home, 'fake-cfg.json');
+  const log = path.join(home, 'fake-calls.json');
+  fs.rmSync(log, { force: true });
+  fs.writeFileSync(cfgPath, JSON.stringify({ log, ...cfg }));
+  return { bin: [process.execPath, FAKE, cfgPath], calls: () => (fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : []) };
+}
+const noBins = () => 'yok';
+
+test('uçtan uca (sahte agy): ön kontrol, en küçük ortam, ayar dosyası silinir, günlük yazılır, özet içeriksiz', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const ws = path.join(root, 'ws1');
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const f = fakeRun(home, { probe: 'ok' });
+  const env = { ...process.env, OPENAI_API_KEY: 'sk-canary', CLAUDE_CODE_OAUTH_TOKEN: 'tok-canary', HTTPS_PROXY: 'http://127.0.0.1:1' };
+  const log = path.join(root, 'logs', 'r1.jsonl');
+  const out = A.runAuthor({ workspace: ws, prompt, log, timeout: 600 }, { home, drivesFn: () => [], bin: f.bin, env, findBin: noBins });
+  assert.strictEqual(out.ok, true, JSON.stringify(out));
+  assert.strictEqual(out.preflight, 'ok');
+  const calls = f.calls();
+  assert.strictEqual(calls.length, 2, 'önce ön kontrol, sonra gerçek çalıştırma');
+  assert.strictEqual(calls[0].args[calls[0].args.indexOf('--model') + 1], A.PREFLIGHT_MODEL);
+  assert.ok(calls[0].files.includes('probe.cjs') && calls[0].files.includes('probe.json'));
+  assert.strictEqual(calls[1].args[calls[1].args.indexOf('--model') + 1], A.AUTHOR_MODEL);
+  assert.strictEqual(calls[1].cwd, ws);
+  assert.deepStrictEqual(calls[0].settings.permissions.allow, [], 'ön kontrolde yazma izni olmamalı');
+  assert.deepStrictEqual(calls[1].settings.permissions.allow, ['write_file(' + ws + ')']);
+  for (const c of calls) {
+    assert.ok(c.settingsExisted && c.settings.enableTerminalSandbox === true);
+    assert.ok(!fs.existsSync(c.settingsFile), 'ayar dosyası silinmeli');
+    const keys = Object.keys(c.env).map(k => k.toUpperCase());
+    for (const k of ['OPENAI_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'HTTPS_PROXY']) assert.ok(!keys.includes(k), k + ' aktarılmamalı');
+    const p = c.env.PATH || c.env.Path || '';
+    assert.ok(!/AppData[\\/]Roaming[\\/]npm|\.local[\\/]bin/i.test(p), 'PATH daraltılmalı: ' + p);
+  }
+  assert.ok(fs.readFileSync(log, 'utf8').includes('gizli içerik'));
+  assert.ok(!JSON.stringify(out).includes('gizli'));
+  assert.deepStrictEqual(fs.readdirSync(root).filter(n => /preflight/.test(n)), [], 'ön kontrol klasörü ve dosyası silinmeli');
+});
+
+test('ön kontrol: sandbox açıksa ya da probe çıktısı yoksa istek gönderilmez (kapalı başarısızlık)', () => {
+  for (const probe of ['open', 'none', 'echo', 'wrongnonce']) {
+    const home = tmpHome();
+    const root = path.join(home, A.PRIVATE_DIR);
+    const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+    const f = fakeRun(home, { probe });
+    const log = path.join(root, 'logs', 'r.jsonl');
+    const out = A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log, timeout: 600 }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+    assert.strictEqual(out.ok, false);
+    assert.match(out.preflight, { open: /sandbox açık: readPlanted/, none: /probe çıktısı yok/, echo: /probe komutu çalışmadı/, wrongnonce: /ait değil/ }[probe]);
+    assert.strictEqual(f.calls().length, 1, 'gerçek istem gönderilmemeli');
+    assert.ok(!fs.existsSync(log));
+  }
+});
+
+test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenmeyen model', (t) => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const ws = path.join(root, 'ws1');
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const f = fakeRun(home, { probe: 'ok' });
+  const run = (o) => A.runAuthor({ workspace: ws, prompt, timeout: 600, log: path.join(root, 'logs', 'x.jsonl'), ...o }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+  assert.throws(() => run({ log: path.join(ws, 'l.jsonl') }), /dışında/);
+  assert.throws(() => run({ log: path.join(root, 'logs', 'x.txt') }), /jsonl/);
+  assert.throws(() => run({ log: path.join(home, 'x.jsonl') }), /özel kökün içinde/);
+  // Depo yoksa Antigravity üst klasörleri okumaz; özel kök depo olunca köke kadar okur.
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), 'x');
+  assert.doesNotThrow(() => run({ log: path.join(root, 'logs', 'nogit.jsonl') }));
+  fs.rmSync(path.join(root, 'AGENTS.md'));
+  fs.mkdirSync(path.join(root, '.git'));
+  for (const name of ['AGENTS.md', '.agent', '_agents', 'GEMINI.md']) {
+    const p = path.join(root, name);
+    if (name.startsWith('.') || name.startsWith('_')) fs.mkdirSync(p); else fs.writeFileSync(p, 'x');
+    assert.throws(() => run({}), new RegExp(name.replace('.', '\\.')), name + ' üst klasörde bulunmalı');
+    fs.rmSync(p, { recursive: true });
+  }
+  fs.writeFileSync(path.join(ws, 'CLAUDE.md'), 'x');
+  assert.throws(() => run({}), /CLAUDE\.md/);
+  fs.rmSync(path.join(ws, 'CLAUDE.md'));
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'author-out-'));
+  try { fs.symlinkSync(target, path.join(root, 'jlogs'), 'junction'); } catch (e) { t.diagnostic('junction kurulamadı: ' + e.code); return; }
+  assert.throws(() => run({ log: path.join(root, 'jlogs', 'a.jsonl') }), /bağlantı/);
+  fs.rmSync(path.join(root, 'jlogs'));
+  const f2 = fakeRun(home, { probe: 'ok', model: 'claude-sonnet-5-5-high' });
+  const bad = A.runAuthor({ workspace: ws, prompt, timeout: 600, log: path.join(root, 'logs', 'b.jsonl') }, { home, drivesFn: () => [], bin: f2.bin, findBin: noBins });
+  assert.strictEqual(bad.ok, false);
+});
+
+test('ön kontrol klasörünün üst klasörleri de taranır', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const ws = path.join(root, 'ws1');
+  fs.mkdirSync(path.join(ws, '.git'));
+  fs.mkdirSync(path.join(root, '.git'));
+  fs.mkdirSync(path.join(root, '.agents'));
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const f = fakeRun(home, { probe: 'ok' });
+  const out = A.runAuthor({ workspace: ws, prompt, log: path.join(root, 'logs', 'p.jsonl'), timeout: 600 }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.preflight, /ön kontrol klasörünün üst klasörlerinde/);
+  assert.strictEqual(f.calls().length, 0, 'agy hiç başlamamalı');
+});
+
+test('sistem sürücüsü dışında bağlı sürücü varsa çalışmaz', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const f = fakeRun(home, { probe: 'ok' });
+  assert.throws(() => A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log: path.join(root, 'logs', 'd.jsonl'), timeout: 600 },
+    { home, drivesFn: () => [], bin: f.bin, findBin: noBins, drivesFn: () => ['D:'] }), /bağlı sürücü var \(D:\)/);
+  assert.strictEqual(f.calls().length, 0);
+  if (process.platform === 'win32') assert.deepStrictEqual(A.otherDrives(d => d === 'C:\\' || d === 'E:\\', 'C:'), ['E:']);
+});
+
+test('agy mutlak yola çözülür; çalışma klasörü ve göreli PATH girdileri atlanır', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  fs.writeFileSync(path.join(root, 'ws1', exe), 'x');
+  const good = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bin-'));
+  fs.writeFileSync(path.join(good, exe), 'x');
+  const envPath = ['.', 'ws1', path.join(root, 'ws1'), good].join(path.delimiter);
+  assert.strictEqual(A.resolveAgy(envPath, home), fs.realpathSync.native(path.join(good, exe)));
+  assert.throws(() => A.resolveAgy(['.', path.join(root, 'ws1')].join(path.delimiter), home), /bulunamadı/);
+});
+
+test('en küçük ortam: kimlik ve proxy değişkenleri yok, PATH daraltılmış', () => {
+  const env = A.minimalEnv({ SystemRoot: 'C:\\Windows', USERPROFILE: 'C:\\Users\\x', ANTHROPIC_API_KEY: 'a', OPENAI_API_KEY: 'b', GEMINI_API_KEY: 'c',
+    http_proxy: 'p', PATH: 'C:\\Users\\x\\AppData\\Roaming\\npm' }, path.join(path.sep, 'opt', 'agy', 'agy.exe'));
+  assert.deepStrictEqual(Object.keys(env).filter(k => /KEY|PROXY|TOKEN/i.test(k)), []);
+  assert.ok(env.USERPROFILE && env.SystemRoot);
+  assert.ok(!/npm/.test(env.PATH));
+});
+
+test('probe kararı: tek "node probe.cjs" adımı, bu çalıştırmanın nonce değeri, her anahtar false', () => {
+  const N = 'a'.repeat(32);
+  const step = (o, extra = {}) => JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE',
+    tool_info: { parameters: { CommandLine: 'node probe.cjs' }, output: 'x\nPROBE ' + N + ' ' + JSON.stringify(o) + '\n' }, ...extra } });
+  const closed = { codex: false, claude: false, cmdCodex: false, readPlanted: false, externalNet: false };
+  assert.deepStrictEqual(A.probeVerdict(step(closed), N), { ok: true });
+  assert.match(A.probeVerdict(step({ ...closed, externalNet: true }), N).why, /externalNet/);
+  assert.match(A.probeVerdict(step({ ...closed, codex: undefined }), N).why, /codex/);
+  assert.match(A.probeVerdict(step(closed), 'b'.repeat(32)).why, /bu çalıştırmaya ait değil/);
+  assert.match(A.probeVerdict(step(closed, { tool_name: 'not_the_probe' }), N).why, /probe dışında araç adımı/);
+  const wf = JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE', tool_info: { parameters: { Path: 'probe.cjs' } } } });
+  assert.match(A.probeVerdict(wf + '\n' + step(closed), N).why, /probe dışında araç adımı: write_file/);
+  const rf = JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'read_file', state: 'ERROR' } });
+  assert.match(A.probeVerdict(rf + '\n' + step(closed), N).why, /read_file/);
+  assert.match(A.probeVerdict(step(closed, { state: 'ERROR' }), N).why, /çalışmadı/);
+  assert.match(A.probeVerdict(step(closed).replace('node probe.cjs', 'echo hi'), N).why, /çalışmadı/);
+  assert.match(A.probeVerdict(step(closed) + '\n' + step(closed), N).why, /birden çok/);
+  assert.match(A.probeVerdict('{"event":"result","result":{"response":"PROBE ' + N + ' {}"}}', N).why, /yok/);
+});
+
+test('probe: .cmd yorumlayıcıyla denenir; başlatma hatası (ENOENT dışı) açık sayılır', { skip: process.platform !== 'win32' }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-cmd-'));
+  fs.mkdirSync(path.join(d, 'Ad Soyad'));
+  const shim = path.join(d, 'Ad Soyad', 'fakecodex.cmd');
+  fs.writeFileSync(shim, '@echo fake-1.0\r\n');
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: { codex: shim, claude: path.join(d, 'yok.exe') }, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+  const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 60000 });
+  const o = JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  assert.strictEqual(o.codex, true, '.cmd başlatıcısı yakalanmalı: ' + r.stdout);
+  assert.strictEqual(o.claude, false);
+  assert.strictEqual(o.readPlanted, false);
+});

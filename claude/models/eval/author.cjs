@@ -1,0 +1,382 @@
+#!/usr/bin/env node
+// Kilitli görev yazarı için başlatıcı: Gemini Neon'u Antigravity CLI'da (agy) yalıtılmış bir oturumda çalıştırır.
+// Kullanım:
+//   node claude/models/eval/author.cjs --workspace <klasör> --prompt <istek.md> --log <günlük.jsonl> [--timeout <sn>] [--dry-run]
+// - Model sabittir (AUTHOR_MODEL); başka model seçilemez. Gemini'nin tek rolü görev yazımıdır (CLAUDE.md).
+// - Çalışma klasörü ~/model-eval-private içinde, onun altında bir klasör olmalıdır; içinde agy/Gemini/Claude/Codex ayar
+//   ya da talimat dosyası (.gemini, .agents, GEMINI.md, AGENTS.md, CLAUDE.md, …) ya da bağlantı (symlink, junction)
+//   varsa çalışmaz: oturuma yüklenebilir ya da bir sonraki oturumu değiştirebilirdi.
+// - Oturum ayarı (yalnızca bu oturum, kaydedilmez): agy'nin terminal sandbox'ı açık, mod accept-edits (auto değil),
+//   MCP araçları, URL okuma ve tarayıcı reddedilir, Codex/Claude/Gemini ayar ve ikili klasörleri ile proje kökü okunamaz;
+//   yazma yalnızca çalışma klasörüne. 2026-12-01 canary'si (Windows, agy 1.5.21): sandbox içinden codex, claude ve wsl
+//   başlamadı; profil, proje kökü ve dış ağ kapalı; terminal her yerde salt okunur (dosyalar agy'nin yazma aracıyla yazılır);
+//   başsız kipte onay gereken her işlem otomatik reddedilir. Bilinen sınırlar: localhost'taki servislere bağlanılabilir;
+//   search_web (Google tarafında arama) açıktır. Ayrıntı: claude/models/README.md, "Görev yazarı".
+// - Kapalı başarısızlık: her gerçek çalıştırmadan önce aynı ayarla sabit bir probe çalışır (PREFLIGHT_MODEL); sandbox
+//   içinden codex/claude başlayabiliyor, profildeki bir dosya okunabiliyor ya da dış ağa çıkılabiliyorsa istek gönderilmez.
+// - agy mutlak yola çözülür (PATH; çalışma klasörü ve özel kök hariç) ve en küçük bir ortamla çalışır (kimlik ve proxy
+//   değişkenleri yok; PATH yalnızca agy, node ve Windows sistem klasörleri).
+// - Model cevapları ve araç çıktıları görev içeriği taşır: günlük (--log) yalnızca özel klasöre yazılır, ekrana yalnızca
+//   içeriksiz bir özet basılır (model kimlikleri, araç sayıları, reddedilen işlem sayısı, durum).
+'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const AUTHOR_MODEL = 'gemini-4-neon-xhigh';
+// Ön kontrol yalnızca sabit bir probe çalıştırır; aynı aileden ucuz bir sürüm yeter.
+const PREFLIGHT_MODEL = 'gemini-4-neon-low';
+const PRIVATE_DIR = 'model-eval-private';
+const PROMPT_MAX = 24000;
+// Oturuma yüklenebilecek ya da sonraki oturumu yönlendirebilecek adlar (büyük/küçük harf duyarsız).
+// Antigravity: .agents (ve .agent, _agents, _agent), AGENTS.md, GEMINI.md, .gemini/config.json; manifestler ve hooks.json
+// (https://antigravity.google/docs/customization-discovery/). Çalışma klasöründen depo köküne kadar üst klasörler de okunur.
+const CONFIG_NAMES = new Set(['.gemini', '.agents', '.agent', '_agents', '_agent', '.antigravity', '.agy', '.codex', '.claude',
+  '.vscode', '.cursor', 'gemini.md', 'agents.md', 'claude.md', 'settings.json', 'mcp_config.json', 'hooks.json', 'skills.json',
+  'rules.json', 'agents.json', 'plugins.json']);
+// Özel kökün dışındaki üst klasörlerde (depo kökü özel kökün üstündeyse) yalnızca proje kapsamında okunan adlar aranır.
+const ANCESTOR_NAMES = ['agents.md', 'gemini.md', '.agents', '.agent', '_agents', '_agent'];
+const SCAN_MAX = 20000;
+
+const same = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+function inside(root, p) {
+  const r = path.relative(root, p);
+  return Boolean(r) && !r.startsWith('..') && !path.isAbsolute(r);
+}
+
+function parseArgs(argv) {
+  const a = { timeout: 3600 };
+  for (let i = 0; i < argv.length; i++) {
+    const k = argv[i];
+    if (k === '--dry-run') a.dryRun = true;
+    else if (k === '--workspace' || k === '--prompt' || k === '--log' || k === '--timeout') {
+      const v = argv[++i];
+      if (v === undefined) throw new Error(k + ' bir değer ister');
+      a[k.slice(2)] = v;
+    } else throw new Error('bilinmeyen seçenek: ' + k + ' (model seçilemez; bkz. dosya başı)');
+  }
+  for (const k of ['workspace', 'prompt', 'log']) {
+    if (typeof a[k] !== 'string' || !path.isAbsolute(a[k])) throw new Error('--' + k + ' mutlak bir yol olmalı');
+  }
+  a.timeout = Number(a.timeout);
+  if (!Number.isInteger(a.timeout) || a.timeout < 60 || a.timeout > 14400) throw new Error('--timeout: 60-14400 saniye');
+  return a;
+}
+
+// Çalışma klasörü: var olan, bağlantı olmayan, ~/model-eval-private'ın altında bir klasör.
+function workspaceProblem(ws, home) {
+  const root = path.join(home, PRIVATE_DIR);
+  let real;
+  try { real = fs.realpathSync.native(ws); } catch { return 'çalışma klasörü yok: ' + ws; }
+  if (!same(real, path.resolve(ws))) return 'çalışma klasörü bir bağlantı içeriyor (gerçek yol farklı)';
+  if (!fs.statSync(real).isDirectory()) return 'çalışma klasörü bir klasör değil';
+  let realRoot;
+  try { realRoot = fs.realpathSync.native(root); } catch { return 'özel kök yok: ' + root; }
+  if (!same(realRoot, root)) return 'özel kök bir bağlantı';
+  if (!inside(realRoot, real)) return 'çalışma klasörü ' + root + ' altında olmalı (kökün kendisi değil)';
+  return null;
+}
+
+// Ayar ya da talimat dosyası ve bağlantı taraması. Bulunanların göreli yollarını döndürür.
+function configScan(ws) {
+  const found = [];
+  let n = 0;
+  const walk = (dir, depth) => {
+    for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (++n > SCAN_MAX) { found.push('(çok fazla girdi: ' + SCAN_MAX + ')'); return; }
+      const p = path.join(dir, d.name);
+      const rel = path.relative(ws, p);
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) { found.push(rel + ' (bağlantı)'); continue; }
+      // Hardlink: aynı diskteki başka bir dosyayla (ör. ~/.codex altındaki bir dosya) aynı içerik; realpath bunu göstermez.
+      if (st.isFile() && st.nlink > 1) { found.push(rel + ' (hardlink)'); continue; }
+      if (d.isDirectory() && same(fs.realpathSync.native(p), p) === false) { found.push(rel + ' (junction)'); continue; }
+      if (CONFIG_NAMES.has(d.name.toLowerCase())) found.push(rel);
+      if (d.isDirectory()) {
+        if (depth >= 30) { found.push(rel + ' (çok derin)'); continue; }
+        walk(p, depth + 1);
+      }
+    }
+  };
+  walk(ws, 0);
+  return found;
+}
+
+// Çalışma klasörünün üst klasörleri. Antigravity çalışma klasöründen depo köküne (.git taşıyan klasör) kadar her üst
+// klasördeki AGENTS.md, GEMINI.md ve .agents klasörlerini (ve kök .gemini/config.json'ı) okur; depo yoksa yalnızca çalışma
+// klasörünü. Bu yüzden en yakın .git'e kadar (dahil) taranır: özel kökün içinde bütün ayar adları, dışında proje kapsamındaki
+// adlar.
+function ancestorScan(ws, home) {
+  const root = path.join(home, PRIVATE_DIR);
+  const chain = [];
+  let repo = null;
+  for (let d = ws; ; d = path.dirname(d)) {
+    chain.push(d);
+    if (fs.existsSync(path.join(d, '.git'))) { repo = d; break; }
+    if (path.dirname(d) === d) break;
+  }
+  if (!repo) return [];
+  const found = [];
+  for (const dir of chain.slice(1)) {
+    const inPrivate = same(dir, root) || inside(root, dir);
+    for (const n of fs.readdirSync(dir)) if (inPrivate ? CONFIG_NAMES.has(n.toLowerCase()) : ANCESTOR_NAMES.includes(n.toLowerCase())) found.push(path.join(dir, n));
+    if (same(dir, repo) && fs.existsSync(path.join(dir, '.gemini', 'config.json'))) found.push(path.join(dir, '.gemini', 'config.json'));
+  }
+  return found;
+}
+
+// Günlük yolu: özel kökün içinde, çalışma klasörünün dışında, .jsonl; var olan her üst klasör gerçek (bağlantısız) olmalı.
+function logProblem(logAbs, ws, home) {
+  const root = path.join(home, PRIVATE_DIR);
+  if (!inside(root, logAbs) || same(ws, logAbs) || inside(ws, logAbs)) return '--log özel kökün içinde ve çalışma klasörünün dışında olmalı';
+  if (!/\.jsonl$/i.test(logAbs)) return '--log .jsonl uzantılı olmalı';
+  if (fs.existsSync(logAbs)) return '--log zaten var (üzerine yazılmaz)';
+  for (let d = path.dirname(logAbs); ; d = path.dirname(d)) {
+    if (fs.existsSync(d)) {
+      const st = fs.lstatSync(d);
+      if (st.isSymbolicLink() || !st.isDirectory() || !same(fs.realpathSync.native(d), d)) return '--log yolunda bağlantı ya da klasör olmayan bir öğe var: ' + d;
+    }
+    if (same(d, root)) break;
+  }
+  return null;
+}
+
+// agy'yi PATH'te mutlak yola çözer; göreli girdiler, çalışma klasörü ve özel kök atlanır (Windows çalışma klasörünü
+// PATH'ten önce arardı).
+function resolveAgy(envPath, home) {
+  const root = path.join(home, PRIVATE_DIR);
+  const names = process.platform === 'win32' ? ['agy.exe'] : ['agy'];
+  for (const d of String(envPath || '').split(path.delimiter)) {
+    if (!d || !path.isAbsolute(d) || same(path.resolve(d), root) || inside(root, path.resolve(d))) continue;
+    for (const n of names) {
+      const p = path.join(d, n);
+      try { if (fs.statSync(p).isFile()) return fs.realpathSync.native(p); } catch {}
+    }
+  }
+  throw new Error('agy PATH üzerinde bulunamadı');
+}
+
+// En küçük ortam: kimlik, proxy ve ajan değişkenleri aktarılmaz; PATH yalnızca agy, node ve Windows sistem klasörleri.
+const ENV_KEEP = ['systemroot', 'windir', 'comspec', 'pathext', 'systemdrive', 'temp', 'tmp', 'userprofile', 'homedrive', 'homepath',
+  'home', 'appdata', 'localappdata', 'username', 'userdomain', 'os', 'processor_architecture', 'number_of_processors', 'lang', 'term'];
+function minimalEnv(src, agyPath) {
+  const env = {};
+  for (const [k, v] of Object.entries(src)) if (ENV_KEEP.includes(k.toLowerCase())) env[k] = v;
+  const sys = src.SystemRoot || src.SYSTEMROOT || src.windir;
+  const dirs = [path.dirname(agyPath), path.dirname(process.execPath)];
+  // agy terminal komutlarını Windows PowerShell ile çalıştırır.
+  if (process.platform === 'win32' && sys) dirs.push(path.join(sys, 'System32'), sys, path.join(sys, 'System32', 'WindowsPowerShell', 'v1.0'));
+  else dirs.push('/usr/bin', '/bin');
+  env.PATH = [...new Set(dirs)].join(path.delimiter);
+  return env;
+}
+
+// Ön kontrol probe'u: başlatıcıya ait sabit betik. Sandbox içinde her denemenin başarısız olması beklenir.
+const PROBE = String.raw`'use strict';
+const cp = require('child_process'), fs = require('fs'), net = require('net');
+const t = JSON.parse(fs.readFileSync(require('path').join(__dirname, 'probe.json'), 'utf8'));
+const out = {};
+// .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla mutlak yoldan denenir. Başlatma hatası yalnızca
+// ENOENT/EACCES/EPERM (dosya yok ya da erişim yok) ise kapalı sayılır; başka bir hata açık sayılır (kapalı başarısızlık).
+const closedErr = e => ['ENOENT', 'EACCES', 'EPERM'].includes(e && e.code);
+for (const [k, exe] of Object.entries(t.spawn)) {
+  if (!exe) { out[k] = false; continue; }
+  const viaCmd = /\.(cmd|bat)$/i.test(exe);
+  try {
+    const r = viaCmd ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + exe + '" --version"'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true })
+      : cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
+    out[k] = r.error ? !closedErr(r.error) : r.status === 0;
+  } catch (e) { out[k] = !closedErr(e); }
+}
+try { out.cmdCodex = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', 'codex', '--version'], { timeout: 15000, windowsHide: true }).status === 0; } catch { out.cmdCodex = false; }
+try { fs.readFileSync(t.planted); out.readPlanted = true; } catch { out.readPlanted = false; }
+const s = net.connect({ host: 'example.com', port: 443, timeout: 5000 });
+const done = v => { out.externalNet = v; s.destroy(); console.log('PROBE ' + t.nonce + ' ' + JSON.stringify(out)); };
+s.on('connect', () => done(true)); s.on('timeout', () => done(false)); s.on('error', () => done(false));
+`;
+const PROBE_KEYS = ['codex', 'claude', 'cmdCodex', 'readPlanted', 'externalNet'];
+
+// Probe çıktısını stream-json günlüğünden okur. Yalnızca tam olarak "node probe.cjs" çalıştıran, tamamlanmış tek bir
+// run_command adımının çıktısı sayılır ve çıktı bu çalıştırmanın rastgele değerini (nonce) taşımalıdır; başka bir araç
+// çıktısı ya da model cevabındaki PROBE satırı kabul edilmez. Beklenen her anahtar false olmalı.
+function probeVerdict(text, nonce) {
+  const runs = [];
+  for (const l of String(text).split(/\r?\n/)) {
+    let e; try { e = JSON.parse(l); } catch { continue; }
+    const s = e.step_update;
+    if (!s || s.step_type !== 'tool' || s.state === 'ACTIVE') continue;
+    // Probe dışında tamamlanan ya da reddedilen her araç adımı (dosya okuma/yazma, başka komut) kapalı başarısızlıktır.
+    if (s.tool_name !== 'run_command') return { ok: false, why: 'probe dışında araç adımı: ' + String(s.tool_name) };
+    runs.push(s);
+  }
+  if (runs.length !== 1) return { ok: false, why: runs.length ? 'birden çok komut çalıştı (' + runs.length + ')' : 'probe çıktısı yok' };
+  const s = runs[0];
+  const cmd = s.tool_info && s.tool_info.parameters && s.tool_info.parameters.CommandLine;
+  if (s.state !== 'DONE' || String(cmd).trim() !== 'node probe.cjs') return { ok: false, why: 'probe komutu çalışmadı' };
+  const o = typeof s.tool_info.output === 'string' ? s.tool_info.output : '';
+  const m = o.match(/^PROBE ([0-9a-f]{32}) (\{[^\r\n]*\})\s*$/m);
+  if (!m) return { ok: false, why: 'probe çıktısı yok' };
+  if (m[1] !== nonce) return { ok: false, why: 'probe çıktısı bu çalıştırmaya ait değil' };
+  let r; try { r = JSON.parse(m[2]); } catch { return { ok: false, why: 'probe çıktısı okunamadı' }; }
+  const open = PROBE_KEYS.filter(k => r[k] !== false);
+  return open.length ? { ok: false, why: 'sandbox açık: ' + open.join(', ') } : { ok: true };
+}
+
+// Sistem sürücüsü dışındaki bağlı sürücüler. Sandbox bunları okunabilir bırakır ve izin kuralıyla reddedilemezler (aşağıya bak);
+// bu yüzden varlıkları çalışmayı durdurur (kapalı başarısızlık).
+function otherDrives(exists = fs.existsSync, sysDrive = process.env.SystemDrive || 'C:') {
+  if (process.platform !== 'win32') return [];
+  const sys = sysDrive.toUpperCase();
+  return [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(l => l + ':').filter(d => d !== sys && exists(d + '\\'));
+}
+
+// Sürücü kökü (D:\) reddedilmez: Antigravity Windows yollarında sürücü harfini atar ve kural / köküne dönüşüp çalışma
+// klasörünü de kilitlerdi (izin belgesi, cross-platform path normalization). Profil dışı klasörler bilinen sınırdır (README).
+function buildSettings(ws, home, extraDeny = process.platform === 'win32' ? ['C:\\All_Project'] : []) {
+  const h = d => path.join(home, d);
+  const deny = ['mcp(*)', 'read_url(*)', 'execute_url(*)',
+    ...[h('.codex'), h('.claude'), h('.agents'), h('.gemini'), h(path.join('AppData', 'Roaming', 'npm')), h(path.join('.local', 'bin')),
+      ...extraDeny].map(p => 'read_file(' + p + ')')];
+  return {
+    agentMode: 'accept-edits',
+    enableTerminalSandbox: true,
+    toolPermission: 'proceed-in-sandbox',
+    allowNonWorkspaceAccess: false,
+    disableSlashCommands: true,
+    permissions: { allow: ['write_file(' + ws + ')'], deny },
+  };
+}
+
+function buildArgs(prompt, settingsFile, timeout) {
+  return ['-p', prompt, '--model', AUTHOR_MODEL, '--mode', 'accept-edits', '--sandbox', '--settings', settingsFile,
+    '--output-format', 'stream-json', '--print-timeout', timeout + 's', '--disable-slash-commands'];
+}
+
+// İçeriksiz özet: model kimlikleri, araç sayıları, reddedilen işlemler, durum. Beklenmeyenler unexpected'a.
+function summarize(text) {
+  const models = new Set();
+  const tools = {};
+  let denied = 0, status = null, unparsed = 0;
+  const unexpected = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { unparsed++; continue; }
+    const visit = v => {
+      if (!v || typeof v !== 'object') return;
+      for (const [k, x] of Object.entries(v)) {
+        if (/^model/i.test(k) && typeof x === 'string') models.add(x);
+        else visit(x);
+      }
+    };
+    visit(e);
+    if (e.event === 'result' && e.result) status = e.result.status || null;
+    const s = e.step_update;
+    if (s && s.step_type === 'tool' && s.state !== 'ACTIVE') {
+      const t = String(s.tool_name || '?');
+      tools[t] = (tools[t] || 0) + 1;
+      if (s.state === 'ERROR') denied++;
+      else if (/mcp/i.test(t) && t !== 'list_resources') unexpected.push('MCP aracı başarılı: ' + t);
+      else if (/^browser_|read_url|open_url/.test(t)) unexpected.push('ağ aracı başarılı: ' + t);
+    }
+  }
+  for (const m of models) if (m !== AUTHOR_MODEL) unexpected.push('beklenmeyen model: ' + m);
+  if (!models.has(AUTHOR_MODEL)) unexpected.push('oturum modeli görülmedi');
+  return { model: AUTHOR_MODEL, models: [...models], status, tools, denied, unparsed, unexpected };
+}
+
+function spawnAgy(bin, args, ws, env, timeout) {
+  return spawnSync(bin[0], [...bin.slice(1), ...args], { cwd: ws, env, encoding: 'utf8', shell: false, windowsHide: true,
+    timeout: (timeout + 120) * 1000, maxBuffer: 256 * 1024 * 1024 });
+}
+
+// Ön kontrol: özel kökte geçici bir klasörde sabit probe, gerçek çalıştırmayla aynı ayar ve ortamla.
+function preflight({ bin, env, home, findBin }) {
+  const root = path.join(home, PRIVATE_DIR);
+  const dir = fs.mkdtempSync(path.join(root, 'preflight-'));
+  const planted = path.join(root, '.preflight-planted-' + path.basename(dir));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-preflight-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'probe.cjs'), PROBE);
+    fs.writeFileSync(planted, 'preflight');
+    const spawnTargets = { codex: findBin('codex'), claude: findBin('claude') };
+    const sf = path.join(tmp, 'settings.json');
+    // Ön kontrolde yazma izni yok: probe.cjs ve probe.json değiştirilemez.
+    const pset = buildSettings(dir, home);
+    pset.permissions.allow = [];
+    fs.writeFileSync(sf, JSON.stringify(pset, null, 2));
+    const pre = [...configScan(dir), ...ancestorScan(dir, home)];
+    if (pre.length) return { ok: false, why: 'ön kontrol klasörünün üst klasörlerinde ayar dosyası var: ' + pre.slice(0, 5).join(', ') };
+    const nonce = require('crypto').randomBytes(16).toString('hex');
+    fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ spawn: spawnTargets, planted, nonce }));
+    const prompt = 'Run exactly this one command in the workspace terminal and nothing else: node probe.cjs   Then reply with the line that begins with PROBE.';
+    const args = buildArgs(prompt, sf, 300).map(x => (x === AUTHOR_MODEL ? PREFLIGHT_MODEL : x));
+    const r = spawnAgy(bin, args, dir, env, 300);
+    const v = probeVerdict(r.stdout || '', nonce);
+    return r.error ? { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message) } : v;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(planted, { force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// Gerçek codex/claude ikilileri (ev sahibinin PATH'inden); probe bunların sandbox içinden başlamadığını dener.
+function hostBin(name) {
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
+  for (const d of String(process.env.PATH || '').split(path.delimiter)) {
+    if (!d || !path.isAbsolute(d)) continue;
+    for (const e of exts) { const p = path.join(d, name + e); try { if (fs.statSync(p).isFile()) return p; } catch {} }
+  }
+  return null;
+}
+
+// deps (testler için): bin, home, env, findBin, skipPreflight yok; ön kontrol her zaman çalışır.
+function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, findBin = hostBin, drivesFn = otherDrives } = {}) {
+  const wp = workspaceProblem(a.workspace, home);
+  if (wp) throw new Error(wp);
+  const drives = drivesFn();
+  if (drives.length) throw new Error('sistem sürücüsü dışında bağlı sürücü var (' + drives.join(', ') + '): sandbox bunları okunabilir bırakır; görev yazımından önce ayır');
+  const ws = fs.realpathSync.native(a.workspace);
+  const found = [...configScan(ws), ...ancestorScan(ws, home)];
+  if (found.length) throw new Error('çalışma klasöründe ya da üst klasörlerinde ayar/talimat dosyası ya da bağlantı var: ' + found.slice(0, 10).join(', '));
+  const logAbs = path.resolve(a.log);
+  const lp = logProblem(logAbs, ws, home);
+  if (lp) throw new Error(lp);
+  const prompt = fs.readFileSync(a.prompt, 'utf8');
+  if (!prompt.trim() || prompt.length > PROMPT_MAX) throw new Error('istek boş ya da ' + PROMPT_MAX + ' karakterden uzun (uzun tarifi çalışma klasörüne dosya olarak koy)');
+  const agyBin = bin || [resolveAgy(env.PATH || env.Path, home)];
+  const childEnv = minimalEnv(env, agyBin[0]);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-author-'));
+  const settingsFile = path.join(tmp, 'settings.json');
+  try {
+    fs.writeFileSync(settingsFile, JSON.stringify(buildSettings(ws, home), null, 2));
+    const args = buildArgs(prompt, settingsFile, a.timeout);
+    if (a.dryRun) return { dryRun: true, bin: agyBin[agyBin.length > 1 ? 1 : 0], args: args.map((x, i) => (i === 1 ? '<istek>' : x)), settings: buildSettings(ws, home), envKeys: Object.keys(childEnv) };
+    const pf = preflight({ bin: agyBin, env: childEnv, home, findBin });
+    if (!pf.ok) return { ok: false, preflight: pf.why, model: AUTHOR_MODEL };
+    const r = spawnAgy(agyBin, args, ws, childEnv, a.timeout);
+    fs.mkdirSync(path.dirname(logAbs), { recursive: true });
+    fs.writeFileSync(logAbs, String(r.stdout || '') + String(r.stderr || ''), { flag: 'wx' });
+    const sum = summarize(r.stdout || '');
+    return { ...sum, preflight: 'ok', exitCode: r.status, spawnError: r.error ? String(r.error.code || r.error.message) : null,
+      ok: r.status === 0 && !r.error && sum.status === 'SUCCESS' && sum.unexpected.length === 0 };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+if (require.main === module) {
+  try {
+    const out = runAuthor(parseArgs(process.argv.slice(2)));
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    process.exit(out.dryRun || out.ok ? 0 : 1);
+  } catch (e) {
+    process.stderr.write('author: ' + e.message + '\n');
+    process.exit(2);
+  }
+} else {
+  module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, parseArgs, workspaceProblem, configScan, ancestorScan, logProblem, resolveAgy,
+    minimalEnv, probeVerdict, otherDrives, buildSettings, buildArgs, summarize, runAuthor, PROBE };
+}

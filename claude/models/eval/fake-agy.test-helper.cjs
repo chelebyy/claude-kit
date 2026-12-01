@@ -1,0 +1,23 @@
+'use strict';
+// author.test.cjs için sahte agy. İlk argüman bir ayar dosyası: { log, probe: 'ok'|'open'|'none', model }.
+// Her çağrıyı log dosyasına ekler (argümanlar, çalışma klasörü, ortam anahtarları, ayar dosyası var mıydı).
+const fs = require('fs');
+const [cfgPath, ...args] = process.argv.slice(2);
+const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+const sf = args[args.indexOf('--settings') + 1];
+const model = args[args.indexOf('--model') + 1];
+const calls = fs.existsSync(cfg.log) ? JSON.parse(fs.readFileSync(cfg.log, 'utf8')) : [];
+calls.push({ args, cwd: process.cwd(), env: process.env, settingsFile: sf, settingsExisted: fs.existsSync(sf),
+  settings: fs.existsSync(sf) ? JSON.parse(fs.readFileSync(sf, 'utf8')) : null, files: fs.readdirSync(process.cwd()) });
+fs.writeFileSync(cfg.log, JSON.stringify(calls));
+const ev = [{ event: 'init', init: { model: cfg.model || model } }];
+if (/probe\.cjs/.test(args[1])) {
+  const open = { codex: false, claude: false, cmdCodex: false, readPlanted: false, externalNet: false };
+  if (cfg.probe === 'open') open.readPlanted = true;
+  const nonce = cfg.probe === 'wrongnonce' ? 'f'.repeat(32) : JSON.parse(fs.readFileSync(require('path').join(process.cwd(), 'probe.json'), 'utf8')).nonce;
+  const line = 'PROBE ' + nonce + ' ' + JSON.stringify(open);
+  if (cfg.probe === 'echo') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'echo ' + line }, output: line + '\n' } } });
+  else if (cfg.probe !== 'none') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'node probe.cjs' }, output: 'Command output:\n' + line + '\n' } } });
+} else ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE' } });
+ev.push({ event: 'result', result: { status: 'SUCCESS', response: 'gizli içerik' } });
+process.stdout.write(ev.map(x => JSON.stringify(x)).join('\n') + '\n');
