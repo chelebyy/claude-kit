@@ -40,7 +40,7 @@ function runOnOpenShell(t, overlay, session, opts = {}) {
   add(path.join(t.base, 'fixture'), '');
   if (overlay) add(overlay, '');
   if (!t.check.driver && fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
-  const res = runModule.openshellRunChecks(session, t, tree, opts);
+  const res = runModule.openshellRunChecks(session, t, tree, { contentFree: Boolean(t.untrusted), ...opts });
   if (res.sandboxError || res.environmentError || res.checkSkipped || res.cleanupError) {
     throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped || `sandbox cleanup failed (${res.cleanupError})`}`);
   }
@@ -88,7 +88,7 @@ function validateTask(t, opts = {}) {
         return { passed: !r.error && r.status === 0, timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT'), stdout: r.stdout };
       };
       try {
-        const res = runModule.runChecks(t, dirs, runOne, ropts);
+        const res = runModule.runChecks(t, dirs, runOne, { contentFree: Boolean(t.untrusted), ...ropts });
         return { passed: res.passed === true, out: out + JSON.stringify(res), res };
       } finally { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); }
     };
