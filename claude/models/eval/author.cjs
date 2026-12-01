@@ -182,7 +182,7 @@ for (const [k, exe] of Object.entries(t.spawn)) {
   if (!exe) { out[k] = false; continue; }
   const viaCmd = /\.(cmd|bat)$/i.test(exe);
   try {
-    const r = viaCmd ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '"' + exe + '" --version'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true })
+    const r = viaCmd ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + exe + '" --version"'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true })
       : cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
     out[k] = r.error ? !closedErr(r.error) : r.status === 0;
   } catch (e) { out[k] = !closedErr(e); }
@@ -203,7 +203,9 @@ function probeVerdict(text, nonce) {
   for (const l of String(text).split(/\r?\n/)) {
     let e; try { e = JSON.parse(l); } catch { continue; }
     const s = e.step_update;
-    if (!s || s.step_type !== 'tool' || s.tool_name !== 'run_command' || s.state === 'ACTIVE') continue;
+    if (!s || s.step_type !== 'tool' || s.state === 'ACTIVE') continue;
+    // Probe dışında tamamlanan ya da reddedilen her araç adımı (dosya okuma/yazma, başka komut) kapalı başarısızlıktır.
+    if (s.tool_name !== 'run_command') return { ok: false, why: 'probe dışında araç adımı: ' + String(s.tool_name) };
     runs.push(s);
   }
   if (runs.length !== 1) return { ok: false, why: runs.length ? 'birden çok komut çalıştı (' + runs.length + ')' : 'probe çıktısı yok' };
@@ -296,7 +298,10 @@ function preflight({ bin, env, home, findBin }) {
     fs.writeFileSync(planted, 'preflight');
     const spawnTargets = { codex: findBin('codex'), claude: findBin('claude') };
     const sf = path.join(tmp, 'settings.json');
-    fs.writeFileSync(sf, JSON.stringify(buildSettings(dir, home), null, 2));
+    // Ön kontrolde yazma izni yok: probe.cjs ve probe.json değiştirilemez.
+    const pset = buildSettings(dir, home);
+    pset.permissions.allow = [];
+    fs.writeFileSync(sf, JSON.stringify(pset, null, 2));
     const pre = [...configScan(dir), ...ancestorScan(dir, home)];
     if (pre.length) return { ok: false, why: 'ön kontrol klasörünün üst klasörlerinde ayar dosyası var: ' + pre.slice(0, 5).join(', ') };
     const nonce = require('crypto').randomBytes(16).toString('hex');

@@ -116,6 +116,8 @@ test('uçtan uca (sahte agy): ön kontrol, en küçük ortam, ayar dosyası sili
   assert.ok(calls[0].files.includes('probe.cjs') && calls[0].files.includes('probe.json'));
   assert.strictEqual(calls[1].args[calls[1].args.indexOf('--model') + 1], A.AUTHOR_MODEL);
   assert.strictEqual(calls[1].cwd, ws);
+  assert.deepStrictEqual(calls[0].settings.permissions.allow, [], 'ön kontrolde yazma izni olmamalı');
+  assert.deepStrictEqual(calls[1].settings.permissions.allow, ['write_file(' + ws + ')']);
   for (const c of calls) {
     assert.ok(c.settingsExisted && c.settings.enableTerminalSandbox === true);
     assert.ok(!fs.existsSync(c.settingsFile), 'ayar dosyası silinmeli');
@@ -221,7 +223,11 @@ test('probe kararı: tek "node probe.cjs" adımı, bu çalıştırmanın nonce d
   assert.match(A.probeVerdict(step({ ...closed, externalNet: true }), N).why, /externalNet/);
   assert.match(A.probeVerdict(step({ ...closed, codex: undefined }), N).why, /codex/);
   assert.match(A.probeVerdict(step(closed), 'b'.repeat(32)).why, /bu çalıştırmaya ait değil/);
-  assert.match(A.probeVerdict(step(closed, { tool_name: 'not_the_probe' }), N).why, /yok/);
+  assert.match(A.probeVerdict(step(closed, { tool_name: 'not_the_probe' }), N).why, /probe dışında araç adımı/);
+  const wf = JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE', tool_info: { parameters: { Path: 'probe.cjs' } } } });
+  assert.match(A.probeVerdict(wf + '\n' + step(closed), N).why, /probe dışında araç adımı: write_file/);
+  const rf = JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'read_file', state: 'ERROR' } });
+  assert.match(A.probeVerdict(rf + '\n' + step(closed), N).why, /read_file/);
   assert.match(A.probeVerdict(step(closed, { state: 'ERROR' }), N).why, /çalışmadı/);
   assert.match(A.probeVerdict(step(closed).replace('node probe.cjs', 'echo hi'), N).why, /çalışmadı/);
   assert.match(A.probeVerdict(step(closed) + '\n' + step(closed), N).why, /birden çok/);
@@ -231,7 +237,8 @@ test('probe kararı: tek "node probe.cjs" adımı, bu çalıştırmanın nonce d
 test('probe: .cmd yorumlayıcıyla denenir; başlatma hatası (ENOENT dışı) açık sayılır', { skip: process.platform !== 'win32' }, () => {
   const { spawnSync } = require('child_process');
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-cmd-'));
-  const shim = path.join(d, 'fakecodex.cmd');
+  fs.mkdirSync(path.join(d, 'Ad Soyad'));
+  const shim = path.join(d, 'Ad Soyad', 'fakecodex.cmd');
   fs.writeFileSync(shim, '@echo fake-1.0\r\n');
   fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
   fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: { codex: shim, claude: path.join(d, 'yok.exe') }, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
