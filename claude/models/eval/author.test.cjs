@@ -114,7 +114,7 @@ test('uçtan uca (sahte agy): ön kontrol, en küçük ortam, ayar dosyası sili
   const f = fakeRun(home, { probe: 'ok' });
   const env = { ...process.env, OPENAI_API_KEY: 'sk-canary', CLAUDE_CODE_OAUTH_TOKEN: 'tok-canary', HTTPS_PROXY: 'http://127.0.0.1:1' };
   const log = path.join(root, 'logs', 'r1.jsonl');
-  const out = A.runAuthor({ workspace: ws, prompt, log, timeout: 600 }, { home, bin: f.bin, env, findBin: noBins });
+  const out = A.runAuthor({ workspace: ws, prompt, log, timeout: 600 }, { home, drivesFn: () => [], bin: f.bin, env, findBin: noBins });
   assert.strictEqual(out.ok, true, JSON.stringify(out));
   assert.strictEqual(out.preflight, 'ok');
   const calls = f.calls();
@@ -145,7 +145,7 @@ test('ön kontrol: sandbox açıksa ya da probe çıktısı yoksa istek gönderi
     const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
     const f = fakeRun(home, { probe });
     const log = path.join(root, 'logs', 'r.jsonl');
-    const out = A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log, timeout: 600 }, { home, bin: f.bin, findBin: noBins });
+    const out = A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log, timeout: 600 }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
     assert.strictEqual(out.ok, false);
     assert.match(out.preflight, { open: /sandbox açık: readPlanted/, none: /probe çıktısı yok/, echo: /probe komutu çalışmadı/, wrongnonce: /ait değil/ }[probe]);
     assert.strictEqual(f.calls().length, 1, 'gerçek istem gönderilmemeli');
@@ -159,7 +159,7 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
   const ws = path.join(root, 'ws1');
   const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
   const f = fakeRun(home, { probe: 'ok' });
-  const run = (o) => A.runAuthor({ workspace: ws, prompt, timeout: 600, log: path.join(root, 'logs', 'x.jsonl'), ...o }, { home, bin: f.bin, findBin: noBins });
+  const run = (o) => A.runAuthor({ workspace: ws, prompt, timeout: 600, log: path.join(root, 'logs', 'x.jsonl'), ...o }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
   assert.throws(() => run({ log: path.join(ws, 'l.jsonl') }), /dışında/);
   assert.throws(() => run({ log: path.join(root, 'logs', 'x.txt') }), /jsonl/);
   assert.throws(() => run({ log: path.join(home, 'x.jsonl') }), /özel kökün içinde/);
@@ -182,7 +182,7 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
   assert.throws(() => run({ log: path.join(root, 'jlogs', 'a.jsonl') }), /bağlantı/);
   fs.rmSync(path.join(root, 'jlogs'));
   const f2 = fakeRun(home, { probe: 'ok', model: 'claude-sonnet-5-5-high' });
-  const bad = A.runAuthor({ workspace: ws, prompt, timeout: 600, log: path.join(root, 'logs', 'b.jsonl') }, { home, bin: f2.bin, findBin: noBins });
+  const bad = A.runAuthor({ workspace: ws, prompt, timeout: 600, log: path.join(root, 'logs', 'b.jsonl') }, { home, drivesFn: () => [], bin: f2.bin, findBin: noBins });
   assert.strictEqual(bad.ok, false);
 });
 
@@ -195,7 +195,7 @@ test('ön kontrol klasörünün üst klasörleri de taranır', () => {
   fs.mkdirSync(path.join(root, '.agents'));
   const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
   const f = fakeRun(home, { probe: 'ok' });
-  const out = A.runAuthor({ workspace: ws, prompt, log: path.join(root, 'logs', 'p.jsonl'), timeout: 600 }, { home, bin: f.bin, findBin: noBins });
+  const out = A.runAuthor({ workspace: ws, prompt, log: path.join(root, 'logs', 'p.jsonl'), timeout: 600 }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
   assert.strictEqual(out.ok, false);
   assert.match(out.preflight, /ön kontrol klasörünün üst klasörlerinde/);
   assert.strictEqual(f.calls().length, 0, 'agy hiç başlamamalı');
@@ -207,7 +207,7 @@ test('sistem sürücüsü dışında bağlı sürücü varsa çalışmaz', () =>
   const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
   const f = fakeRun(home, { probe: 'ok' });
   assert.throws(() => A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log: path.join(root, 'logs', 'd.jsonl'), timeout: 600 },
-    { home, bin: f.bin, findBin: noBins, drivesFn: () => ['D:'] }), /bağlı sürücü var \(D:\)/);
+    { home, drivesFn: () => [], bin: f.bin, findBin: noBins, drivesFn: () => ['D:'] }), /bağlı sürücü var \(D:\)/);
   assert.strictEqual(f.calls().length, 0);
   if (process.platform === 'win32') assert.deepStrictEqual(A.otherDrives(d => d === 'C:\\' || d === 'E:\\', 'C:'), ['E:']);
 });
