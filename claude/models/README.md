@@ -103,7 +103,7 @@ Kanıt (canary, 2026-12-01, Windows 11, agy 1.5.21): aynı probe önce sandbox d
 
 Bilinen sınırlar:
 - **localhost:** sandbox içinden localhost'ta dinleyen servislere bağlanılabilir (ör. yerel veritabanı). `agy`'nin sandbox'ı bunu kapatmaz. Codex ve Claude'un yerel uçları profildeki jetonları ister; sandbox bunları okuyamaz. Kimliksiz yerel bir proxy ya da yönetim portu (ör. tarayıcı CDP) açıksa yazar oraya ulaşabilir; görev yazımı sırasında böyle servisler kapalı tutulur.
-- **Profil dışındaki klasörler:** Windows'ta sandbox içinden okunabilir kalır; sistem sürücüsündeki profil dışı sırlar buna dahildir. Codex ya da Claude profil dışına kurulursa ön kontrol onları da dener: `PATH`'te bulunan ikililer çalıştırılır.
+- **Profil dışındaki klasörler:** Windows'ta sandbox içinden okunabilir kalır; sistem sürücüsündeki profil dışı sırlar buna dahildir. Başka bir sürücü bağlıysa (ikinci disk, USB) başlatıcı çalışmaz: o sürücü okunabilir kalırdı ve izin kuralıyla reddedilemez. Codex ya da Claude profil dışına kurulursa ön kontrol onları da dener: `PATH`'te bulunan ikililer çalıştırılır.
 - **search_web:** açık. Arama Google tarafında yapılır, sorgu Google'a gider; Codex ya da Claude'a köprü değildir.
 - **Terminal salt okunur:** Windows'ta terminal her yerde salt okunur, çalışma klasörü dahil. Yazarın testleri diske yazamaz; dosyaları yazarın kendi yazma aracı yazar.
 - **Yazarın kodu güvenilmez:** fixture, `hidden/` ve `verify/` güvenilmeyen koddur. `verify/` çalıştırıcının kendi sürecinde (kullanıcının yetkileriyle) çalıştığı için, bu kod yalıtılmış çalışana kadar Neon'un yazdığı görevlerde `validate-tasks` ve `run.cjs` kullanılmaz (çalıştırıcı işi, plan Adım 3).

@@ -223,6 +223,14 @@ function probeVerdict(text, nonce) {
   return open.length ? { ok: false, why: 'sandbox açık: ' + open.join(', ') } : { ok: true };
 }
 
+// Sistem sürücüsü dışındaki bağlı sürücüler. Sandbox bunları okunabilir bırakır ve izin kuralıyla reddedilemezler (aşağıya bak);
+// bu yüzden varlıkları çalışmayı durdurur (kapalı başarısızlık).
+function otherDrives(exists = fs.existsSync, sysDrive = process.env.SystemDrive || 'C:') {
+  if (process.platform !== 'win32') return [];
+  const sys = sysDrive.toUpperCase();
+  return [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(l => l + ':').filter(d => d !== sys && exists(d + '\\'));
+}
+
 // Sürücü kökü (D:\) reddedilmez: Antigravity Windows yollarında sürücü harfini atar ve kural / köküne dönüşüp çalışma
 // klasörünü de kilitlerdi (izin belgesi, cross-platform path normalization). Profil dışı klasörler bilinen sınırdır (README).
 function buildSettings(ws, home, extraDeny = process.platform === 'win32' ? ['C:\\All_Project'] : []) {
@@ -325,9 +333,11 @@ function hostBin(name) {
 }
 
 // deps (testler için): bin, home, env, findBin, skipPreflight yok; ön kontrol her zaman çalışır.
-function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, findBin = hostBin } = {}) {
+function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, findBin = hostBin, drivesFn = otherDrives } = {}) {
   const wp = workspaceProblem(a.workspace, home);
   if (wp) throw new Error(wp);
+  const drives = drivesFn();
+  if (drives.length) throw new Error('sistem sürücüsü dışında bağlı sürücü var (' + drives.join(', ') + '): sandbox bunları okunabilir bırakır; görev yazımından önce ayır');
   const ws = fs.realpathSync.native(a.workspace);
   const found = [...configScan(ws), ...ancestorScan(ws, home)];
   if (found.length) throw new Error('çalışma klasöründe ya da üst klasörlerinde ayar/talimat dosyası ya da bağlantı var: ' + found.slice(0, 10).join(', '));
@@ -368,5 +378,5 @@ if (require.main === module) {
   }
 } else {
   module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, parseArgs, workspaceProblem, configScan, ancestorScan, logProblem, resolveAgy,
-    minimalEnv, probeVerdict, buildSettings, buildArgs, summarize, runAuthor, PROBE };
+    minimalEnv, probeVerdict, otherDrives, buildSettings, buildArgs, summarize, runAuthor, PROBE };
 }

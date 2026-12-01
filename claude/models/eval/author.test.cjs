@@ -201,6 +201,17 @@ test('ön kontrol klasörünün üst klasörleri de taranır', () => {
   assert.strictEqual(f.calls().length, 0, 'agy hiç başlamamalı');
 });
 
+test('sistem sürücüsü dışında bağlı sürücü varsa çalışmaz', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const f = fakeRun(home, { probe: 'ok' });
+  assert.throws(() => A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log: path.join(root, 'logs', 'd.jsonl'), timeout: 600 },
+    { home, bin: f.bin, findBin: noBins, drivesFn: () => ['D:'] }), /bağlı sürücü var \(D:\)/);
+  assert.strictEqual(f.calls().length, 0);
+  if (process.platform === 'win32') assert.deepStrictEqual(A.otherDrives(d => d === 'C:\\' || d === 'E:\\', 'C:'), ['E:']);
+});
+
 test('agy mutlak yola çözülür; çalışma klasörü ve göreli PATH girdileri atlanır', () => {
   const home = tmpHome();
   const root = path.join(home, A.PRIVATE_DIR);
