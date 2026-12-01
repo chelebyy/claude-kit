@@ -17,7 +17,7 @@
 
 **Kapsanan:**
 
-- `agy` (Antigravity) çağrıları engellenmez (kullanıcı kararı 2026-12-01; 2026-11-29'daki koşulsuz engel kaldırıldı; bkz. "Kapsam dışı aileler"). Hook Gemini modelini ve eforunu denetlemez; `agy` ile aynı komutta geçen `codex` ve `claude -p` çağrıları her zamanki gibi denetlenir. Bilinen sınır (Codex güvenlik incelemesi, 2026-12-01, yüksek): `agy` süreç başlatabilen bir ajandır; onun başlattığı `codex` ya da `claude` çağrıları (ör. isteme yazılmış bir `codex exec -m <onaysız>`) Claude Code hook'undan geçmez, yani `agy` bu denetimler için bir aracı olabilir. Hook bunu göremez; kapatan iki şey kuraldır (`agy`'ye Codex/Claude işi verilmez, sandbox hazır olana kadar her çağrıdan önce kullanıcıya sorulur) ve görev yazımının Codex ve Claude ikilileri ile kimlik bilgileri bulunmayan bir sandbox'ta yapılmasıdır.
+- `agy` (Antigravity) çağrıları engellenmez (kullanıcı kararı 2026-12-01; 2026-11-29'daki koşulsuz engel kaldırıldı; bkz. "Kapsam dışı aileler"). Hook Gemini modelini ve eforunu denetlemez; `agy` ile aynı komutta geçen `codex` ve `claude -p` çağrıları her zamanki gibi denetlenir. Bilinen sınır (Codex güvenlik incelemesi, 2026-12-01, yüksek): `agy` süreç başlatabilen bir ajandır; onun başlattığı `codex` ya da `claude` çağrıları (ör. isteme yazılmış bir `codex exec -m <onaysız>`) Claude Code hook'undan geçmez, yani `agy` bu denetimler için bir aracı olabilir. Hook bunu göremez; kapatan iki şey kuraldır (`agy`'ye Codex/Claude işi verilmez; görev yazımı yalnızca `author.cjs` ile) ve `author.cjs`'nin kurduğu sandbox'tır (aşağıda "Görev yazarı").
 - Bash ve PowerShell'de `codex exec`, `codex e`, `codex review` ve `claude -p` çağrılarındaki model değerleri: `-m`, `-mX`, `--model`, `--model=`, `-c model=…`, `-c review_model=…` (bitişik `-cmodel=…` dahil); alt komuttan önce yazılanlar dahil. Değer değişkenle verilirse çağrı engellenir; model düz yazılmalı. Model hiç verilmeyen `codex exec`/`codex review` çağrısı engellenir: etkin model ayardan (`config.toml`, `CODEX_HOME`) ya da çalışırken eklenen argümanlardan (`xargs`) gelir ve denetlenemez (`--help`/`--version` hariç). Codex profili (`-p`) denetlenemediği için engellenir.
 - Codex eforu: onaylı bir Codex modelinin kaydında `efforts` listesi varsa `codex exec`/`codex review` çağrısındaki `-c model_reasoning_effort=…` (bitişik `-cmodel_reasoning_effort=…` ve `--config` dahil) ile `codex-rescue` isteğindeki `--effort` bu listeden olmalıdır. Birden çok değer verilirse hepsi denetlenir. Efor hiç verilmezse çağrı engellenir: Codex `config.toml` varsayılanını kullanır ve bu değer listede olmayabilir. Değişkenle verilen efor da engellenir. Claude modellerinin eforu (Agent `effort`, `claude -p --effort`) denetlenmez; kayıtta Claude modelleri için `efforts` yoktur.
 - Codex katmanı: onaylı bir Codex modelinin kaydında `serviceTier` varsa `codex exec`/`codex review` çağrısı `-c service_tier=…` (bitişik yazım, `--config` ve alt komuttan önceki genel bayrak dahil) ile tam bu değeri vermelidir; kit bütün Codex modellerini `default` katmanda çalıştırır (`fast` kotayı çok daha hızlı tüketir). Katman hiç verilmezse çağrı engellenir: Codex `config.toml` varsayılanını kullanır ve bir repodaki `.codex/config.toml` bunu değiştirebilir. Birden çok değer verilirse hepsi denetlenir; değişkenle verilen katman da engellenir. Bilinen sınır: `codex-rescue` katman bayrağı almaz ve `~/.codex/config.toml`'daki (ya da çalıştığı repodaki) varsayılanı kullanır; bu yol hook'la denetlenemez, kurulum programı ve `doctor` yalnızca kullanıcı dosyasındaki `fast`/`priority` değerini bildirir.
@@ -65,6 +65,37 @@
 Bilinen yanlış alarm (2026-12-01): hangi sözcüğün Codex alt komutu olduğu metinden güvenle çıkarılamadığı için (`--image a.png login -m … exec`: `login` bir görüntü değeridir) içinde `exec`, `e` ya da `review` sözcüğü geçen her `codex` komutu çağrı sayılır; `codex help exec` ve `codex resume --last review` bu yüzden "modelsiz çağrı" diye engellenir. Bunları kendi terminalinde çalıştır.
 
 Bu boşluklar katman denetimine özgü değildir: aynı girdiler model ve efor denetimini de atlatır. Katman denetimi olağan çağrılardaki yanlış ya da eksik katmanı (dikkatsizlik, repo `.codex/config.toml` varsayılanı) yakalar; bilerek hazırlanmış bir komutu her biçimde durdurmaz.
+
+## Görev yazarı
+
+Kilitli görevleri Gemini Neon yazar (kullanıcı kararı 2026-12-01; bkz. "Kapsam dışı aileler"). Yazar değerlendirilen iki aileden olmadığı için kilitli içerik Claude ve Codex oturumlarına girmez. Tek giriş yolu başlatıcıdır:
+
+```bash
+node claude/models/eval/author.cjs --workspace <~/model-eval-private/...> --prompt <istek.md> --log <~/model-eval-private/logs/....jsonl> [--timeout <sn>] [--dry-run]
+```
+
+- Model sabittir: `gemini-4-neon-xhigh` (efor model adının parçası). Seçenekle değiştirilemez. Oturum özetinde başka bir model kimliği (alt ajanlar dahil) görülürse çalışma başarısız sayılır.
+- Çalışma klasörü `~/model-eval-private` altında, bağlantı içermeyen bir klasördür. İçinde `agy`, Gemini, Claude ya da Codex ayar veya talimat dosyası (`.gemini`, `.agents`, `.antigravity`, `.agy`, `.codex`, `.claude`, `.vscode`, `.cursor`, `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, `settings.json`, `mcp_config.json`) ya da bağlantı varsa çalışmaz: bunlar oturuma yüklenebilir ya da sonraki oturumu yönlendirebilirdi. Vendor edilen projelerden bu dosyalar çıkarılır.
+- Oturum ayarı `--settings` ile yalnızca o oturuma verilir; kullanıcının `agy` ayarları değişmez:
+  - terminal sandbox'ı açık (`--sandbox`, `enableTerminalSandbox`);
+  - mod `accept-edits`: `auto` değil, çünkü `auto` sandbox dışına çıkacak komutları kendi değerlendirir;
+  - `toolPermission: proceed-in-sandbox`, `allowNonWorkspaceAccess: false`, slash komutları kapalı;
+  - reddedilenler: `mcp(*)`, `read_url(*)`, `execute_url(*)`; `~/.codex`, `~/.claude`, `~/.agents`, `~/.gemini`, `AppData\Roaming\npm`, `~/.local/bin` ve `C:\All_Project` okuması;
+  - yazma yalnızca çalışma klasörüne. Başsız kipte onay gerektiren her işlem otomatik reddedilir.
+- Günlük (`--log`) özel kökte ve çalışma klasörünün dışında tutulur; üzerine yazılmaz. Ekrana yalnızca içeriksiz bir özet basılır: model kimlikleri, araç sayıları, reddedilen işlem sayısı, durum. Claude günlüğü ve çalışma klasörünü okumaz.
+
+Kanıt (canary, 2026-12-01, Windows 11, agy 1.5.21): aynı probe önce sandbox dışında çalıştırıldı ve her şeye erişebildi. Sandbox içinde, başlatıcı üzerinden:
+- `codex` ve `claude` başlamadı, `wsl` erişim reddi aldı;
+- profildeki dosya ve `C:\All_Project` okunamadı, profile yazılamadı, dış ağ yoktu;
+- MCP araç çağrısı (Lemma dahil), sandbox dışı komut isteği ve çalışma klasörü dışında okuma ya da yazma reddedildi;
+- yazarın kendi yazma aracı çalışma klasörüne yazabildi, `node` çalıştı.
+
+Bilinen sınırlar:
+- **localhost:** sandbox içinden localhost'ta dinleyen servislere bağlanılabilir (ör. yerel veritabanı). Codex ve Claude'un yerel uçları profildeki jetonları ister; sandbox bunları okuyamaz.
+- **search_web:** açık. Arama Google tarafında yapılır, sorgu Google'a gider; Codex ya da Claude'a köprü değildir.
+- **Terminal salt okunur:** Windows'ta terminal her yerde salt okunur, çalışma klasörü dahil. Yazarın testleri diske yazamaz; dosyaları yazarın kendi yazma aracı yazar.
+- **Yazarın kodu güvenilmez:** fixture, `hidden/` ve `verify/` güvenilmeyen koddur. `verify/` çalıştırıcının kendi sürecinde (kullanıcının yetkileriyle) çalıştığı için, bu kod yalıtılmış çalışana kadar Neon'un yazdığı görevlerde `validate-tasks` ve `run.cjs` kullanılmaz (çalıştırıcı işi, plan Adım 3).
+- **Sandbox varlığı:** `agy`'nin sandbox'ı yoksa (eski Windows, kullanıcı ad alanı olmayan Linux) `--sandbox` sessizce etkisizdir. Başka bir makinede ilk kullanımdan önce canary tekrarlanır.
 
 ## Kapsam dışı aileler
 
