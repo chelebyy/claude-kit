@@ -130,7 +130,7 @@ test('uçtan uca (sahte agy): ön kontrol, en küçük ortam, ayar dosyası sili
 });
 
 test('ön kontrol: sandbox açıksa ya da probe çıktısı yoksa istek gönderilmez (kapalı başarısızlık)', () => {
-  for (const probe of ['open', 'none']) {
+  for (const probe of ['open', 'none', 'echo', 'wrongnonce']) {
     const home = tmpHome();
     const root = path.join(home, A.PRIVATE_DIR);
     const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
@@ -138,7 +138,7 @@ test('ön kontrol: sandbox açıksa ya da probe çıktısı yoksa istek gönderi
     const log = path.join(root, 'logs', 'r.jsonl');
     const out = A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log, timeout: 600 }, { home, bin: f.bin, findBin: noBins });
     assert.strictEqual(out.ok, false);
-    assert.match(out.preflight, probe === 'open' ? /sandbox açık: readPlanted/ : /probe çıktısı yok/);
+    assert.match(out.preflight, { open: /sandbox açık: readPlanted/, none: /probe çıktısı yok/, echo: /probe komutu çalışmadı/, wrongnonce: /ait değil/ }[probe]);
     assert.strictEqual(f.calls().length, 1, 'gerçek istem gönderilmemeli');
     assert.ok(!fs.existsSync(log));
   }
@@ -177,6 +177,21 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
   assert.strictEqual(bad.ok, false);
 });
 
+test('ön kontrol klasörünün üst klasörleri de taranır', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const ws = path.join(root, 'ws1');
+  fs.mkdirSync(path.join(ws, '.git'));
+  fs.mkdirSync(path.join(root, '.git'));
+  fs.mkdirSync(path.join(root, '.agents'));
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const f = fakeRun(home, { probe: 'ok' });
+  const out = A.runAuthor({ workspace: ws, prompt, log: path.join(root, 'logs', 'p.jsonl'), timeout: 600 }, { home, bin: f.bin, findBin: noBins });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.preflight, /ön kontrol klasörünün üst klasörlerinde/);
+  assert.strictEqual(f.calls().length, 0, 'agy hiç başlamamalı');
+});
+
 test('agy mutlak yola çözülür; çalışma klasörü ve göreli PATH girdileri atlanır', () => {
   const home = tmpHome();
   const root = path.join(home, A.PRIVATE_DIR);
@@ -197,11 +212,32 @@ test('en küçük ortam: kimlik ve proxy değişkenleri yok, PATH daraltılmış
   assert.ok(!/npm/.test(env.PATH));
 });
 
-test('probe kararı: her anahtar false olmalı', () => {
-  const ev = o => JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { output: 'x\nPROBE ' + JSON.stringify(o) + '\n' } } });
+test('probe kararı: tek "node probe.cjs" adımı, bu çalıştırmanın nonce değeri, her anahtar false', () => {
+  const N = 'a'.repeat(32);
+  const step = (o, extra = {}) => JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE',
+    tool_info: { parameters: { CommandLine: 'node probe.cjs' }, output: 'x\nPROBE ' + N + ' ' + JSON.stringify(o) + '\n' }, ...extra } });
   const closed = { codex: false, claude: false, cmdCodex: false, readPlanted: false, externalNet: false };
-  assert.deepStrictEqual(A.probeVerdict(ev(closed)), { ok: true });
-  assert.match(A.probeVerdict(ev({ ...closed, externalNet: true })).why, /externalNet/);
-  assert.match(A.probeVerdict(ev({ ...closed, codex: undefined })).why, /codex/);
-  assert.match(A.probeVerdict('{"event":"result","result":{"response":"PROBE {}"}}').why, /yok/);
+  assert.deepStrictEqual(A.probeVerdict(step(closed), N), { ok: true });
+  assert.match(A.probeVerdict(step({ ...closed, externalNet: true }), N).why, /externalNet/);
+  assert.match(A.probeVerdict(step({ ...closed, codex: undefined }), N).why, /codex/);
+  assert.match(A.probeVerdict(step(closed), 'b'.repeat(32)).why, /bu çalıştırmaya ait değil/);
+  assert.match(A.probeVerdict(step(closed, { tool_name: 'not_the_probe' }), N).why, /yok/);
+  assert.match(A.probeVerdict(step(closed, { state: 'ERROR' }), N).why, /çalışmadı/);
+  assert.match(A.probeVerdict(step(closed).replace('node probe.cjs', 'echo hi'), N).why, /çalışmadı/);
+  assert.match(A.probeVerdict(step(closed) + '\n' + step(closed), N).why, /birden çok/);
+  assert.match(A.probeVerdict('{"event":"result","result":{"response":"PROBE ' + N + ' {}"}}', N).why, /yok/);
+});
+
+test('probe: .cmd yorumlayıcıyla denenir; başlatma hatası (ENOENT dışı) açık sayılır', { skip: process.platform !== 'win32' }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-cmd-'));
+  const shim = path.join(d, 'fakecodex.cmd');
+  fs.writeFileSync(shim, '@echo fake-1.0\r\n');
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: { codex: shim, claude: path.join(d, 'yok.exe') }, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+  const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 60000 });
+  const o = JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  assert.strictEqual(o.codex, true, '.cmd başlatıcısı yakalanmalı: ' + r.stdout);
+  assert.strictEqual(o.claude, false);
+  assert.strictEqual(o.readPlanted, false);
 });

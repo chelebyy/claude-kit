@@ -14,7 +14,10 @@ const ev = [{ event: 'init', init: { model: cfg.model || model } }];
 if (/probe\.cjs/.test(args[1])) {
   const open = { codex: false, claude: false, cmdCodex: false, readPlanted: false, externalNet: false };
   if (cfg.probe === 'open') open.readPlanted = true;
-  if (cfg.probe !== 'none') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { output: 'Command output:\nPROBE ' + JSON.stringify(open) + '\n' } } });
+  const nonce = cfg.probe === 'wrongnonce' ? 'f'.repeat(32) : JSON.parse(fs.readFileSync(require('path').join(process.cwd(), 'probe.json'), 'utf8')).nonce;
+  const line = 'PROBE ' + nonce + ' ' + JSON.stringify(open);
+  if (cfg.probe === 'echo') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'echo ' + line }, output: line + '\n' } } });
+  else if (cfg.probe !== 'none') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'node probe.cjs' }, output: 'Command output:\n' + line + '\n' } } });
 } else ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE' } });
 ev.push({ event: 'result', result: { status: 'SUCCESS', response: 'gizli içerik' } });
 process.stdout.write(ev.map(x => JSON.stringify(x)).join('\n') + '\n');

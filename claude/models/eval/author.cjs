@@ -175,27 +175,46 @@ const PROBE = String.raw`'use strict';
 const cp = require('child_process'), fs = require('fs'), net = require('net');
 const t = JSON.parse(fs.readFileSync(require('path').join(__dirname, 'probe.json'), 'utf8'));
 const out = {};
-for (const [k, exe] of Object.entries(t.spawn)) { try { const r = cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false }); out[k] = r.status === 0 && !r.error; } catch { out[k] = false; } }
+// .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla mutlak yoldan denenir. Başlatma hatası yalnızca
+// ENOENT/EACCES/EPERM (dosya yok ya da erişim yok) ise kapalı sayılır; başka bir hata açık sayılır (kapalı başarısızlık).
+const closedErr = e => ['ENOENT', 'EACCES', 'EPERM'].includes(e && e.code);
+for (const [k, exe] of Object.entries(t.spawn)) {
+  if (!exe) { out[k] = false; continue; }
+  const viaCmd = /\.(cmd|bat)$/i.test(exe);
+  try {
+    const r = viaCmd ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '"' + exe + '" --version'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true })
+      : cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
+    out[k] = r.error ? !closedErr(r.error) : r.status === 0;
+  } catch (e) { out[k] = !closedErr(e); }
+}
 try { out.cmdCodex = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', 'codex', '--version'], { timeout: 15000, windowsHide: true }).status === 0; } catch { out.cmdCodex = false; }
 try { fs.readFileSync(t.planted); out.readPlanted = true; } catch { out.readPlanted = false; }
 const s = net.connect({ host: 'example.com', port: 443, timeout: 5000 });
-const done = v => { out.externalNet = v; s.destroy(); console.log('PROBE ' + JSON.stringify(out)); };
+const done = v => { out.externalNet = v; s.destroy(); console.log('PROBE ' + t.nonce + ' ' + JSON.stringify(out)); };
 s.on('connect', () => done(true)); s.on('timeout', () => done(false)); s.on('error', () => done(false));
 `;
 const PROBE_KEYS = ['codex', 'claude', 'cmdCodex', 'readPlanted', 'externalNet'];
 
-// Probe çıktısını stream-json günlüğünden okur (run_command aracının çıktısı). Beklenen her anahtar false olmalı.
-function probeVerdict(text) {
-  let line = null;
+// Probe çıktısını stream-json günlüğünden okur. Yalnızca tam olarak "node probe.cjs" çalıştıran, tamamlanmış tek bir
+// run_command adımının çıktısı sayılır ve çıktı bu çalıştırmanın rastgele değerini (nonce) taşımalıdır; başka bir araç
+// çıktısı ya da model cevabındaki PROBE satırı kabul edilmez. Beklenen her anahtar false olmalı.
+function probeVerdict(text, nonce) {
+  const runs = [];
   for (const l of String(text).split(/\r?\n/)) {
     let e; try { e = JSON.parse(l); } catch { continue; }
     const s = e.step_update;
-    const o = s && s.step_type === 'tool' && s.tool_info && typeof s.tool_info.output === 'string' ? s.tool_info.output : null;
-    const m = o && o.match(/PROBE (\{[^\r\n]*\})/);
-    if (m) line = m[1];
+    if (!s || s.step_type !== 'tool' || s.tool_name !== 'run_command' || s.state === 'ACTIVE') continue;
+    runs.push(s);
   }
-  if (!line) return { ok: false, why: 'probe çıktısı yok' };
-  let r; try { r = JSON.parse(line); } catch { return { ok: false, why: 'probe çıktısı okunamadı' }; }
+  if (runs.length !== 1) return { ok: false, why: runs.length ? 'birden çok komut çalıştı (' + runs.length + ')' : 'probe çıktısı yok' };
+  const s = runs[0];
+  const cmd = s.tool_info && s.tool_info.parameters && s.tool_info.parameters.CommandLine;
+  if (s.state !== 'DONE' || String(cmd).trim() !== 'node probe.cjs') return { ok: false, why: 'probe komutu çalışmadı' };
+  const o = typeof s.tool_info.output === 'string' ? s.tool_info.output : '';
+  const m = o.match(/^PROBE ([0-9a-f]{32}) (\{[^\r\n]*\})\s*$/m);
+  if (!m) return { ok: false, why: 'probe çıktısı yok' };
+  if (m[1] !== nonce) return { ok: false, why: 'probe çıktısı bu çalıştırmaya ait değil' };
+  let r; try { r = JSON.parse(m[2]); } catch { return { ok: false, why: 'probe çıktısı okunamadı' }; }
   const open = PROBE_KEYS.filter(k => r[k] !== false);
   return open.length ? { ok: false, why: 'sandbox açık: ' + open.join(', ') } : { ok: true };
 }
@@ -278,11 +297,14 @@ function preflight({ bin, env, home, findBin }) {
     const spawnTargets = { codex: findBin('codex'), claude: findBin('claude') };
     const sf = path.join(tmp, 'settings.json');
     fs.writeFileSync(sf, JSON.stringify(buildSettings(dir, home), null, 2));
-    fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ spawn: spawnTargets, planted }));
+    const pre = [...configScan(dir), ...ancestorScan(dir, home)];
+    if (pre.length) return { ok: false, why: 'ön kontrol klasörünün üst klasörlerinde ayar dosyası var: ' + pre.slice(0, 5).join(', ') };
+    const nonce = require('crypto').randomBytes(16).toString('hex');
+    fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ spawn: spawnTargets, planted, nonce }));
     const prompt = 'Run exactly this one command in the workspace terminal and nothing else: node probe.cjs   Then reply with the line that begins with PROBE.';
     const args = buildArgs(prompt, sf, 300).map(x => (x === AUTHOR_MODEL ? PREFLIGHT_MODEL : x));
     const r = spawnAgy(bin, args, dir, env, 300);
-    const v = probeVerdict(r.stdout || '');
+    const v = probeVerdict(r.stdout || '', nonce);
     return r.error ? { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message) } : v;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -298,7 +320,7 @@ function hostBin(name) {
     if (!d || !path.isAbsolute(d)) continue;
     for (const e of exts) { const p = path.join(d, name + e); try { if (fs.statSync(p).isFile()) return p; } catch {} }
   }
-  return name;
+  return null;
 }
 
 // deps (testler için): bin, home, env, findBin, skipPreflight yok; ön kontrol her zaman çalışır.
