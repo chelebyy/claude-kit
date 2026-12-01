@@ -1,13 +1,20 @@
 'use strict';
-// author.test.cjs için sahte agy: argümanları kaydeder, stream-json olayları basar.
+// author.test.cjs için sahte agy. İlk argüman bir ayar dosyası: { log, probe: 'ok'|'open'|'none', model }.
+// Her çağrıyı log dosyasına ekler (argümanlar, çalışma klasörü, ortam anahtarları, ayar dosyası var mıydı).
 const fs = require('fs');
-const args = process.argv.slice(2);
+const [cfgPath, ...args] = process.argv.slice(2);
+const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 const sf = args[args.indexOf('--settings') + 1];
-if (process.env.FAKE_AGY_ARGS) fs.writeFileSync(process.env.FAKE_AGY_ARGS, JSON.stringify({ args, cwd: process.cwd(), settingsFile: sf, settingsExisted: fs.existsSync(sf) }));
-const model = process.env.FAKE_AGY_MODEL || args[args.indexOf('--model') + 1];
-const out = [
-  { event: 'init', init: { model } },
-  { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE' } },
-  { event: 'result', result: { status: 'SUCCESS', response: 'gizli içerik' } },
-];
-process.stdout.write(out.map(x => JSON.stringify(x)).join('\n') + '\n');
+const model = args[args.indexOf('--model') + 1];
+const calls = fs.existsSync(cfg.log) ? JSON.parse(fs.readFileSync(cfg.log, 'utf8')) : [];
+calls.push({ args, cwd: process.cwd(), env: process.env, settingsFile: sf, settingsExisted: fs.existsSync(sf),
+  settings: fs.existsSync(sf) ? JSON.parse(fs.readFileSync(sf, 'utf8')) : null, files: fs.readdirSync(process.cwd()) });
+fs.writeFileSync(cfg.log, JSON.stringify(calls));
+const ev = [{ event: 'init', init: { model: cfg.model || model } }];
+if (/probe\.cjs/.test(args[1])) {
+  const open = { codex: false, claude: false, cmdCodex: false, readPlanted: false, externalNet: false };
+  if (cfg.probe === 'open') open.readPlanted = true;
+  if (cfg.probe !== 'none') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { output: 'Command output:\nPROBE ' + JSON.stringify(open) + '\n' } } });
+} else ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE' } });
+ev.push({ event: 'result', result: { status: 'SUCCESS', response: 'gizli içerik' } });
+process.stdout.write(ev.map(x => JSON.stringify(x)).join('\n') + '\n');
