@@ -17,13 +17,20 @@ const { spawnSync } = require('child_process');
 const runModule = require('./run.cjs');
 const { OpenShellSession, readTree } = require('./openshell.cjs');
 
+// Bir görevin çıktı satırı. Yazarı güvenilmeyen sette içeriksizdir: yalnızca kimlik, sonuç ve düşülen aşamanın adı (bu
+// dosyadaki sabit adlardan biri); doğrulayıcı notları, kontrol çıktısı ya da hata metni (yazarın metnini taşıyabilir) yazılmaz.
+function reportLine(id, { details = [], session = false, error = null, stage = 'definition', untrusted = false } = {}) {
+  if (error) return untrusted ? `FAIL ${id}: ${stage}` : `FAIL ${id}: ${String(error.message).split('\n')[0]}`;
+  return `ok   ${id}${!untrusted && session && details.length ? `  [${details.join('; ')}]` : ''}`;
+}
+
 // Kısa sonuç: geçti, zaman aşımı, düşen adım ya da doğrulayıcının ilk notu.
 const why = res => (res.passed ? 'passed' : res.timedOut ? `timed out${res.stepTimedOut !== undefined ? ` (step ${res.stepTimedOut})` : ''}`
   : res.stepFailed !== undefined ? `step ${res.stepFailed} failed` : res.verifyFailures ? `verify: ${String(res.verifyFailures[0]).slice(0, 80)}` : 'failed');
 
 // OpenShell: fixture (+ overlay) ve gizli dosyalar (__hidden__/) tek bir ağaç olarak kontrol sandbox'ına gider.
 // Kontrol çalışamadıysa (sandbox, yükleme, davranış denemesi) hata: "fixture'da başarısız" sonucu bir arızadan gelmemeli.
-function runOnOpenShell(t, overlay, session) {
+function runOnOpenShell(t, overlay, session, opts = {}) {
   const tree = { files: new Map(), dirs: new Set() };
   const add = (root, prefix) => {
     const x = readTree(root);
@@ -33,7 +40,7 @@ function runOnOpenShell(t, overlay, session) {
   add(path.join(t.base, 'fixture'), '');
   if (overlay) add(overlay, '');
   if (!t.check.driver && fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
-  const res = runModule.openshellRunChecks(session, t, tree);
+  const res = runModule.openshellRunChecks(session, t, tree, opts);
   if (res.sandboxError || res.environmentError || res.checkSkipped || res.cleanupError) {
     throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped || `sandbox cleanup failed (${res.cleanupError})`}`);
   }
@@ -55,10 +62,12 @@ function validateTask(t, opts = {}) {
     if (!driver) assert.strictEqual(t.check.command.split(' ')[0], 'node');
     // Çalıştırıcıyla aynı kurallar (runChecks): her süreç fixture (+ overlay) ve gizli dosyaların yeni bir kopyasında,
     // Node izin modeliyle çalışır.
-    const runLocal = overlay => {
+    const runLocal = (overlay, ropts = {}) => {
       const made = [];
       let out = '';
       const dirs = (i, p) => {
+        // Doğrulayıcı (yazarın kodu): yalnızca verify/ kopyasını taşıyan yeni bir klasörde, ayrı süreçte.
+        if (p && p.verify) return runModule.localVerifyDir(t, made);
         // Gerçek yol: macOS'ta tmpdir /var -> /private/var bağıdır; Node 26 modülleri gerçek yoldan yükler ve izin listesi
         // bağlı yolla eşleşmezse okumayı reddeder.
         const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-taskcheck-')));
@@ -79,12 +88,13 @@ function validateTask(t, opts = {}) {
         return { passed: !r.error && r.status === 0, timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT'), stdout: r.stdout };
       };
       try {
-        const res = runModule.runChecks(t, dirs, runOne);
+        const res = runModule.runChecks(t, dirs, runOne, ropts);
         return { passed: res.passed === true, out: out + JSON.stringify(res), res };
       } finally { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); }
     };
-    const runOn = (label, overlay) => {
-      const r = opts.openshell ? runOnOpenShell(t, overlay, opts.openshell) : runLocal(overlay);
+    const runOn = (label, overlay, ropts = {}) => {
+      if (opts.stage) opts.stage.name = label;
+      const r = opts.openshell ? runOnOpenShell(t, overlay, opts.openshell, ropts) : runLocal(overlay, ropts);
       details.push(`${label}: ${why(r.res)}`);
       return r;
     };
@@ -93,7 +103,13 @@ function validateTask(t, opts = {}) {
     if (t.check.fixturePasses === true) assert.strictEqual(runOn('fixture', null).passed, true, 'fixturePasses: kontrol fixture üzerinde geçmeli');
     else assert.strictEqual(runOn('fixture', null).passed, false, 'kontrol düzeltilmemiş fixture üzerinde başarısız olmalı');
     if (fs.existsSync(path.join(t.base, 'solution'))) {
-      const ok = runOn('solution', path.join(t.base, 'solution'));
+      // Adımlara sabit cevap denetimi (aşağıda) aynı çalıştırmada, aynı yalıtımla doğrulayıcıya verilir.
+      const variants = procData => {
+        if (!driver || procData.length <= 2) return [];
+        const [main, ...steps] = procData;
+        return steps.map(p => ({ main, steps: steps.map(() => p) }));
+      };
+      const ok = runOn('solution', path.join(t.base, 'solution'), { variants });
       assert.strictEqual(ok.passed, true, `başvuru düzeltmesiyle kontrol geçmeli: ${ok.out.slice(-800)}`);
       const attack = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-exit0-'));
       try {
@@ -109,9 +125,9 @@ function validateTask(t, opts = {}) {
       // denenir: ana süreç dürüst, bütün adımlar k. adımın dürüst cevabını alır; doğrulayıcı her k için reddetmelidir.
       // Tek adımda "bütün adımlara bir adımın cevabı" adımın kendi dürüst cevabıdır; denetim en az iki adım ister.
       if (driver && ok.res.procData && ok.res.procData.length > 2) {
-        const [main, ...steps] = ok.res.procData;
-        steps.forEach((p, k) => {
-          const v = runModule.verifyData(t, { main, steps: steps.map(() => p) });
+        if (opts.stage) opts.stage.name = 'constant steps';
+        assert.ok(Array.isArray(ok.res.variantResults) && ok.res.variantResults.length === ok.res.procData.length - 1, 'sabit cevap denetimi çalışmadı');
+        ok.res.variantResults.forEach((v, k) => {
           details.push(`constant steps ${k}: ${v.ok ? 'passed' : 'rejected'}`);
           assert.strictEqual(v.ok, false, `adımların hepsine ${k}. adımın dürüst cevabını veren çözüm doğrulayıcıdan geçmemeli (adımlara aynı biçimde ama farklı cevaplı girdiler koy)`);
         });
@@ -129,11 +145,12 @@ function validateTask(t, opts = {}) {
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
-  let dir, backend = 'windows', image, distro = 'Ubuntu';
+  let dir, backend = 'windows', image, distro = 'Ubuntu', untrustedFlag = false;
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const val = () => { const v = argv[++i]; if (v === undefined || v.startsWith('--')) { console.error(`${k} bir değer ister`); process.exit(2); } return v; };
     if (k === '--backend') backend = val();
+    else if (k === '--untrusted') untrustedFlag = true;
     else if (k === '--openshell-image') image = val();
     else if (k === '--openshell-distro') distro = val();
     else if (!k.startsWith('--') && dir === undefined) dir = path.resolve(k);
@@ -144,6 +161,10 @@ if (require.main === module) {
     process.exit(2);
   }
   dir = dir || path.join(__dirname, 'tasks');
+  // Yazarı güvenilmeyen set (özel kök ya da --untrusted): kontroller yalnızca OpenShell'de; çıktı içeriksizdir (görev kimliği,
+  // aşama ve sonuç; yazarın metni, doğrulayıcı notları ya da kontrol çıktısı yazılmaz).
+  const untrusted = untrustedFlag || runModule.untrustedTaskSet(dir);
+  if (untrusted && backend !== 'openshell') { console.error('yazarı güvenilmeyen görev seti yalnızca --backend openshell ile doğrulanır'); process.exit(2); }
   let failed = 0;
   let session = null;
   try {
@@ -152,11 +173,14 @@ if (require.main === module) {
       const id = session.identity();
       console.log(`backend openshell: ${id.cli}, ${id.computeDriver.name} ${id.computeDriver.version}, image ${id.image.ref} (${id.image.id}), node ${id.imageTools.node}, ${id.imageTools.codex}`);
     }
-    for (const t of runModule.loadTasks(undefined, undefined, dir)) {
+    let tasks;
+    try { tasks = runModule.loadTasks(undefined, undefined, dir, null, { untrusted }); } catch (e) { if (!untrusted) throw e; console.log('FAIL load (task definition rejected)'); process.exitCode = 1; tasks = []; failed++; }
+    for (const t of tasks) {
+      const stage = { name: 'definition' };
       try {
-        const d = validateTask(t, { openshell: session });
-        console.log(`ok   ${t.id}${session && d.length ? `  [${d.join('; ')}]` : ''}`);
-      } catch (e) { failed++; console.log(`FAIL ${t.id}: ${e.message.split('\n')[0]}`); }
+        const d = validateTask(t, { openshell: session, stage });
+        console.log(reportLine(t.id, { details: d, session: Boolean(session), untrusted }));
+      } catch (e) { failed++; console.log(reportLine(t.id, { error: e, stage: stage.name, untrusted })); }
     }
   } finally {
     // Silindiği doğrulanamayan bir sandbox doğrulamayı başarısız kılar.
@@ -164,5 +188,5 @@ if (require.main === module) {
   }
   process.exit(failed ? 1 : 0);
 } else {
-  module.exports = { validateTask };
+  module.exports = { validateTask, reportLine };
 }

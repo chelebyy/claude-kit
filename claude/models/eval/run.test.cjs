@@ -1415,11 +1415,14 @@ test('kontrol adımları: ana kontrolün önceden yazdığı adım sonucu ve bir
   fs.writeFileSync(path.join(base, 'verify', 'v.js'), "exports.verify = r => ({ ok: r.main === 'main' && r.steps[0] === 's0' && r.steps[1] === 's1', failures: [JSON.stringify(r)] });\n");
   const t = { base, check: { command: 'node main.js', verify: 'v.js', steps: [{ command: 'node s0.js', timeoutMs: 5000 }, { command: 'node s1.js', timeoutMs: 5000 }] } };
   const dirsMade = [];
-  const dirs = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-steps-dir-')); fs.mkdirSync(path.join(d, runModule.HIDDEN_DIR)); dirsMade.push(d); return { dir: d }; };
+  // Doğrulayıcı ayrı bir süreçte, yalnızca verify/ kopyasının olduğu klasörde çalışır (runChecks → dirs(…, { verify: true })).
+  const dirs = (i, p) => { if (p && p.verify) return runModule.localVerifyDir(t, dirsMade); const d = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-steps-dir-')); fs.mkdirSync(path.join(d, runModule.HIDDEN_DIR)); dirsMade.push(d); return { dir: d }; };
+  const verifyRun = (dir, script) => { const r = require('child_process').spawnSync(process.execPath, runModule.DRIVER_NODE_FLAGS(dir), { cwd: dir, input: script, encoding: 'utf8', timeout: 30000 }); return { passed: r.status === 0, stdout: r.stdout }; };
   const W = (dir, name, v) => fs.writeFileSync(path.join(dir, runModule.HIDDEN_DIR, name), JSON.stringify(v));
   try {
     // Ana kontrol, adım 0'ın sonucunu (kendi klasörüne) önceden yazar; adım 0 hiçbir şey yazmadan biter.
-    const r1 = runModule.runChecks(t, dirs, (cmd, ms, dir) => {
+    const r1 = runModule.runChecks(t, dirs, (cmd, ms, dir, res, script) => {
+      if (script !== undefined) return verifyRun(dir, script);
       if (cmd === 'node main.js') { W(dir, 'results.json', 'main'); W(dir, 'results-step0.json', 's0'); }
       if (cmd === 'node s1.js') W(dir, 'results-step1.json', 's1');
       return { passed: true };
@@ -1427,7 +1430,8 @@ test('kontrol adımları: ana kontrolün önceden yazdığı adım sonucu ve bir
     assert.strictEqual(r1.passed, false);
     assert.match(r1.verifyFailures[0], /no results-step0\.json/);
     // Adım 1, önceki sonuçları yeniden yazar: her süreç ayrı klasörde olduğu için okunan değerler değişmez.
-    const r2 = runModule.runChecks(t, dirs, (cmd, ms, dir) => {
+    const r2 = runModule.runChecks(t, dirs, (cmd, ms, dir, res, script) => {
+      if (script !== undefined) return verifyRun(dir, script);
       if (cmd === 'node main.js') W(dir, 'results.json', 'main');
       if (cmd === 'node s0.js') W(dir, 'results-step0.json', 'wrong');
       if (cmd === 'node s1.js') { W(dir, 'results-step1.json', 's1'); W(dir, 'results-step0.json', 's0'); }
@@ -1435,7 +1439,7 @@ test('kontrol adımları: ana kontrolün önceden yazdığı adım sonucu ve bir
     });
     assert.strictEqual(r2.passed, false);
     const names = { 'node main.js': ['results.json', 'main'], 'node s0.js': ['results-step0.json', 's0'], 'node s1.js': ['results-step1.json', 's1'] };
-    assert.strictEqual(runModule.runChecks(t, dirs, (cmd, ms, dir) => { W(dir, ...names[cmd]); return { passed: true }; }).passed, true);
+    assert.strictEqual(runModule.runChecks(t, dirs, (cmd, ms, dir, res, script) => { if (script !== undefined) return verifyRun(dir, script); W(dir, ...names[cmd]); return { passed: true }; }).passed, true);
     assert.strictEqual(new Set(dirsMade).size, dirsMade.length);
   } finally { for (const d of dirsMade) fs.rmSync(d, { recursive: true, force: true }); fs.rmSync(base, { recursive: true, force: true }); }
 });
@@ -2070,7 +2074,11 @@ test('OpenShell: gizli dosyalar aday sandbox\'ına girmez; kontrolde her süreç
     const cand = ups.filter(u => u.as === 'work');
     assert.strictEqual(cand.length, 1);
     assert.ok(cand[0].files.length && cand[0].files.every(f => !f.startsWith('__hidden__')), JSON.stringify(cand[0].files));
-    const chk = ups.filter(u => u.as !== 'work');
+    const isVerify = u => u.files.includes('verify/v.js');
+    const chk = ups.filter(u => u.as !== 'work' && !isVerify(u));
+    // Doğrulayıcı (yazarın kodu) ayrı ve yeni bir kutuda, yalnızca verify/ dosyalarıyla çalışır.
+    const ver = ups.filter(u => u.as !== 'work' && isVerify(u));
+    assert.ok(ver.length === 1 && ver[0].upload !== chk[0].upload && ver[0].upload !== cand[0].upload && chk.every(u => u.upload === chk[0].upload), JSON.stringify(ups.map(u => [u.upload, u.as, u.files])));
     // Süreç klasörlerinin adı rastgeledir (sıra modelin koduna hangi süreçte olduğunu söylemesin).
     assert.ok(chk.length === 2 && chk.every(u => /^c[0-9a-f]{16}$/.test(u.as)) && chk[0].as !== chk[1].as, JSON.stringify(chk.map(u => u.as)));
     for (const u of chk) assert.ok(u.files.includes('__hidden__/collect.js') && u.files.includes('paginate.js'), JSON.stringify(u.files));
@@ -2090,14 +2098,26 @@ test('OpenShell: gizli dosyalar aday sandbox\'ına girmez; kontrolde her süreç
   }
 });
 
-test('OpenShell (sürücülü kontrol): gizli dosyalar hiçbir sandbox\'a yüklenmez; betik standart girdiden, yazma izni olmadan çalışır', () => {
+test('OpenShell (sürücülü kontrol): gizli dosyalar adayın ve kontrol süreçlerinin sandbox\'ına yüklenmez (yalnızca ayrı doğrulayıcı kutusuna); betik standart girdiden, yazma izni olmadan çalışır', () => {
   const t = driverTask();
   try {
     const a = runOs('fix', t);
     assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
     const ups = a.entries.filter(e => e.upload);
-    assert.ok(ups.length >= 4 && ups.every(u => u.files.every(f => !f.startsWith('__hidden__') && f !== 'driver.js' && !f.endsWith('.json'))), JSON.stringify(ups.map(u => u.files)));
-    const names = ups.filter(u => u.as !== 'work').map(u => u.as);
+    // Gizli dosyalar adayın ve kontrol süreçlerinin kutusuna hiç girmez; yalnızca ayrı doğrulayıcı kutusunda (verify/ + hidden/).
+    const notVerifyBox = ups.filter(u => !u.files.includes('verify/v.js'));
+    assert.ok(notVerifyBox.length >= 4 && notVerifyBox.every(u => u.files.every(f => !f.startsWith('__hidden__') && !f.startsWith('hidden/') && f !== 'driver.js' && !f.endsWith('.json'))), JSON.stringify(ups.map(u => u.files)));
+    assert.ok(ups.filter(u => u.files.includes('verify/v.js')).every(u => u.files.every(f => f === 'verify' || f === 'hidden' || f.startsWith('verify/') || f.startsWith('hidden/'))), JSON.stringify(ups.map(u => u.files)));
+    const isVerify = u => u.files.includes('verify/v.js');
+    const ver = ups.filter(u => u.as !== 'work' && isVerify(u));
+    const procUps = ups.filter(u => u.as !== 'work' && !isVerify(u));
+    // Doğrulayıcı adayın kodunun çalıştığı kutudan ayrı, yeni bir kutuda; yazma izni olmadan.
+    assert.ok(ver.length === 1 && ver.every(v => procUps.every(p => p.upload !== v.upload)), JSON.stringify(ups.map(u => [u.upload, u.as, u.files])));
+    for (const v of ver) {
+      const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/' + v.as));
+      assert.ok(x && !x.some(s => String(s).startsWith('--allow-fs-write')) && x.includes('--no-experimental-sqlite'), JSON.stringify(x));
+    }
+    const names = procUps.map(u => u.as);
     assert.ok(names.length === 3 && names.every(n => /^c[0-9a-f]{16}$/.test(n)) && new Set(names).size === 3, JSON.stringify(names));
     for (const n of names) {
       const x = sub(a.calls, 'exec').find(c => c.includes('--allow-fs-read=/sandbox/' + n));
@@ -2489,4 +2509,141 @@ test('OpenShell: model çalıştıktan sonra çalışma klasörü alınamazsa ke
     fs.rmSync(outDir, { recursive: true, force: true });
     env.cleanup();
   }
+});
+
+
+// --- Yalıtılmış doğrulayıcı (yazarın kodu çalıştırıcının sürecinde çalışmaz) ---
+
+test('doğrulayıcı ayrı süreçte: çalıştırıcının ortamını değiştiremez; yazma, okuma ve alt süreç kapalı', () => {
+  const t = driverTask();
+  const outside = path.join(os.tmpdir(), 'model-eval-verify-escape-' + process.pid + '-' + Date.now() + '.txt');
+  const secret = path.join(os.tmpdir(), 'model-eval-verify-secret-' + process.pid + '.txt');
+  fs.writeFileSync(secret, 'secret');
+  fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), [
+    // Ağ reddi burada denenmez: net.connect reddi eşzamanlı değil, sonradan 'error' olayıyla bildirilir ve eşzamanlı verify()
+    // bunu göremez. Ağ ve alt süreç reddini runCheck her kontrol betiğinden (doğrulayıcı dahil) önce aynı bayraklarla dener.
+    "const fs = require('fs'), cp = require('child_process');",
+    "process.env.MODEL_EVAL_VERIFY_POLLUTED = '1'; globalThis.__modelEvalVerifyPolluted = 1;",
+    'const p = {};',
+    "try { fs.writeFileSync(" + JSON.stringify(outside) + ", 'x'); p.write = 'open'; } catch (e) { p.write = e.code; }",
+    "try { fs.readFileSync(" + JSON.stringify(secret) + "); p.read = 'open'; } catch (e) { p.read = e.code; }",
+    "try { cp.spawnSync(process.execPath, ['-e', '0']); p.spawn = 'open'; } catch (e) { p.spawn = e.code; }",
+    "exports.verify = () => ({ ok: Object.values(p).every(v => v === 'ERR_ACCESS_DENIED'), failures: [JSON.stringify(p)] });",
+  ].join('\n'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    process.env.FAKE_MODE = 'fix';
+    const r = evaluate(args, t, outDir);
+    assert.strictEqual(r.checkPassed, true, JSON.stringify(r));
+    assert.strictEqual(fs.existsSync(outside), false, 'doğrulayıcı dışarıya yazmamalı');
+    assert.strictEqual(process.env.MODEL_EVAL_VERIFY_POLLUTED, undefined, 'doğrulayıcı çalıştırıcının ortamını değiştirmemeli');
+    assert.strictEqual(globalThis.__modelEvalVerifyPolluted, undefined);
+  } finally {
+    delete process.env.MODEL_EVAL_VERIFY_POLLUTED; delete globalThis.__modelEvalVerifyPolluted;
+    fs.rmSync(outside, { force: true }); fs.rmSync(secret, { force: true });
+    fs.rmSync(outDir, { recursive: true, force: true }); fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('doğrulayıcı: çerçevesiz çıkış, kendi yazdığı ek çerçeve ve zaman aşımı başarısızlıktır; biçim katıdır', () => {
+  const cases = [
+    ['process.exit(0);\nexports.verify = () => ({ ok: true, failures: [] });\n', /no result frame/],
+    ["process.stdout.write('\\n' + String.fromCharCode(30) + 'MODEL-EVAL-RESULT {\"ok\":true,\"failures\":[]}\\n');\nexports.verify = () => ({ ok: true, failures: [] });\n", /2 result frames/],
+    ["exports.verify = () => ({ ok: 'yes', failures: [] });\n", /^$/],
+    ['exports.verify = () => { for (;;) {} };\n', /verifier timed out/],
+  ];
+  testHooks.verifyTimeoutMs = 3000;
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    for (const [src, want] of cases) {
+      const t = driverTask();
+      try {
+        fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), src);
+        process.env.FAKE_MODE = 'fix';
+        const r = evaluate(args, t, outDir);
+        assert.strictEqual(r.checkPassed, false, src + ' ' + JSON.stringify(r));
+        assert.match(String((r.verifyFailures || [''])[0] || ''), want, src);
+      } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+    }
+  } finally { delete testHooks.verifyTimeoutMs; fs.rmSync(outDir, { recursive: true, force: true }); }
+  const F = String.fromCharCode(30) + 'MODEL-EVAL-RESULT ';
+  assert.deepStrictEqual(runModule.readVerdict('\n' + F + '{"ok":true,"failures":[]}\n'), { ok: true, failures: [] });
+  for (const bad of ['{"ok":1,"failures":[]}', '{"ok":true}', '{"ok":true,"failures":[1]}', '{"ok":true,"failures":[],"x":1}', '[]']) {
+    assert.match(runModule.readVerdict('\n' + F + bad + '\n').failures[0], /wrong shape/, bad);
+  }
+});
+
+test('doğrulayıcı kendi klasöründeki dosyaları ve gizli girdileri kullanır; fixture ve adayın dosyalarını göremez', () => {
+  const t = driverTask();
+  fs.writeFileSync(path.join(t.base, 'verify', 'helper.js'), 'module.exports = 42;\n');
+  fs.writeFileSync(path.join(t.base, 'verify', 'data.json'), '{"n":42}');
+  fs.writeFileSync(path.join(t.base, 'verify', 'v.js'), [
+    "const fs = require('fs'), path = require('path');",
+    "const a = require('./helper.js'), b = JSON.parse(fs.readFileSync(path.join(__dirname, 'data.json'), 'utf8')).n;",
+    "let fixtureSeen = 'no'; try { fs.readdirSync(path.join(__dirname, '..', 'fixture')); fixtureSeen = 'yes'; } catch {}",
+    "let hiddenSeen = 'no'; try { fs.readdirSync(path.join(__dirname, '..', 'hidden')); hiddenSeen = 'yes'; } catch {}",
+    "let inputsRead = 'no'; try { JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hidden', 'main.json'), 'utf8')); inputsRead = 'yes'; } catch {}",
+    "exports.verify = () => ({ ok: a === 42 && b === 42 && fixtureSeen === 'no' && hiddenSeen === 'yes' && inputsRead === 'yes' && path.basename(path.dirname(__dirname)).startsWith('model-eval-verify-'), failures: [JSON.stringify({ a, b, fixtureSeen, hiddenSeen, inputsRead })] });",
+  ].join('\n'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    process.env.FAKE_MODE = 'fix';
+    const r = evaluate(args, t, outDir);
+    assert.strictEqual(r.checkPassed, true, JSON.stringify(r));
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); fs.rmSync(t.base, { recursive: true, force: true }); }
+});
+
+test('verify/ kopyası: bağlantı ve sabit bağlantı reddedilir; kullanılamayan verify/ başarısızlıktır', (t) => {
+  const task = driverTask();
+  try {
+    const vt0 = runModule.verifyTree(task).tree;
+    assert.ok(vt0.files.has('verify/v.js') && vt0.files.has('hidden/driver.js') && ![...vt0.files.keys()].some(k => k.startsWith('fixture/') || k.startsWith('solution/')));
+    const outsideFile = path.join(os.tmpdir(), 'model-eval-verify-hl-' + process.pid + '.txt');
+    fs.writeFileSync(outsideFile, 'x');
+    fs.linkSync(outsideFile, path.join(task.base, 'verify', 'hl.txt'));
+    assert.match(runModule.verifyTree(task).problem, /not a regular file: verify\/hl\.txt/);
+    fs.rmSync(path.join(task.base, 'verify', 'hl.txt')); fs.rmSync(outsideFile);
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+    try {
+      fs.mkdirSync(path.join(task.base, 'verify', 'big'));
+      for (let i = 0; i < 210; i++) fs.writeFileSync(path.join(task.base, 'verify', 'big', 'f' + i + '.js'), '');
+      process.env.FAKE_MODE = 'fix';
+      const r = evaluate(args, task, outDir);
+      assert.strictEqual(r.checkPassed, false);
+      assert.match(String(r.checkSkipped), /verifier files not usable: verify\/ and hidden\/ too large/);
+      fs.rmSync(path.join(task.base, 'verify', 'big'), { recursive: true });
+    } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+    try { fs.symlinkSync(os.tmpdir(), path.join(task.base, 'verify', 'ln'), 'junction'); } catch (e) { t.diagnostic('bağlantı kurulamadı: ' + e.code); return; }
+    assert.match(runModule.verifyTree(task).problem, /link: verify\/ln|not a regular file: verify\/ln/);
+  } finally { fs.rmSync(task.base, { recursive: true, force: true }); }
+});
+
+test('yazarı güvenilmeyen set: özel kökün altı ya da --untrusted; yalnızca OpenShell; check.command reddedilir', () => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-home-')));
+  try {
+    const set = path.join(home, runModule.PRIVATE_AUTHOR_DIR, 'pilot', 'tasks');
+    fs.mkdirSync(set, { recursive: true });
+    assert.strictEqual(runModule.untrustedTaskSet(set, home), true);
+    assert.strictEqual(runModule.untrustedTaskSet(path.join(home, 'other'), home), false);
+    const W = (rel, s) => { fs.mkdirSync(path.dirname(path.join(set, rel)), { recursive: true }); fs.writeFileSync(path.join(set, rel), s); };
+    W('legacy/task.json', JSON.stringify({ id: 'legacy', kind: 'fix', roles: ['fast'], sandbox: 'workspace-write', check: { command: 'node __hidden__/x.js' } }));
+    W('legacy/prompt.md', 'p');
+    assert.throws(() => runModule.loadTasks(undefined, undefined, set, null, { untrusted: true }), /yalnızca check\.driver/);
+    assert.strictEqual(runModule.loadTasks(undefined, undefined, set, null).length, 1, 'güvenilen sette eski biçim yüklenir');
+    const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'run.cjs'), '--model', 'gpt-fake', '--effort', 'high', '--tier', 'default',
+      '--tasks', set, '--untrusted', '--codex-windows-sandbox', 'unelevated'], { encoding: 'utf8', timeout: 60000 });
+    assert.notStrictEqual(r.status, 0);
+    assert.match(r.stderr + r.stdout, /yalnızca --backend openshell/);
+    const v = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'validate-tasks.cjs'), set, '--untrusted'], { encoding: 'utf8', timeout: 60000 });
+    assert.strictEqual(v.status, 2);
+    assert.match(v.stderr, /yalnızca --backend openshell/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('validate-tasks: güvenilmeyen sette çıktı içeriksizdir (yazarın metni ve doğrulayıcı notları yazılmaz)', () => {
+  const { reportLine } = require('./validate-tasks.cjs');
+  const err = new Error('başvuru düzeltmesiyle kontrol geçmeli: YAZARIN-GIZLI-METNI');
+  assert.strictEqual(reportLine('pilot-x', { error: err, stage: 'solution', untrusted: true }), 'FAIL pilot-x: solution');
+  assert.strictEqual(reportLine('pilot-x', { details: ['fixture: verify: YAZARIN-GIZLI-METNI'], session: true, untrusted: true }), 'ok   pilot-x');
+  assert.match(reportLine('pilot-x', { error: err, untrusted: false }), /YAZARIN-GIZLI-METNI/);
 });
