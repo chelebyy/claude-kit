@@ -76,6 +76,7 @@ node claude/models/eval/author.cjs --workspace <~/model-eval-private/...> --prom
 
 - Model sabittir: `gemini-4-neon-xhigh` (efor model adının parçası). Seçenekle değiştirilemez. Oturum özetinde başka bir model kimliği (alt ajanlar dahil) görülürse çalışma başarısız sayılır.
 - Çalışma klasörü `~/model-eval-private` altında, bağlantı içermeyen bir klasördür. İçinde ayar ya da talimat dosyası ya da bağlantı varsa çalışmaz: bunlar oturuma yüklenebilir ya da sonraki oturumu yönlendirebilirdi.
+  - Hardlink'ler de reddedilir: bağlantı sayısı 1'den büyük her dosya, aynı diskteki başka bir dosyayla aynı içeriği taşıyabilir.
   - Aranan adlar: `.gemini`, `.agents`, `.agent`, `_agents`, `_agent`, `.antigravity`, `.agy`, `.codex`, `.claude`, `.vscode`, `.cursor`, `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, `settings.json`, `mcp_config.json`, `hooks.json` ve manifestler (`skills.json`, `rules.json`, `agents.json`, `plugins.json`).
   - Antigravity, çalışma klasöründen depo köküne (`.git`) kadar her üst klasörün `AGENTS.md`, `GEMINI.md` ve `.agents` klasörlerini de okur ([belge](https://antigravity.google/docs/customization-discovery/)). Bu yüzden en yakın `.git`'e kadar üst klasörler de taranır. Depo yoksa Antigravity yalnızca çalışma klasörünü okur.
   - Vendor edilen projelerden bu dosyalar çıkarılır.
@@ -90,7 +91,7 @@ node claude/models/eval/author.cjs --workspace <~/model-eval-private/...> --prom
   - terminal sandbox'ı açık (`--sandbox`, `enableTerminalSandbox`);
   - mod `accept-edits`: `auto` değil, çünkü `auto` sandbox dışına çıkacak komutları kendi değerlendirir;
   - `toolPermission: proceed-in-sandbox`, `allowNonWorkspaceAccess: false`, slash komutları kapalı;
-  - reddedilenler: `mcp(*)`, `read_url(*)`, `execute_url(*)`; `~/.codex`, `~/.claude`, `~/.agents`, `~/.gemini`, `AppData\Roaming\npm`, `~/.local/bin`, `C:\All_Project` ve sistem sürücüsü dışındaki sürücülerin okunması;
+  - reddedilenler: `mcp(*)`, `read_url(*)`, `execute_url(*)`; `~/.codex`, `~/.claude`, `~/.agents`, `~/.gemini`, `AppData\Roaming\npm`, `~/.local/bin`, ve `C:\All_Project` okuması (sürücü kökleri reddedilmez: Antigravity Windows yollarında sürücü harfini atar, `D:\` kuralı `/` olur ve çalışma klasörünü de kilitlerdi);
   - yazma yalnızca çalışma klasörüne. Başsız kipte onay gerektiren her işlem otomatik reddedilir.
 - Günlük (`--log`) özel kökte, çalışma klasörünün dışında ve `.jsonl` uzantılı olmalıdır. Var olan her üst klasör gerçek bir klasör olmalıdır; bağlantı ya da junction kabul edilmez. Günlüğün üzerine yazılmaz. Ekrana yalnızca içeriksiz bir özet basılır: model kimlikleri, araç sayıları, reddedilen işlem sayısı, durum. Claude günlüğü ve çalışma klasörünü okumaz.
 

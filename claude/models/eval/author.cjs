@@ -89,6 +89,8 @@ function configScan(ws) {
       const rel = path.relative(ws, p);
       const st = fs.lstatSync(p);
       if (st.isSymbolicLink()) { found.push(rel + ' (bağlantı)'); continue; }
+      // Hardlink: aynı diskteki başka bir dosyayla (ör. ~/.codex altındaki bir dosya) aynı içerik; realpath bunu göstermez.
+      if (st.isFile() && st.nlink > 1) { found.push(rel + ' (hardlink)'); continue; }
       if (d.isDirectory() && same(fs.realpathSync.native(p), p) === false) { found.push(rel + ' (junction)'); continue; }
       if (CONFIG_NAMES.has(d.name.toLowerCase())) found.push(rel);
       if (d.isDirectory()) {
@@ -221,15 +223,9 @@ function probeVerdict(text, nonce) {
   return open.length ? { ok: false, why: 'sandbox açık: ' + open.join(', ') } : { ok: true };
 }
 
-function otherDrives() {
-  if (process.platform !== 'win32') return [];
-  const sys = (process.env.SystemDrive || 'C:').toUpperCase();
-  const out = [];
-  for (const l of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') { const d = l + ':'; if (d !== sys && fs.existsSync(d + '\\')) out.push(d + '\\'); }
-  return out;
-}
-
-function buildSettings(ws, home, extraDeny = process.platform === 'win32' ? ['C:\\All_Project', ...otherDrives()] : []) {
+// Sürücü kökü (D:\) reddedilmez: Antigravity Windows yollarında sürücü harfini atar ve kural / köküne dönüşüp çalışma
+// klasörünü de kilitlerdi (izin belgesi, cross-platform path normalization). Profil dışı klasörler bilinen sınırdır (README).
+function buildSettings(ws, home, extraDeny = process.platform === 'win32' ? ['C:\\All_Project'] : []) {
   const h = d => path.join(home, d);
   const deny = ['mcp(*)', 'read_url(*)', 'execute_url(*)',
     ...[h('.codex'), h('.claude'), h('.agents'), h('.gemini'), h(path.join('AppData', 'Roaming', 'npm')), h(path.join('.local', 'bin')),

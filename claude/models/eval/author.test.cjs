@@ -45,6 +45,11 @@ test('ayar ve talimat dosyaları ile bağlantılar bulunur', (t) => {
   fs.writeFileSync(path.join(ws, 'b', '.vscode', 'settings.json'), '{}');
   const found = A.configScan(ws).map(p => p.replace(/\\/g, '/')).sort();
   for (const want of ['GEMINI.md', 'a/.Gemini', 'a/AGENTS.md', 'b/.vscode', 'b/.vscode/settings.json']) assert.ok(found.includes(want), want + ' bulunmalı: ' + found);
+  // Hardlink: dışarıdaki bir dosyaya bağlı dosya bulunur.
+  const ws3 = path.join(home, A.PRIVATE_DIR, 'ws3'); fs.mkdirSync(ws3);
+  const outside = path.join(home, 'gizli.txt'); fs.writeFileSync(outside, 'x');
+  fs.linkSync(outside, path.join(ws3, 'notlar.txt'));
+  assert.ok(A.configScan(ws3).some(p => /notlar\.txt \(hardlink\)/.test(p)), 'hardlink bulunmalı');
   const ws2 = path.join(home, A.PRIVATE_DIR, 'ws2'); fs.mkdirSync(ws2);
   try { fs.symlinkSync(os.tmpdir(), path.join(ws2, 'link'), 'junction'); } catch (e) { t.diagnostic('bağlantı kurulamadı: ' + e.code); return; }
   assert.ok(A.configScan(ws2).some(p => /link \((bağlantı|junction)\)/.test(p)));
@@ -62,6 +67,8 @@ test('oturum ayarı: sandbox, accept-edits, deny listesi, yazma yalnızca çalı
   for (const d of ['mcp(*)', 'read_url(*)', 'execute_url(*)', 'read_file(C:\\All_Project)', 'read_file(' + path.join(home, '.codex') + ')',
     'read_file(' + path.join(home, '.claude') + ')', 'read_file(' + path.join(home, '.gemini') + ')']) assert.ok(s.permissions.deny.includes(d), d);
   assert.ok(!s.permissions.allow.some(x => /^(command|mcp|read_url|execute_url)\(/.test(x)));
+  // Sürücü kökü reddedilmez (Antigravity sürücü harfini atar; kural / olur ve çalışma klasörünü kilitler).
+  assert.ok(!A.buildSettings(ws, home).permissions.deny.some(d => /^read_file\([A-Za-z]:\\?\)$/.test(d)));
 });
 
 test('argümanlar: sabit model, sandbox, tehlikeli bayrak yok', () => {
