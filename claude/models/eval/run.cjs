@@ -214,6 +214,15 @@ function untrustedTreeProblem(base) {
 }
 function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDirName = null, { untrusted = false } = {}) {
   const dir = tasksRoot;
+  // Yazarı güvenilmeyen setin kökünde yalnızca görev klasörleri (ve sonuç klasörü) olur: kökteki başka bir dosya ya da
+  // bağlantı, görevler taranmadan okunurdu (ör. setin içerik özeti).
+  if (untrusted) {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const isRes = resultsDirName !== null && (IS_WIN ? e.name.toLowerCase() === resultsDirName.toLowerCase() : e.name === resultsDirName);
+      if (isRes) continue;
+      if (!e.isDirectory() || fs.lstatSync(path.join(dir, e.name)).isSymbolicLink()) throw new Error('yazarı güvenilmeyen setin kökünde görev klasörlerinden başka bir şey var');
+    }
+  }
   const isResults = n => resultsDirName !== null && (IS_WIN ? n.toLowerCase() === resultsDirName.toLowerCase() : n === resultsDirName);
   return fs.readdirSync(dir, { withFileTypes: true })
     .filter(e => e.isDirectory() && !isResults(e.name) && (!only || e.name === only))
@@ -227,8 +236,11 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDir
       let task;
       try { task = JSON.parse(fs.readFileSync(path.join(base, 'task.json'), 'utf8')); } catch (x) { if (untrusted) throw new Error(`${e.name}: task.json okunamadı`); throw x; }
       if (untrusted) {
-        const ids = [...(Array.isArray(task.claims) ? task.claims : []), ...(Array.isArray(task.expect) ? task.expect.map(x => x && x.id) : [])];
-        if (!ids.every(x => typeof x === 'string' && SLUG_RE.test(x))) throw new Error(`${e.name}: claims ve expect kimlikleri kısa ve sade olmalı (a-z0-9._-)`);
+        // expect kalıpları yazarın düzenli ifadesidir ve ana makinede, süre sınırı olmadan cevaba uygulanırdı (geri izleme
+        // ile kilitleme, hata mesajında kontrol karakteri): güvenilmeyen sette yasaktır; puan kör notlardan (claims) gelir.
+        if (task.expect !== undefined) throw new Error(`${e.name}: yazarı güvenilmeyen sette expect kullanılmaz (puan claims ile)`);
+        const ids = Array.isArray(task.claims) ? task.claims : [];
+        if (!ids.every(x => typeof x === 'string' && SLUG_RE.test(x))) throw new Error(`${e.name}: claims kimlikleri kısa ve sade olmalı (a-z0-9._-)`);
       }
       if (task.id !== e.name) throw new Error(`${e.name}: task.json id klasör adıyla aynı olmalı`);
       if (!SANDBOXES.has(task.sandbox)) throw new Error(`${e.name}: sandbox read-only ya da workspace-write olmalı`);
