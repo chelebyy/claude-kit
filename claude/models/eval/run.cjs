@@ -184,7 +184,10 @@ function untrustedTaskSet(tasksRoot, home = os.homedir()) {
 const UNTRUSTED_LIMITS = Object.freeze({ files: 5000, dirs: 2000, depth: 30, bytes: 64 * 1024 * 1024, fileBytes: 16 * 1024 * 1024 });
 function untrustedTreeProblem(base) {
   let files = 0, dirs = 0, bytes = 0;
-  const walk = (dir, depth) => {
+  // realDir: dir'in gerçek yolu. Alt klasörün gerçek yolu realDir + ad olmalı; değilse bağlantı ya da junction'dır. Kısa (8.3)
+  // adlı bir kök (ör. C:\Users\RUNNER~1) de böylece yanlış alarm vermez: iki taraf aynı biçimde çözülür.
+  const sameP = (a, b) => (IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const walk = (dir, depth, realDir) => {
     if (depth > UNTRUSTED_LIMITS.depth) return 'too deep';
     let ents;
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return 'unreadable (' + (e.code || e.message) + ')'; }
@@ -197,8 +200,8 @@ function untrustedTreeProblem(base) {
         if (++dirs > UNTRUSTED_LIMITS.dirs) return 'too many folders';
         let real;
         try { real = fs.realpathSync.native(p); } catch { return 'unresolvable folder'; }
-        if (path.relative(p, real) !== '') return 'junction';
-        const w = walk(p, depth + 1);
+        if (!sameP(real, path.join(realDir, e.name))) return 'junction';
+        const w = walk(p, depth + 1, real);
         if (w) return w;
         continue;
       }
@@ -210,7 +213,9 @@ function untrustedTreeProblem(base) {
     }
     return null;
   };
-  return walk(base, 0);
+  let realBase;
+  try { realBase = fs.realpathSync.native(base); } catch { return 'unresolvable folder'; }
+  return walk(base, 0, realBase);
 }
 function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDirName = null, { untrusted = false } = {}) {
   const dir = tasksRoot;

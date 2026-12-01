@@ -2674,7 +2674,14 @@ test('güvenilmeyen set: doğrulayıcı notları kayda girmez; ..ad kökün içi
     const mk = (id, extra = {}) => { const b = path.join(set, id); fs.mkdirSync(path.join(b, 'hidden'), { recursive: true }); fs.writeFileSync(path.join(b, 'task.json'), JSON.stringify({ id, kind: 'review', roles: ['security'], sandbox: 'read-only', ...extra })); fs.writeFileSync(path.join(b, 'prompt.md'), 'p'); return b; };
     const ld = () => runModule.loadTasks(undefined, undefined, set, null, { untrusted: true });
     const b1 = mk('t1');
+    fs.mkdirSync(path.join(b1, 'hidden', 'a long folder name'), { recursive: true });
     assert.strictEqual(ld().length, 1);
+    // Kısa (8.3) adla verilen kök (CI'da C:\\Users\\RUNNER~1 gibi) sıradan klasörleri junction saymamalı.
+    if (process.platform === 'win32') {
+      const short = require('child_process').spawnSync('cmd.exe', ['/d', '/s', '/c', '"for %I in ("' + path.join(b1, 'hidden', 'a long folder name') + '") do @echo %~sI"'], { encoding: 'utf8', windowsVerbatimArguments: true }).stdout.trim();
+      if (short && !short.endsWith('a long folder name')) assert.strictEqual(runModule.untrustedTreeProblem(path.dirname(path.dirname(short))), null, short);
+      else t.diagnostic('8.3 adı yok');
+    }
     const secret = path.join(home, 'secret.txt'); fs.writeFileSync(secret, 'SECRET');
     fs.rmSync(path.join(b1, 'prompt.md')); fs.linkSync(secret, path.join(b1, 'prompt.md'));
     assert.throws(ld, /t1: yazarı güvenilmeyen görev reddedildi \(not a regular file\)/);
