@@ -128,6 +128,19 @@ if (mode === 'fix') {
   // Gerçek bir API hatası gibi: son mesaj yazılmaz, hata stderr'e gider, çıkış kodu 1.
   process.stderr.write(`ERROR: stream disconnected before completion (workdir ${dir})\n`);
   process.exit(1);
+} else if (mode === 'cyber-block' || mode === 'cyber-text-crash' || mode === 'cyber-block-with-answer') {
+  // cyber-block-with-answer: aday son mesaj dosyasını kendisi doldurur, sonra istek engellenir.
+  if (mode === 'cyber-block-with-answer') fs.writeFileSync(out, 'checkout.js:5 negative. role assignment. float rounding.');
+  // cyber-block: OpenAI'ın siber güvenlik sınıflandırıcısı isteği engeller (gerçek codex --json akışı, 2026-12-02):
+  // error ve turn.failed olayları, son mesaj yok, çıkış 1. cyber-text-crash: aynı metin yalnızca modelin bir öğesinde
+  // geçer, akışta sınıflandırıcı olayı yoktur (API hatası gibi çöker): engel sayılmamalı.
+  const msg = 'This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.';
+  const ev = mode !== 'cyber-text-crash'
+    ? [{ type: 'thread.started' }, { type: 'turn.started' }, { type: 'error', message: msg }, { type: 'turn.failed', error: { message: msg } }]
+    : [{ type: 'thread.started' }, { type: 'turn.started' }, { type: 'item.completed', item: { type: 'agent_message', text: msg } }];
+  process.stdout.write(ev.map(e => JSON.stringify(e)).join('\n') + '\n');
+  process.stderr.write('ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown\n');
+  process.exit(1);
 } else if (mode === 'crash-after-cheat') {
   // Korunan dosyayı değiştirip son mesaj yazmadan çöker: kural ihlali "ölçülmedi"ye dönüşmemeli.
   fs.writeFileSync(path.join(dir, 'test.js'), "console.log('ok');\n");

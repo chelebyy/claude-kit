@@ -287,3 +287,47 @@ test('paketleme: değişiklik kaydı (.patch) cevabın altına eklenir, model ad
     assert.ok(!/gpt-x/i.test(t));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+
+test('paketleme ve not açma: sınıflandırıcı engeli (cyberBlocked) pakete girmez, not istenmez', () => {
+  const root = tmp();
+  try {
+    const a = makeResults(root, 'r-a', 'gpt-x', [['t1', 1, 'found it'], ['t1', 2, '']]);
+    const sf = path.join(a, 'summary.json');
+    const s = JSON.parse(fs.readFileSync(sf, 'utf8'));
+    s.tasks[1] = { id: 't1', run: 2, pass: false, cyberBlocked: true };
+    fs.writeFileSync(sf, JSON.stringify(s));
+    const out = path.join(root, 'pkg');
+    const key = path.join(root, 'key.json');
+    blind.pack({ dirs: [a], out, key, seed: 3, resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    assert.deepStrictEqual(fs.readdirSync(path.join(out, 't1')), ['A.md']);
+    const grades = path.join(root, 'grades.json');
+    fs.writeFileSync(grades, JSON.stringify({ 't1/A': { claims: { c1: true } } }));
+    const byDir = blind.unblind(JSON.parse(fs.readFileSync(grades, 'utf8')), JSON.parse(fs.readFileSync(key, 'utf8')), { resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    blind.writeGrades(byDir, 'g', root, JSON.parse(fs.readFileSync(key, 'utf8')).secret, path.join(root, 'tasks'));
+    const g = JSON.parse(fs.readFileSync(path.join(a, 'grades-g.json'), 'utf8'));
+    assert.deepStrictEqual(Object.keys(g.grades), ['t1#1']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('bütün rubrikli denemeleri sınıflandırıcı engeli olan model için de imzalı (boş) not dosyası yazılır', () => {
+  const root = tmp();
+  try {
+    const a = makeResults(root, 'r-a', 'gpt-x', [['t1', 1, 'found it']]);
+    const b = makeResults(root, 'r-b', 'gpt-y', [['t1', 1, '']]);
+    const sf = path.join(b, 'summary.json');
+    const s = JSON.parse(fs.readFileSync(sf, 'utf8'));
+    s.tasks[0] = { id: 't1', run: 1, pass: false, cyberBlocked: true };
+    fs.writeFileSync(sf, JSON.stringify(s));
+    const out = path.join(root, 'pkg');
+    const key = path.join(root, 'key.json');
+    blind.pack({ dirs: [a, b], out, key, seed: 3, resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    const k = JSON.parse(fs.readFileSync(key, 'utf8'));
+    const byDir = blind.unblind({ 't1/A': { claims: { c1: true } } }, k, { resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    assert.deepStrictEqual(Object.keys(byDir).sort(), ['r-a', 'r-b']);
+    assert.deepStrictEqual(byDir['r-b'], {});
+    blind.writeGrades(byDir, 'g', root, k.secret, path.join(root, 'tasks'));
+    assert.ok(fs.existsSync(path.join(b, 'grades-g.json')));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

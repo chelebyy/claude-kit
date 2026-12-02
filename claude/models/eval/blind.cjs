@@ -85,16 +85,21 @@ function pack({ dirs, out, key, seed, resultsRoot = path.join(ROOT, 'results'), 
   if (under(out, key)) throw new Error('anahtar dosyası paket klasörünün içinde olamaz');
   const groups = new Map();
   const skipped = new Set();
+  // Paketlenen bütün sonuç klasörleri (cevabı olmayanlar dahil, ör. bütün rubrikli denemeleri sınıflandırıcı engeli olan
+  // model): unblind her biri için not dosyası yazar, istatistik ölçülmüş sıfırları karşılaştırmaya katabilir.
+  const packedDirs = [];
   for (const dir of dirs) {
     if (!fs.existsSync(dir) || !inside(resultsRoot, dir)) throw new Error(`${dir}: sonuç kökü (${resultsRoot}) içinde değil`);
     const rel = path.relative(fs.realpathSync(resultsRoot), fs.realpathSync(dir)).split(path.sep).join('/');
     const s = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8'));
     if (typeof s.model !== 'string' || !SLUG_RE.test(s.model)) throw new Error(`${dir}: summary.json model alanı geçersiz`);
+    packedDirs.push({ dir: rel, model: s.model, effort: s.effort || null });
     for (const t of Array.isArray(s.tasks) ? s.tasks : []) {
       if (typeof t.id !== 'string' || !SLUG_RE.test(t.id)) throw new Error(`${dir}: geçersiz görev kimliği ${JSON.stringify(t.id)}`);
       const run = t.run === undefined ? 1 : t.run;
       if (!Number.isInteger(run) || run < 1) throw new Error(`${dir}: ${t.id} geçersiz deneme numarası`);
       if (t.pass === null || t.pass === undefined) continue; // ölçülmedi: puanlanmaz
+      if (t.cyberBlocked === true) continue; // sınıflandırıcı engeli: cevap yok, puan 0 (stats hardFail)
       // Rubrik maddesi olmayan görev (gizli kontrollü düzeltme) kör puanlanmaz; geçti/kaldı ile sayılır.
       if (!taskClaims(tasksRoot, t.id)) { skipped.add(t.id); continue; }
       const f = path.join(dir, answerFile(t.id, run));
@@ -139,7 +144,7 @@ function pack({ dirs, out, key, seed, resultsRoot = path.join(ROOT, 'results'), 
   }
   // claims yalnızca bilgi içindir; unblind maddeleri anahtardan değil görev tanımından okur.
   // secret: not dosyalarını imzalamak için (writeGrades); anahtarı olmayan biri not uyduramaz.
-  fs.writeFileSync(key, JSON.stringify({ seed, secret: crypto.randomBytes(32).toString('hex'), items, claims }, null, 2) + '\n', { flag: 'wx' });
+  fs.writeFileSync(key, JSON.stringify({ seed, secret: crypto.randomBytes(32).toString('hex'), items, claims, dirs: packedDirs }, null, 2) + '\n', { flag: 'wx' });
   return { items: Object.keys(items).length, tasks: groups.size, skipped: [...skipped].sort() };
 }
 
@@ -218,6 +223,17 @@ function unblind(grades, key, { resultsRoot = path.join(ROOT, 'results'), tasksR
     if (expected.join('\n') !== names.join('\n')) throw new Error(`${item}: maddeler görevin rubrik maddeleriyle aynı değil`);
     (out[k.dir] || (out[k.dir] = {}))[`${k.id}#${k.run}`] = { score: names.filter(n => c[n]).length, max: names.length, sha256: k.sha256 };
   }
+  // Cevabı olmayan paketlenmiş klasörler de (anahtardaki dirs) boş bir not kümesiyle döner; writeGrades onlar için de
+  // imzalı bir not dosyası yazar ve ölçülmüş her rubrikli denemenin notu olduğunu yine denetler.
+  for (const d of Array.isArray(key.dirs) ? key.dirs : []) {
+    if (!d || typeof d.dir !== 'string' || !REL_DIR_RE.test(d.dir) || d.dir.split('/').some(s => s === '.' || s === '..')) throw new Error('anahtardaki klasör listesi geçersiz');
+    if (has(out, d.dir)) continue;
+    const dir = path.join(resultsRoot, ...d.dir.split('/'));
+    if (!fs.existsSync(dir) || !inside(resultsRoot, dir)) throw new Error(`${d.dir}: sonuç klasörü sonuç kökü içinde değil`);
+    const s = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8'));
+    if (s.model !== d.model || (s.effort || null) !== (d.effort === undefined ? null : d.effort)) throw new Error(`${d.dir}: anahtardaki klasör kaynak özetle (model, efor) uyuşmuyor`);
+    out[d.dir] = {};
+  }
   return out;
 }
 
@@ -231,7 +247,7 @@ function writeGrades(byDir, label, resultsRoot = path.join(ROOT, 'results'), sec
     // Notlar özetteki ölçülmüş denemelerle birebir eşleşmeli: başka bir göreve ya da denemeye not yazılamaz,
     // ölçülmüş bir deneme notsuz kalamaz.
     const s = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8'));
-    const measured = new Set((Array.isArray(s.tasks) ? s.tasks : []).filter(t => (t.pass === true || t.pass === false) && taskClaims(tasksRoot, t.id))
+    const measured = new Set((Array.isArray(s.tasks) ? s.tasks : []).filter(t => (t.pass === true || t.pass === false) && t.cyberBlocked !== true && taskClaims(tasksRoot, t.id))
       .map(t => `${t.id}#${t.run === undefined ? 1 : t.run}`));
     for (const k of Object.keys(grades)) if (!measured.has(k)) throw new Error(`${rel}: ${k} özette ölçülmüş bir deneme değil`);
     for (const k of measured) if (!has(grades, k)) throw new Error(`${rel}: ${k} için not yok`);

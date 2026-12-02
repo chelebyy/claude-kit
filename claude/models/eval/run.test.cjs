@@ -2708,3 +2708,31 @@ test('güvenilmeyen set: doğrulayıcı notları kayda girmez; ..ad kökün içi
     assert.throws(ld, /t3: yazarı güvenilmeyen görev reddedildi \((link|junction)\)/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+
+test('siber güvenlik sınıflandırıcısı engeli ölçülmüş bir başarısızlıktır (cyberBlocked); aynı metin modelin öğesinde geçerse engel sayılmaz', () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    process.env.FAKE_MODE = 'cyber-block';
+    const r = evaluate(args, load('sec-review-auth'), outDir);
+    assert.strictEqual(r.pass, false, JSON.stringify(r));
+    assert.strictEqual(r.cyberBlocked, true);
+    assert.strictEqual(r.environmentError, undefined);
+    assert.strictEqual(r.noFinalMessage, undefined);
+    const f = evaluate(args, load('fix-pagination'), outDir);
+    assert.strictEqual(f.pass, false);
+    assert.strictEqual(f.cyberBlocked, true);
+    assert.strictEqual(f.checkPassed, false);
+    process.env.FAKE_MODE = 'cyber-block-with-answer';
+    const w = evaluate(args, load('sec-review-auth'), outDir);
+    assert.strictEqual(w.cyberBlocked, true, 'aday cevap dosyasını doldursa da engel geçerli: ' + JSON.stringify(w));
+    assert.strictEqual(w.pass, false);
+    assert.strictEqual(require('./stats.cjs').scoreOf(w, { 'sec-review-auth#1': { score: 3, max: 3 } }, new Set(['sec-review-auth'])), 0, 'kör not puanı kurtarmaz');
+    process.env.FAKE_MODE = 'cyber-text-crash';
+    const t = evaluate(args, load('sec-review-auth'), outDir);
+    assert.strictEqual(t.pass, null, 'yalnızca modelin metninde geçen ifade engel sayılmaz');
+    assert.strictEqual(t.cyberBlocked, undefined);
+    assert.strictEqual(t.noFinalMessage, true);
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+  assert.strictEqual(require('./stats.cjs').scoreOf({ id: 'x', run: 1, pass: false, cyberBlocked: true }, {}, new Set(['x'])), 0, 'kör not gerekmez, puan 0');
+});
