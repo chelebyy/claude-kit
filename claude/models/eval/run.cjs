@@ -1425,10 +1425,13 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // başarısızlıktır.
     if (r.error && r.error.code === 'ETIMEDOUT') result.timedOut = true;
     // OpenShell: indirilen kopyanın sandbox'takinden farklı olması (drift) da bütünlük arızasıdır, "ölçülmedi"nin önüne geçer.
-    else if (!isClaude && codexFailed && !answer.trim() && result.readOnlyOk !== false && result.protectedOk !== false && !links.length && !(isOS && osRun.drift) && cyberBlocked(r.stdout)) {
-      // Siber güvenlik sınıflandırıcısı engeli: ölçülmüş başarısızlık (cyberBlocked), yinelenmez; kontrol çalışmaz.
+    else if (!isClaude && codexFailed && cyberBlocked(r.stdout)) {
+      // Siber güvenlik sınıflandırıcısı engeli: ölçülmüş başarısızlık (cyberBlocked), yinelenmez; kontrol çalışmaz, cevap
+      // kör puanlanmaz. Cevap dosyası doluysa da (aday /sandbox/out'a kendisi yazabilir) engel geçerlidir; kural ihlali
+      // alanları (readOnlyOk, protectedOk, linksLeft) yukarıda zaten kaydedildi ve hardFail onları da sayar.
       result.cyberBlocked = true;
       if (task.check) { result.checkPassed = false; result.checkNotRun = 'cybersecurity classifier block'; }
+      if (links.length) result.linksLeft = true;
       result.pass = false;
       return result;
     }

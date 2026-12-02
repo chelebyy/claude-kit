@@ -2723,6 +2723,11 @@ test('siber güvenlik sınıflandırıcısı engeli ölçülmüş bir başarıs�
     assert.strictEqual(f.pass, false);
     assert.strictEqual(f.cyberBlocked, true);
     assert.strictEqual(f.checkPassed, false);
+    process.env.FAKE_MODE = 'cyber-block-with-answer';
+    const w = evaluate(args, load('sec-review-auth'), outDir);
+    assert.strictEqual(w.cyberBlocked, true, 'aday cevap dosyasını doldursa da engel geçerli: ' + JSON.stringify(w));
+    assert.strictEqual(w.pass, false);
+    assert.strictEqual(require('./stats.cjs').scoreOf(w, { 'sec-review-auth#1': { score: 3, max: 3 } }, new Set(['sec-review-auth'])), 0, 'kör not puanı kurtarmaz');
     process.env.FAKE_MODE = 'cyber-text-crash';
     const t = evaluate(args, load('sec-review-auth'), outDir);
     assert.strictEqual(t.pass, null, 'yalnızca modelin metninde geçen ifade engel sayılmaz');
