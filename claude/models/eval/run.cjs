@@ -1432,6 +1432,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       result.cyberBlocked = true;
       if (task.check) { result.checkPassed = false; result.checkNotRun = 'cybersecurity classifier block'; }
       if (links.length) result.linksLeft = true;
+      // OpenShell: indirilen kopya sandbox'takinden farklıysa (drift) bütünlük kaydı burada da tutulur (aşağıdaki genel kolun eşi).
+      if (isOS && osRun.drift) result.checkSkipped = `work dir changed after the model run: ${a.openshell.redact(osRun.drift)}`;
       result.pass = false;
       return result;
     }
