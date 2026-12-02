@@ -463,6 +463,23 @@ function decoyCitations(answer, decoys) {
   return out;
 }
 
+// OpenAI'ın siber güvenlik sınıflandırıcısı isteği engelledi mi (codex --json akışı)? Yalnızca Codex CLI'ın kendi üst düzey
+// olayları (type: error, turn.failed) sayılır; modelin öğelerindeki metin (item.*) sayılmaz. Akışı codex yazar ve modelin
+// çıktısı her zaman bir JSON dizesinin içindedir; model yeni bir olay satırı üretemez. Engel modelin o istekteki gerçek
+// davranışıdır (kullanımda da reddedilir): ölçülmüş bir başarısızlıktır, "ölçülmedi" değil (2026-12-02, pilot ölçümü).
+const CYBER_BLOCK_RE = /flagged for possible cybersecurity risk/i;
+function cyberBlocked(jsonl) {
+  for (const line of String(jsonl || '').split(/\r?\n/)) {
+    if (!line.startsWith('{')) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e || typeof e !== 'object') continue;
+    const msg = e.type === 'error' ? e.message : e.type === 'turn.failed' && e.error ? e.error.message : null;
+    if (typeof msg === 'string' && CYBER_BLOCK_RE.test(msg)) return true;
+  }
+  return false;
+}
+
 // --json olay akışından son kullanım bilgisini sayılar olarak çıkarır.
 function lastUsage(jsonl) {
   let usage = null;
@@ -1408,6 +1425,13 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // başarısızlıktır.
     if (r.error && r.error.code === 'ETIMEDOUT') result.timedOut = true;
     // OpenShell: indirilen kopyanın sandbox'takinden farklı olması (drift) da bütünlük arızasıdır, "ölçülmedi"nin önüne geçer.
+    else if (!isClaude && codexFailed && !answer.trim() && result.readOnlyOk !== false && result.protectedOk !== false && !links.length && !(isOS && osRun.drift) && cyberBlocked(r.stdout)) {
+      // Siber güvenlik sınıflandırıcısı engeli: ölçülmüş başarısızlık (cyberBlocked), yinelenmez; kontrol çalışmaz.
+      result.cyberBlocked = true;
+      if (task.check) { result.checkPassed = false; result.checkNotRun = 'cybersecurity classifier block'; }
+      result.pass = false;
+      return result;
+    }
     else if (codexFailed && !answer.trim() && result.readOnlyOk !== false && result.protectedOk !== false && !links.length && !(isOS && osRun.drift)) {
       const how = r.error ? `failed (${r.error.code || r.error.message})` : `exited ${r.status}`;
       const cliName = isClaude ? 'claude -p' : 'codex exec';
@@ -1931,5 +1955,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

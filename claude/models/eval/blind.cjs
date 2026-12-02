@@ -95,6 +95,7 @@ function pack({ dirs, out, key, seed, resultsRoot = path.join(ROOT, 'results'), 
       const run = t.run === undefined ? 1 : t.run;
       if (!Number.isInteger(run) || run < 1) throw new Error(`${dir}: ${t.id} geçersiz deneme numarası`);
       if (t.pass === null || t.pass === undefined) continue; // ölçülmedi: puanlanmaz
+      if (t.cyberBlocked === true) continue; // sınıflandırıcı engeli: cevap yok, puan 0 (stats hardFail)
       // Rubrik maddesi olmayan görev (gizli kontrollü düzeltme) kör puanlanmaz; geçti/kaldı ile sayılır.
       if (!taskClaims(tasksRoot, t.id)) { skipped.add(t.id); continue; }
       const f = path.join(dir, answerFile(t.id, run));
@@ -231,7 +232,7 @@ function writeGrades(byDir, label, resultsRoot = path.join(ROOT, 'results'), sec
     // Notlar özetteki ölçülmüş denemelerle birebir eşleşmeli: başka bir göreve ya da denemeye not yazılamaz,
     // ölçülmüş bir deneme notsuz kalamaz.
     const s = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8'));
-    const measured = new Set((Array.isArray(s.tasks) ? s.tasks : []).filter(t => (t.pass === true || t.pass === false) && taskClaims(tasksRoot, t.id))
+    const measured = new Set((Array.isArray(s.tasks) ? s.tasks : []).filter(t => (t.pass === true || t.pass === false) && t.cyberBlocked !== true && taskClaims(tasksRoot, t.id))
       .map(t => `${t.id}#${t.run === undefined ? 1 : t.run}`));
     for (const k of Object.keys(grades)) if (!measured.has(k)) throw new Error(`${rel}: ${k} özette ölçülmüş bir deneme değil`);
     for (const k of measured) if (!has(grades, k)) throw new Error(`${rel}: ${k} için not yok`);
