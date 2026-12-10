@@ -10,11 +10,11 @@
   "codex": {
     "gpt-6.2-astra": {
       "status": "candidate",
-      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the frontier role against gpt-6-astra (high, default tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence."
+      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the frontier role against gpt-6-astra (high, default tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence. 2026-12-07 dev-split pilot (3 repeats, ~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): not better than gpt-6-astra on code (0/3 at low, medium and high on the one discriminating task, where gpt-6-astra high is 3/3); general review 0.97 at low in 1.6 min, but gpt-6.1-terra xhigh scores 1.00 in 1.3 min and there is no review role. Stays candidate; no frozen run spent."
     },
     "gpt-6.2-sol": {
       "status": "candidate",
-      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the workhorse role against gpt-6.1-sol (xhigh, fast tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence."
+      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the workhorse role against gpt-6.1-sol (xhigh, default tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence. 2026-12-07 dev-split pilot (3 repeats, ~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): code 9/12 at high and 8/12 at xhigh vs gpt-6.1-sol 10/12, similar time and tokens; refused 7/9 (high) and 5/9 (xhigh) security-flavoured review tasks. Stays candidate. The workhorse role will be re-measured on harder frozen code tasks (gpt-6.1-sol vs gpt-6.2-sol vs gpt-6-astra, xhigh)."
     },
     "gpt-6.1-sol": {
       "status": "approved",
@@ -32,7 +32,8 @@
       "evaluationEvidence": [
         "claude/models/eval/results/2026-11-08-terra-fast-and-workhorse.md",
         "claude/models/eval/results/2026-11-08-codex-security-review.md"
-      ]
+      ],
+      "note": "2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): code 10/12 at xhigh in 8.8 min per run vs gpt-6-astra high 11/12 in 3.1 min; general review 0.97. Security-flavoured content: refused 9/9 at xhigh on the 2026-12-07 dev-split security review tasks (standard cyber program); send security work to gpt-daybreak-blue-latest (0 refusals). Workhorse to be re-measured on harder frozen code tasks."
     },
     "gpt-6-astra": {
       "status": "approved",
@@ -53,7 +54,8 @@
       ],
       "evaluationEvidence": [
         "claude/models/eval/results/2026-11-08-codex-security-review.md"
-      ]
+      ],
+      "note": "2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): best code result per minute at high (11/12, 3.1 min per run); xhigh gives the same score in about twice the time. For general review gpt-6.1-terra xhigh matches its score (1.00) at about a fifth of the time. Security-flavoured content: refused 5/9 (high) and 7/9 (xhigh) on three tasks and 0/3 on a fourth on the 2026-12-07 dev-split security review tasks (standard cyber program); send security work to gpt-daybreak-blue-latest (0 refusals)."
     },
     "gpt-6.1-terra": {
       "status": "approved",
@@ -66,7 +68,7 @@
       "serviceTier": "default",
       "since": "2026-11-08",
       "evidence": "claude/models/eval/results/2026-11-08-terra-fast-and-workhorse.md",
-      "note": "Replaced gpt-6-luna in the fast role: blind rubric 21 vs 11 at medium. Also level with gpt-6.1-sol at xhigh (20.5 vs 19), not enough to move the workhorse role on one run; re-measure before considering it. Efforts measured: medium and xhigh; high is approved as in between; low was not measured.",
+      "note": "Replaced gpt-6-luna in the fast role: blind rubric 21 vs 11 at medium. Also level with gpt-6.1-sol at xhigh (20.5 vs 19), not enough to move the workhorse role on one run; re-measure before considering it. Efforts measured: medium and xhigh; high is approved as in between; low was not measured. 2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): first choice for general review at xhigh (1.00 in 1.3 min per run); not for hard code (0/3 on the one discriminating code task). Security-flavoured content: refused 7/9 at xhigh on the 2026-12-07 dev-split security review tasks (standard cyber program); send security work to gpt-daybreak-blue-latest (0 refusals).",
       "evaluated": [
         "2026-11-08: security-review role (security-review-gate, 5 real commits): 5/10 at high, 3/10 at medium; must not do the security review."
       ],
@@ -90,7 +92,7 @@
       "cyberAccessProgram": "daybreak_blue",
       "since": "2026-11-08",
       "evidence": "claude/models/eval/results/2026-11-17-codex-security-review-setups.md",
-      "note": "Codex security review (mandatory on security triggers, or as an extra review) with the security-review-gate skill via codex exec read-only. 2026-11-08, one run per case: 10/10 on 5 real commits with known vulnerabilities (Astra 7, Sol 6.1 7, Terra high 5, Terra medium 3), the only Codex model to catch the plugin/hook code-execution case. 2026-11-17 re-measure, two runs per case: high + security-review-gate 12/20 (best of four setups), high + revised local-security-review 11/20 with more false positives, xhigh 9/20, Codex Security plugin 5/20; so high stays the default and xhigh is not better on this set. Slow: several minutes per review.",
+      "note": "Codex security review (mandatory on security triggers, or as an extra review) with the security-review-gate skill via codex exec read-only. 2026-11-08, one run per case: 10/10 on 5 real commits with known vulnerabilities (Astra 7, Sol 6.1 7, Terra high 5, Terra medium 3), the only Codex model to catch the plugin/hook code-execution case. 2026-11-17 re-measure, two runs per case: high + security-review-gate 12/20 (best of four setups), high + revised local-security-review 11/20 with more false positives, xhigh 9/20, Codex Security plugin 5/20; so high stays the default and xhigh is not better on this set. Slow: several minutes per review. 2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): combined security score 0.86 at high and 0.95 at xhigh with no refusals; xhigh ahead here, unlike 2026-11-17, but dev split only, so the default stays high until a frozen run.",
       "earlier": "2026-11-07: security role vs gpt-6-astra (high, default): blind rubric 19 vs 20 (behind on accuracy: missed the main file-server bug), ~2.2x time, ~2.4x input tokens; not assigned. Re-evaluate on a new Daybreak version."
     },
     "gpt-6-sol": {
