@@ -10,7 +10,7 @@
   "codex": {
     "gpt-6.3-astra": {
       "status": "candidate",
-      "note": "Seen in the Codex catalog on 2026-12-11 (efforts low…ultra and persistent; cyber program standard only, Daybreak unavailable). Candidate for the frontier role against gpt-6-astra (high, default tier), on the Claude-authored hard frozen code set (hard-code-2026-12-10) together with the workhorse re-measurement. Vendor description is not evidence."
+      "note": "Seen in the Codex catalog on 2026-12-11 (efforts low…ultra and persistent; cyber program standard only, Daybreak unavailable). Candidate for the frontier role against gpt-6-astra (high, default tier), on the Claude-authored hard frozen code set (hard-code-2026-12-10) together with the workhorse re-measurement. Vendor description is not evidence. The catalog also lists a 'persistent' effort (24-hour time budget refreshed every 12 hours, instructed to keep working and take on follow-up work unasked): not to be approved even if the model wins the frontier role, because of quota cost and scope risk in narrow delegation and review work; only by a separate explicit user decision."
     },
     "gpt-6.2-astra": {
       "status": "candidate",
