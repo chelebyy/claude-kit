@@ -1093,12 +1093,17 @@ test('Claude takma adı ve default, ailede süresi dolmuş deneme varken engelle
 test('advisor rolündeki model yalnızca salt okunur danışmada kullanılır', () => {
   const reg = JSON.parse(JSON.stringify(registry));
   reg.codex['gpt-0-adv'] = { status: 'approved', role: 'advisor', efforts: ['high'], serviceTier: 'default', trialUntil: '2999-12-31' };
-  const call = 'codex exec -m gpt-0-adv --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check -';
+  const pre = 'codex exec -m gpt-0-adv --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check';
+  const call = pre + ' -C C:/Users/u/AppData/Local/Temp/claude/s -';
   const req = 'C:/Users/u/AppData/Local/Temp/claude/s/q.txt', out = 'C:/Users/u/AppData/Local/Temp/claude/s/a.md';
   assert.deepStrictEqual(check(bash(`${call} < ${req} > ${out} 2>&1`), reg), []);
   assert.deepStrictEqual(check(ps(`Get-Content -Raw ${req} | ${call} > ${out} 2>&1`), reg), []);
   // MCP'siz zarf olmadan (kullanıcı ayarındaki MCP sunucuları ve execpolicy kuralları yüklenir) engellenir.
   assert.match(check(bash(`codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check - < ${req} > ${out} 2>&1`), reg).join(' '), /advisor role/);
+  // Çalışma klasörü Claude'un geçici klasörü olmalı: proje klasörü (.codex/config.toml), ağ paylaşımı, ../ ya da -C'siz çağrı engellenir.
+  for (const dir of [' -C C:/All_Project/repo', ' -C //attacker/share', ' -C ../../other', ' -C C:/Users/u/AppData/Local/Temp/claude/../x', '']) {
+    assert.match(check(bash(`${pre}${dir} - < ${req} > ${out} 2>&1`), reg).join(' '), /advisor role/, dir || 'no -C');
+  }
   // Model adı çalışırken eklenirse (xargs) ham komut taraması yakalar.
   assert.match(check(bash('printf "%s\\n" "-m gpt-0-adv" | xargs codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -s workspace-write -C ../wt "edit files"'), reg).join(' '), /advisor role/);
   const bad = [

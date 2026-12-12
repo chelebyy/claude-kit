@@ -720,14 +720,15 @@ function securityTemplates(slug, e) {
   ];
 }
 
-// advisor rolündeki modelin tek izinli çağrısı: MCP'siz, salt okunur, cyber programsız danışma; istek ve çıktı
-// Claude'un geçici klasöründe (güvenlik rolündeki kalıbın eşi).
+// advisor rolündeki modelin tek izinli çağrısı: MCP'siz, salt okunur, cyber programsız danışma; çalışma klasörü
+// (-C), istek ve çıktı Claude'un geçici klasöründe: bir projenin .codex/config.toml'u (MCP sunucuları) yüklenmesin,
+// -C ağ paylaşımına ya da ../ ile başka bir klasöre gitmesin (güvenlik rolündeki kalıbın eşi).
 function advisorTemplates(slug, e) {
   const efforts = (Array.isArray(e.efforts) ? e.efforts : []).filter(x => /^[a-z]+$/.test(x));
   if (!efforts.length) return [];
   const tier = /^[a-z]+$/.test(e.serviceTier || '') ? e.serviceTier : 'default';
   const call = `codex exec -m ${reEscape(slug)} ${NO_MCP_RE} -c model_reasoning_effort="(?:${efforts.join('|')})" -c service_tier="${tier}"` +
-    ` -s read-only(?: --skip-git-repo-check)?(?: -C ${TPL_PATH})? -`;
+    ` -s read-only(?: --skip-git-repo-check)? -C ${tplTmp().slice(0, -1)} -`;
   const tmp = tplTmp();
   const req = `${tmp}${TPL_SEG}\\.txt`;
   const out = `${tmp}${TPL_SEG}\\.(?:md|log)`;
@@ -751,7 +752,7 @@ function securityTemplateProblem(registry, command, only, tool) {
     if (psTpl && tool !== 'Bash' && psTpl.test(cmd.replace(/\\/g, '/'))) continue;
     if (advisor) return `model "${slug}" has the advisor role (read-only consultation); it may only be called in exactly this form (one line, literal paths without spaces): ` +
       `codex exec -m ${slug} ${NO_MCP} -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" -c service_tier="${e.serviceTier || 'default'}" ` +
-      '-s read-only [--skip-git-repo-check] [-C <dir>] - < <request-file.txt> > <output-file.md|.log> 2>&1' +
+      '-s read-only [--skip-git-repo-check] -C <Claude temp folder> - < <request-file.txt> > <output-file.md|.log> 2>&1' +
       ' (request and output files under the Claude temp folder; PowerShell: Get-Content -Raw <request-file> | codex exec … - > <output-file> 2>&1). Any command that contains both this name and "codex" must have this form.';
     return `model "${slug}" has the security role; it may only be called in exactly this form (one line, literal paths without spaces): ` +
       `codex exec -m ${slug} --cyber-access-program ${e.cyberAccessProgram} ${NO_MCP} -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" ` +
