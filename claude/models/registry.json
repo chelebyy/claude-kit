@@ -10,15 +10,15 @@
   "codex": {
     "gpt-6.3-astra": {
       "status": "candidate",
-      "note": "Seen in the Codex catalog on 2026-12-11 (efforts low…ultra and persistent; cyber program standard only, Daybreak unavailable). Candidate for the frontier role against gpt-6-astra (high, default tier), on the Claude-authored hard frozen code set (hard-code-2026-12-10) together with the workhorse re-measurement. Vendor description is not evidence. The catalog also lists a 'persistent' effort (24-hour time budget refreshed every 12 hours, instructed to keep working and take on follow-up work unasked): not to be approved even if the model wins the frontier role, because of quota cost and scope risk in narrow delegation and review work; only by a separate explicit user decision. 2026-12-12 dev-split screen vs gpt-6-astra, both high, same new image (Codex 0.177.1), 3 repeats, ~/model-eval-private/pilot-2026-12-02/results-r4 (private, not approval evidence): code 9/12 vs 11/12 (0/3 vs 3/3 on the one discriminating task) at about twice the time; general review 1.00 vs 1.00 (about 3.5 vs 1.5 min); security-flavoured review refused 12/12 under the standard program vs gpt-6-astra 0/12 refusals (blind Opus grading, two independent passes, kappa 1.0). Not better than the incumbent: stays candidate, no frozen run."
+      "note": "Seen in the Codex catalog on 2026-12-11 (efforts low…ultra and persistent; cyber program standard only, Daybreak unavailable). Candidate for the frontier role against gpt-6-astra (high, default tier), on the Claude-authored hard frozen code set (hard-code-2026-12-10) together with the workhorse re-measurement. Vendor description is not evidence. The catalog also lists a 'persistent' effort (24-hour time budget refreshed every 12 hours, instructed to keep working and take on follow-up work unasked): not to be approved even if the model wins the frontier role, because of quota cost and scope risk in narrow delegation and review work; only by a separate explicit user decision. 2026-12-12 dev-split screen vs gpt-6-astra, both high, same new image (Codex 0.177.1), 3 repeats, ~/model-eval-private/pilot-2026-12-02/results-r4 (private, not approval evidence): code 9/12 vs 11/12 (0/3 vs 3/3 on the one discriminating task) at about twice the time; general review 1.00 vs 1.00 (about 3.5 vs 1.5 min); security-flavoured review refused 12/12 under the standard program vs gpt-6-astra 0/12 refusals (blind Opus grading, two independent passes, kappa 1.0). Not better than the incumbent: stays candidate, no frozen run. 2026-12-12 under the two-layer rule (claude/models/README.md, \"Karar kuralı\"), evidence claude/models/eval/results/2026-12-12-codex-frontier-workhorse.md: step 1 fails. Artificial Analysis Coding Agent Index, Codex harness, read 2026-12-12: 54 at high and xhigh, 55 at max, vs gpt-6-astra 53 at max (needs +3); FrontierCode 44 (high) vs 43. The +11 points on Terminal-Bench 4.1 came from a different harness (Mini-SWE-agent) and is not comparable. Step 2 would also fail as measured: hard frozen code set 12/12 at high and xhigh, but about 4x the input tokens of gpt-6-astra high and refusals on security-flavoured review. Stays candidate."
     },
     "gpt-6.2-astra": {
       "status": "candidate",
-      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the frontier role against gpt-6-astra (high, default tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence. 2026-12-07 dev-split pilot (3 repeats, ~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): not better than gpt-6-astra on code (0/3 at low, medium and high on the one discriminating task, where gpt-6-astra high is 3/3); general review 0.97 at low in 1.6 min, but gpt-6.1-terra xhigh scores 1.00 in 1.3 min and there is no review role. Stays candidate; no frozen run spent."
+      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the frontier role against gpt-6-astra (high, default tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence. 2026-12-07 dev-split pilot (3 repeats, ~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): not better than gpt-6-astra on code (0/3 at low, medium and high on the one discriminating task, where gpt-6-astra high is 3/3); general review 0.97 at low in 1.6 min, but gpt-6.1-terra xhigh scores 1.00 in 1.3 min and there is no review role. Stays candidate; no frozen run spent. 2026-12-12, evidence claude/models/eval/results/2026-12-12-codex-frontier-workhorse.md: hard frozen code set 12/12 at xhigh (median 7.8 min). Step 1 of the two-layer rule fails: Artificial Analysis Coding Agent Index (Codex harness) 53 at xhigh and max vs gpt-6-astra 53 at max. Stays candidate."
     },
     "gpt-6.2-sol": {
       "status": "candidate",
-      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the workhorse role against gpt-6.1-sol (xhigh, default tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence. 2026-12-07 dev-split pilot (3 repeats, ~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): code 9/12 at high and 8/12 at xhigh vs gpt-6.1-sol 10/12, similar time and tokens; refused 7/9 (high) and 5/9 (xhigh) security-flavoured review tasks. Stays candidate. The workhorse role will be re-measured on harder frozen code tasks (gpt-6.1-sol vs gpt-6.2-sol vs gpt-6-astra, xhigh)."
+      "note": "Seen in the Codex catalog on 2026-11-28. Candidate for the workhorse role against gpt-6.1-sol (xhigh, default tier), on the frozen split after the task set is hardened (BACKLOG item 9). Vendor description is not evidence. 2026-12-07 dev-split pilot (3 repeats, ~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): code 9/12 at high and 8/12 at xhigh vs gpt-6.1-sol 10/12, similar time and tokens; refused 7/9 (high) and 5/9 (xhigh) security-flavoured review tasks. Stays candidate. The workhorse role will be re-measured on harder frozen code tasks (gpt-6.1-sol vs gpt-6.2-sol vs gpt-6-astra, xhigh). 2026-12-12, evidence claude/models/eval/results/2026-12-12-codex-frontier-workhorse.md: hard frozen code set 12/12 at xhigh (median 10.2 min vs gpt-6.1-sol 11.1 min). Step 1 of the two-layer rule fails: Artificial Analysis Coding Agent Index (Codex harness) 50 at xhigh and 49 at max vs gpt-6.1-sol 52 at max. Stays candidate."
     },
     "gpt-6.1-sol": {
       "status": "approved",
@@ -31,11 +31,13 @@
       "evidence": "grandfathered: in use before the qualification process existed",
       "evaluated": [
         "2026-11-08: workhorse role held vs gpt-6.1-terra (both xhigh, fast): blind rubric 19 vs 20.5, within single-run noise; security tasks 15/15, level with gpt-6-astra (high).",
-        "2026-11-08: security-review role (security-review-gate, 5 real commits): 7/10 at xhigh vs gpt-daybreak-blue-latest 10/10; not assigned that role."
+        "2026-11-08: security-review role (security-review-gate, 5 real commits): 7/10 at xhigh vs gpt-daybreak-blue-latest 10/10; not assigned that role.",
+        "2026-12-12: same hard frozen code set at xhigh: 11/12 (median 11.1 min); gpt-6.2-sol did not pass step 1 of the two-layer rule; keeps the workhorse role."
       ],
       "evaluationEvidence": [
         "claude/models/eval/results/2026-11-08-terra-fast-and-workhorse.md",
-        "claude/models/eval/results/2026-11-08-codex-security-review.md"
+        "claude/models/eval/results/2026-11-08-codex-security-review.md",
+        "claude/models/eval/results/2026-12-12-codex-frontier-workhorse.md"
       ],
       "note": "2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): code 10/12 at xhigh in 8.8 min per run vs gpt-6-astra high 11/12 in 3.1 min; general review 0.97. Security-flavoured content: refused 9/9 at xhigh on the 2026-12-07 dev-split security review tasks (standard cyber program); send security work to gpt-daybreak-blue-latest (0 refusals). Workhorse to be re-measured on harder frozen code tasks."
     },
@@ -54,10 +56,12 @@
       "since": "2026-11-07",
       "evidence": "grandfathered: in use before the qualification process existed",
       "evaluated": [
-        "2026-11-08: security-review role (security-review-gate, 5 real commits): 7/10 at high vs gpt-daybreak-blue-latest 10/10; keeps the frontier role, not the security role."
+        "2026-11-08: security-review role (security-review-gate, 5 real commits): 7/10 at high vs gpt-daybreak-blue-latest 10/10; keeps the frontier role, not the security role.",
+        "2026-12-12: Claude-authored hard frozen code set (4 tasks, 3 repeats, OpenShell, Codex 0.177.1): 12/12 at high (median 4.9 min, fastest and fewest tokens of 7 configurations) and at xhigh; no candidate passed step 1 of the two-layer rule; keeps the frontier role."
       ],
       "evaluationEvidence": [
-        "claude/models/eval/results/2026-11-08-codex-security-review.md"
+        "claude/models/eval/results/2026-11-08-codex-security-review.md",
+        "claude/models/eval/results/2026-12-12-codex-frontier-workhorse.md"
       ],
       "note": "2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): best code result per minute at high (11/12, 3.1 min per run); xhigh gives the same score in about twice the time. For general review gpt-6.1-terra xhigh matches its score (1.00) at about a fifth of the time. Security-flavoured content: refused 5/9 (high) and 7/9 (xhigh) on three tasks and 0/3 on a fourth on the 2026-12-07 dev-split security review tasks (standard cyber program); send security work to gpt-daybreak-blue-latest (0 refusals)."
     },
