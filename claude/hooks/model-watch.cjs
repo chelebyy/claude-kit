@@ -50,6 +50,51 @@ function loadCatalog() {
   try { return JSON.parse(r.stdout); } catch { return null; }
 }
 
+// Denemedeki onay: trialUntil (YYYY-MM-DD, UTC, o gün dahil). model-guard.cjs'deki trialActive ile aynı kural:
+// biçimi bozuk ya da geçersiz tarih onayı kaldırır.
+const TRIAL_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 24 * 60 * 60 * 1000;
+function trialEnd(e) {
+  const t = e.trialUntil;
+  if (typeof t !== 'string' || !TRIAL_RE.test(t)) return null;
+  const end = Date.parse(t + 'T23:59:59.999Z');
+  if (!Number.isFinite(end) || new Date(end).toISOString().slice(0, 10) !== t) return null;
+  return end;
+}
+function trialActive(e, now = Date.now()) {
+  if (!Object.prototype.hasOwnProperty.call(e, 'trialUntil')) return true;
+  const end = trialEnd(e);
+  return end !== null && now <= end;
+}
+
+// Onaylı ve trialUntil taşıyan kayıtlar: bitmiş ya da bozuk deneme uyarı, iki gün içinde bitecek deneme
+// hatırlatma, süren deneme bağlam satırı üretir.
+function trialLines(registry, now) {
+  const context = [];
+  const notices = [];
+  for (const family of ['codex', 'claude']) {
+    const list = (registry && typeof registry[family] === 'object' && registry[family]) || {};
+    for (const [slug, e] of Object.entries(list)) {
+      if (!SLUG_RE.test(slug) || !e || e.status !== 'approved' || !Object.prototype.hasOwnProperty.call(e, 'trialUntil')) continue;
+      const role = typeof e.role === 'string' && /^[A-Za-z0-9 ()-]{1,60}$/.test(e.role) ? e.role : 'its';
+      const end = trialEnd(e);
+      if (end === null || now > end) {
+        const when = end === null ? 'has a malformed trialUntil' : `ended on ${e.trialUntil}`;
+        notices.push(`model-watch: ${slug} denemesi bitti ya da tarihi bozuk; model-guard bu modeli artık engelliyor. Kalıcı kararı ver.`);
+        context.push(`The trial of ${slug} in the ${role} role ${when}; model-guard now treats it as unapproved. Tell the user and make the final decision (${NOTE}).`);
+        continue;
+      }
+      if (end - now <= 2 * DAY_MS) notices.push(`model-watch: ${slug} denemesi ${e.trialUntil} günü bitiyor; kalıcı kararı hazırla.`);
+      if (e.role === 'security') {
+        context.push(`Shadow trial: ${slug} runs only as an extra security review beside the security model that has no trial, until ${e.trialUntil}; the mandatory security review stays with that model.`);
+      } else {
+        context.push(`Trial: ${slug} takes the work of the ${role} role until ${e.trialUntil}; the other approved model with that role is the fallback.`);
+      }
+    }
+  }
+  return { context, notices };
+}
+
 // Saf karşılaştırma: test edilebilsin diye G/Ç'den ayrı.
 function compare(registry, catalog) {
   const known = (registry && typeof registry.codex === 'object' && registry.codex) || {};
@@ -70,21 +115,24 @@ function compare(registry, catalog) {
   return result;
 }
 
-function approvedClaude(registry) {
+function approvedClaude(registry, now = Date.now()) {
   const c = (registry && typeof registry.claude === 'object' && registry.claude) || {};
-  return Object.entries(c).filter(([id, e]) => SLUG_RE.test(id) && e && e.status === 'approved').map(([id]) => id);
+  return Object.entries(c).filter(([id, e]) => SLUG_RE.test(id) && e && e.status === 'approved' && trialActive(e, now)).map(([id]) => id);
 }
 
-function buildOutput(registry, diff) {
+function buildOutput(registry, diff, now = Date.now()) {
   const context = [];
   const notices = [];
   if (!registry) {
     notices.push(`model-watch: model kaydı okunamadı (${registryPath()}); yeni modeller denetlenemiyor.`);
     context.push('Model registry could not be read, so no model has a vetted role this session. Tell the user and use only the models named in the rules.');
   } else {
-    const ids = approvedClaude(registry);
+    const ids = approvedClaude(registry, now);
     context.push(`Model registry: approved Claude model IDs are ${ids.join(', ') || '(none)'}. ` +
       'If your environment names a Claude model ID that is not in this list, tell the user in your first reply that it is unevaluated and must not get a role until it passes our evaluation (' + NOTE + ').');
+    const trials = trialLines(registry, now);
+    context.push(...trials.context);
+    notices.push(...trials.notices);
   }
   if (diff) {
     for (const u of diff.unknown) {
@@ -112,5 +160,5 @@ function main() {
 if (require.main === module) {
   try { main(); } catch { /* hook asla oturumu bozmamalı */ }
 } else {
-  module.exports = { compare, cleanDescription, approvedClaude, buildOutput };
+  module.exports = { compare, cleanDescription, approvedClaude, buildOutput, trialActive };
 }

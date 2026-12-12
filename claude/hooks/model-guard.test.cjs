@@ -1031,3 +1031,96 @@ test('heredoc/here-string önündeki sayı ve {ad} öneki ayırt edilemediği i�
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - <<<hello'));
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 2>err'));
 });
+
+test('denemedeki onay trialUntil gününün sonunda biter; bozuk tarih onayı kaldırır', () => {
+  const { trialActive } = require('./model-guard.cjs');
+  const reg = JSON.parse(JSON.stringify(registry));
+  const base = { status: 'approved', role: 'frontier', efforts: ['high'], serviceTier: 'default' };
+  reg.codex['gpt-0-trial'] = { ...base, trialUntil: '2999-12-31' };
+  reg.codex['gpt-0-expired'] = { ...base, trialUntil: '2000-01-01' };
+  reg.codex['gpt-0-badtrial'] = { ...base, trialUntil: 'soon' };
+  reg.codex['gpt-0-feb31'] = { ...base, trialUntil: '2026-02-31' };
+  reg.codex['gpt-0-numtrial'] = { ...base, trialUntil: 20261219 };
+  const cmd = s => bash(`codex exec -m ${s} -c model_reasoning_effort="high" -c service_tier="default" -s read-only -`);
+  assert.deepStrictEqual(check(cmd('gpt-0-trial'), reg), []);
+  for (const s of ['gpt-0-expired', 'gpt-0-badtrial', 'gpt-0-feb31', 'gpt-0-numtrial']) {
+    assert.match(check(cmd(s), reg).join(' '), /not approved/, s);
+  }
+  const e = { status: 'approved', trialUntil: '2026-12-19' };
+  assert.strictEqual(trialActive(e, Date.parse('2026-12-19T23:59:59.999Z')), true);
+  assert.strictEqual(trialActive(e, Date.parse('2026-12-20T00:00:00.000Z')), false);
+  assert.strictEqual(trialActive({ status: 'approved' }), true);
+});
+
+test('Claude modelinin denemesi bitince Agent çağrısı engellenir', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  reg.claude['claude-zz-9-9'] = { status: 'approved', role: 'reviewer', trialUntil: '2000-01-01' };
+  reg.claude['claude-zz-9-8'] = { status: 'approved', role: 'reviewer', trialUntil: '2999-12-31' };
+  const call = model => agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model });
+  assert.ok(check(call('claude-zz-9-9'), reg).length > 0, 'süresi dolan deneme engellenmeliydi');
+  assert.deepStrictEqual(check(call('claude-zz-9-8'), reg), []);
+});
+
+test('güvenlik rolündeki modelin kısıtları deneme sürerken de bittikten sonra da kalır', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  const sec = { status: 'approved', role: 'security', efforts: ['high'], serviceTier: 'default', cyberAccessProgram: 'daybreak_blue' };
+  reg.codex['gpt-0-sectrial'] = { ...sec, trialUntil: '2999-12-31' };
+  reg.codex['gpt-0-secdone'] = { ...sec, trialUntil: '2000-01-01' };
+  for (const s of ['gpt-0-sectrial', 'gpt-0-secdone']) {
+    const issues = check(bash(`codex exec -m ${s} -c model_reasoning_effort="high" -c service_tier="default" -s workspace-write -C ../wt -`), reg);
+    assert.ok(issues.length > 0, s + ' engellenmeliydi');
+  }
+  assert.match(check(bash('codex exec -m gpt-0-sectrial -c model_reasoning_effort="high" -c service_tier="default" -s workspace-write -C ../wt -'), reg).join(' '), /security role/);
+});
+
+test('Claude takma adı ve default, ailede süresi dolmuş deneme varken engellenir', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  const call = model => agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model });
+  for (const fam of ['fable', 'opus', 'sonnet', 'haiku']) {
+    const r = JSON.parse(JSON.stringify(reg));
+    r.claude[`claude-${fam}-9-9`] = { status: 'approved', role: 'reviewer', trialUntil: '2000-01-01' };
+    assert.ok(check(call(fam), r).length > 0, fam + ' takma adı engellenmeliydi');
+    assert.ok(check(call('default'), r).length > 0, 'default engellenmeliydi (' + fam + ')');
+    if (fam === 'opus' || fam === 'sonnet') assert.ok(check(call('opusplan'), r).length > 0, 'opusplan engellenmeliydi (' + fam + ')');
+    r.claude[`claude-${fam}-9-9`].trialUntil = '2999-12-31';
+    assert.deepStrictEqual(check(call(fam), r), [], fam + ' süren denemeyle geçmeli');
+  }
+  const bad = JSON.parse(JSON.stringify(reg));
+  bad.claude['claude-fable-9-9'] = { status: 'approved', role: 'reviewer', trialUntil: 'later' };
+  assert.ok(check(call('fable'), bad).length > 0, 'bozuk tarih takma adı da engellemeli');
+});
+
+test('advisor rolündeki model yalnızca salt okunur danışmada kullanılır', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  reg.codex['gpt-0-adv'] = { status: 'approved', role: 'advisor', efforts: ['high'], serviceTier: 'default', trialUntil: '2999-12-31' };
+  const pre = 'codex exec -m gpt-0-adv --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check';
+  const call = pre + ' -C C:/Users/u/AppData/Local/Temp/claude/s -';
+  const req = 'C:/Users/u/AppData/Local/Temp/claude/s/q.txt', out = 'C:/Users/u/AppData/Local/Temp/claude/s/a.md';
+  assert.deepStrictEqual(check(bash(`${call} < ${req} > ${out} 2>&1`), reg), []);
+  assert.deepStrictEqual(check(ps(`Get-Content -Raw ${req} | ${call} > ${out} 2>&1`), reg), []);
+  // MCP'siz zarf olmadan (kullanıcı ayarındaki MCP sunucuları ve execpolicy kuralları yüklenir) engellenir.
+  assert.match(check(bash(`codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check - < ${req} > ${out} 2>&1`), reg).join(' '), /advisor role/);
+  // Çalışma klasörü Claude'un geçici klasörü olmalı: proje klasörü (.codex/config.toml), ağ paylaşımı, ../ ya da -C'siz çağrı engellenir.
+  for (const dir of [' -C C:/All_Project/repo', ' -C //attacker/share', ' -C ../../other', ' -C C:/Users/u/AppData/Local/Temp/claude/../x', '']) {
+    assert.match(check(bash(`${pre}${dir} - < ${req} > ${out} 2>&1`), reg).join(' '), /advisor role/, dir || 'no -C');
+  }
+  // Kullanıcı adı yerine '..' (C:/Users/../AppData/…) geçici klasör kökü sayılmaz.
+  const dotdot = 'C:/Users/../AppData/Local/Temp/claude/s';
+  assert.match(check(bash(`${pre} -C ${dotdot} - < ${dotdot}/q.txt > ${dotdot}/a.md 2>&1`), reg).join(' '), /advisor role/);
+  const secReg = JSON.parse(JSON.stringify(registry));
+  const secCall = 'codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt -';
+  assert.deepStrictEqual(check(bash(`${secCall} < ${req} > ${out} 2>&1`), secReg), []);
+  assert.match(check(bash(`${secCall} < ${dotdot}/q.txt > ${dotdot}/a.md 2>&1`), secReg).join(' '), /security role/);
+  // Model adı çalışırken eklenirse (xargs) ham komut taraması yakalar.
+  assert.match(check(bash('printf "%s\\n" "-m gpt-0-adv" | xargs codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -s workspace-write -C ../wt "edit files"'), reg).join(' '), /advisor role/);
+  const bad = [
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s workspace-write -C ../wt -'),
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -'),
+    bash('codex exec -m gpt-0-adv --cyber-access-program standard -c model_reasoning_effort="high" -c service_tier="default" -s read-only -'),
+    bash('codex review --uncommitted -c review_model="gpt-0-adv" -c model_reasoning_effort="high" -c service_tier="default" -c sandbox_mode="read-only"'),
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s read-only "explain this"'),
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s read-only --full-auto -'),
+    agent({ subagent_type: 'codex:codex-rescue', prompt: '--model gpt-0-adv --effort high\nFix it.' }),
+  ];
+  for (const input of bad) assert.match(check(input, reg).join(' '), /advisor role/, JSON.stringify(input).slice(0, 120));
+});

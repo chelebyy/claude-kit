@@ -505,20 +505,42 @@ function stripSuffix(value) {
   return j >= 0 ? value.slice(0, j) : value;
 }
 
+// Denemedeki onay (claude/models/README.md, "Karar kuralı" 3. adım): kayıtta trialUntil (YYYY-MM-DD,
+// UTC, o gün dahil) varsa onay o günün sonunda biter. Biçimi bozuk ya da geçersiz bir tarih onayı
+// kaldırır (fail-closed). Yalnızca onayı daraltır: güvenlik rolünün kısıtları süre dolsa da uygulanır.
+const TRIAL_RE = /^\d{4}-\d{2}-\d{2}$/;
+function trialActive(e, now = Date.now()) {
+  if (!Object.prototype.hasOwnProperty.call(e, 'trialUntil')) return true;
+  const t = e.trialUntil;
+  if (typeof t !== 'string' || !TRIAL_RE.test(t)) return false;
+  const end = Date.parse(t + 'T23:59:59.999Z');
+  if (!Number.isFinite(end) || new Date(end).toISOString().slice(0, 10) !== t) return false;
+  return now <= end;
+}
+
+function activeApproved(e) {
+  return !!(e && e.status === 'approved' && trialActive(e));
+}
+
 function approvedCodex(registry, slug) {
   const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, slug) && registry.codex[slug];
-  return !!(e && e.status === 'approved');
+  return activeApproved(e);
 }
 
 function approvedClaude(registry, value) {
   const claude = (registry && registry.claude) || {};
   const id = stripSuffix(value); // claude-opus-5-5[1m] → claude-opus-5-5
-  const family = f => Object.entries(claude).some(([k, e]) => e && e.status === 'approved' && k.includes(`-${f}-`));
+  // Takma ad (fable, opus, …) ve default kayıtta hangi sürüme çözüldüğünü söylemez: denetlenen ailede
+  // süresi dolmuş ya da tarihi bozuk bir deneme varsa takma ad da engellenir (fail-closed), yoksa
+  // süresi dolan bir aday takma adla çağrılmaya devam ederdi.
+  const endedTrial = inFamily => Object.entries(claude).some(([k, e]) => inFamily(k) && e && e.status === 'approved' &&
+    Object.prototype.hasOwnProperty.call(e, 'trialUntil') && !trialActive(e));
+  const family = f => !endedTrial(k => k.includes(`-${f}-`)) && Object.entries(claude).some(([k, e]) => activeApproved(e) && k.includes(`-${f}-`));
   if (CLAUDE_ALIASES.has(id)) return family(id);
   if (id === 'opusplan') return family('opus') && family('sonnet'); // planlamada Opus, uygulamada Sonnet
-  if (id === 'default') return true; // hesabın varsayılanı; ana oturum modeliyle aynı kural
+  if (id === 'default') return !endedTrial(() => true); // hesabın varsayılanı; ana oturum modeliyle aynı kural
   const e = Object.prototype.hasOwnProperty.call(claude, id) && claude[id];
-  return !!(e && e.status === 'approved');
+  return activeApproved(e);
 }
 
 // Bir model değerini denetler; sorun varsa nedenini döndürür.
@@ -597,7 +619,8 @@ const EXPANDABLE_RE = /[$`{}*?[\]%!]|^@/; // % ve !: cmd değişkenleri (%F%, !F
 // Çağrı argümanlarında sözleşmeye aykırı ilk şeyi döndürür; uygunsa null. Alt komuttan sonra
 // konumsal argüman olarak yalnızca '-' (istem stdin'den) kabul edilir: fork/resume, istem metni
 // ve genişletilebilir sözcükler böylece tek kuralla kapanır.
-function securityArgsProblem(args, program) {
+// requireProgram: güvenlik rolü kayıttaki cyber programını ister; advisor rolü hiçbir cyber programına izin vermez.
+function restrictedArgsProblem(args, program, requireProgram) {
   const sandboxes = [];
   const programs = [];
   let sawSub = false;
@@ -640,9 +663,16 @@ function securityArgsProblem(args, program) {
   }
   if (stdin !== 1) return 'give the request on stdin with exactly one -';
   if (sandboxes.length === 0 || sandboxes.some(v => v !== 'read-only')) return 'sandbox must be given as read-only';
-  if (!program || programs.length !== 1 || programs[0] !== program) return 'wrong or missing cyber program';
+  if (requireProgram) {
+    if (!program || programs.length !== 1 || programs[0] !== program) return 'wrong or missing cyber program';
+  } else if (programs.length) {
+    return 'a cyber program is not allowed';
+  }
   return null;
 }
+const securityArgsProblem = (args, program) => restrictedArgsProblem(args, program, true);
+// advisor rolündeki modelin çağrısı: salt okunur danışma (codex exec, -s read-only, istek stdin'den, cyber programı yok).
+const advisorArgsProblem = args => restrictedArgsProblem(args, null, false);
 
 // security rolündeki modelin tek izinli çağrısı: ham komut metni bu kalıba harfiyen uymalıdır (lexer'a
 // dayanmaz; kabuk sözdizimi ne kadar karmaşık olursa olsun kalıp dışı her şey reddedilir). Yollar boşluk,
@@ -654,7 +684,7 @@ const TPL_SEG = String.raw`[A-Za-z0-9_-][A-Za-z0-9_.-]*`;
 // Ortamdan gelen kök yalnızca güvenli karakterlerden oluşuyorsa eklenir (komut bu değişkenleri değiştiremez:
 // hook Claude Code'un ortamıyla çalışır).
 function tmpRoots() {
-  const roots = [String.raw`(?:[A-Za-z]:|/[a-z])/Users/[A-Za-z0-9_.-]+/AppData/Local/Temp`, '/tmp'];
+  const roots = [String.raw`(?:[A-Za-z]:|/[a-z])/Users/[A-Za-z0-9_-][A-Za-z0-9_.-]*/AppData/Local/Temp`, '/tmp'];
   for (const v of [process.env.CLAUDE_CODE_TMPDIR, process.env.TEMP, process.env.TMP]) {
     const r = String(v || '').replace(/\\/g, '/').replace(/\/+$/, '');
     if (/^(?:[A-Za-z]:|\/)[A-Za-z0-9_./-]*$/.test(r) && !r.split('/').includes('..')) roots.push(r.replace(/[.]/g, '\\.'));
@@ -690,17 +720,40 @@ function securityTemplates(slug, e) {
   ];
 }
 
-// Ham komutta security rolündeki bir modelin adı geçiyorsa kalıba uymayan komut reddedilir.
+// advisor rolündeki modelin tek izinli çağrısı: MCP'siz, salt okunur, cyber programsız danışma; çalışma klasörü
+// (-C), istek ve çıktı Claude'un geçici klasöründe: bir projenin .codex/config.toml'u (MCP sunucuları) yüklenmesin,
+// -C ağ paylaşımına ya da ../ ile başka bir klasöre gitmesin (güvenlik rolündeki kalıbın eşi).
+function advisorTemplates(slug, e) {
+  const efforts = (Array.isArray(e.efforts) ? e.efforts : []).filter(x => /^[a-z]+$/.test(x));
+  if (!efforts.length) return [];
+  const tier = /^[a-z]+$/.test(e.serviceTier || '') ? e.serviceTier : 'default';
+  const call = `codex exec -m ${reEscape(slug)} ${NO_MCP_RE} -c model_reasoning_effort="(?:${efforts.join('|')})" -c service_tier="${tier}"` +
+    ` -s read-only(?: --skip-git-repo-check)? -C ${tplTmp().slice(0, -1)} -`;
+  const tmp = tplTmp();
+  const req = `${tmp}${TPL_SEG}\\.txt`;
+  const out = `${tmp}${TPL_SEG}\\.(?:md|log)`;
+  return [
+    new RegExp(`^${call} < ${req} > ${out} 2>&1$`), // Bash
+    new RegExp(`^Get-Content -Raw ${req} \\| ${call} > ${out} 2>&1$`), // PowerShell
+  ];
+}
+
+// Ham komutta security ya da advisor rolündeki bir modelin adı geçiyorsa kalıba uymayan komut reddedilir.
 function securityTemplateProblem(registry, command, only, tool) {
   const codex = (registry && registry.codex) || {};
-  for (const slug of securitySlugs(registry)) {
+  for (const slug of restrictedSlugs(registry)) {
     // Ad tek başına yetmez: komutta codex de geçmeli (grep, commit mesajı, eval çalıştırıcısı serbest).
     if (only ? slug !== only : !(command.includes(slug) && /c\W*o\W*d\W*e\W*x/i.test(command))) continue;
     const e = codex[slug];
     const cmd = command.trim();
-    const [bashTpl, psTpl] = securityTemplates(slug, e);
+    const advisor = e.role === 'advisor';
+    const [bashTpl, psTpl] = advisor ? advisorTemplates(slug, e) : securityTemplates(slug, e);
     if (bashTpl && tool !== 'PowerShell' && bashTpl.test(cmd)) continue;
     if (psTpl && tool !== 'Bash' && psTpl.test(cmd.replace(/\\/g, '/'))) continue;
+    if (advisor) return `model "${slug}" has the advisor role (read-only consultation); it may only be called in exactly this form (one line, literal paths without spaces): ` +
+      `codex exec -m ${slug} ${NO_MCP} -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" -c service_tier="${e.serviceTier || 'default'}" ` +
+      '-s read-only [--skip-git-repo-check] -C <Claude temp folder> - < <request-file.txt> > <output-file.md|.log> 2>&1' +
+      ' (request and output files under the Claude temp folder; PowerShell: Get-Content -Raw <request-file> | codex exec … - > <output-file> 2>&1). Any command that contains both this name and "codex" must have this form.';
     return `model "${slug}" has the security role; it may only be called in exactly this form (one line, literal paths without spaces): ` +
       `codex exec -m ${slug} --cyber-access-program ${e.cyberAccessProgram} ${NO_MCP} -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" ` +
       `-c service_tier="${e.serviceTier || 'default'}" -s read-only -C <worktree> - < <request-file.txt> > <output-file.md|.log> 2>&1` +
@@ -743,7 +796,33 @@ function securitySlugs(registry) {
   return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && codex[k].role === 'security');
 }
 
+// Çağrı biçimi kalıpla sınırlanan roller: security ve advisor (deneme süresi dolmuş olsa da kısıt kalır).
+function restrictedSlugs(registry) {
+  const codex = (registry && registry.codex) || {};
+  return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && (codex[k].role === 'security' || codex[k].role === 'advisor'));
+}
+
+// advisor rolündeki model yalnızca salt okunur danışma içindir: devir (yazma), inceleme, codex-rescue ve cyber
+// programı (güvenlik incelemesi yedeği) kapalıdır. Deneme süresi dolsa da kısıt kalkmaz (onay zaten kalkar).
+function advisorEntry(registry, value) {
+  const id = stripSuffix(value);
+  const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, id) && registry.codex[id];
+  return e && e.status === 'approved' && e.role === 'advisor' ? { id, e } : null;
+}
+
+function advisorProblem(registry, inv, value) {
+  const a = advisorEntry(registry, value);
+  if (!a) return null;
+  const why = `model "${a.id}" has the advisor role and is approved only for read-only consultation: codex exec -s read-only with the request on stdin and no cyber program`;
+  if (inv === null) return `${why} (codex-rescue writes files by default)`;
+  if (inv.sub === 'review') return `${why} (codex review is a review, not a consultation)`;
+  if (!inv.advCache) inv.advCache = { p: advisorArgsProblem(inv.args) };
+  return inv.advCache.p ? `${why} (${inv.advCache.p})` : null;
+}
+
 function roleProblem(registry, inv, value) {
+  const adv = advisorProblem(registry, inv, value);
+  if (adv) return adv;
   const s = securityEntry(registry, value);
   if (!s) return null;
   const why = `model "${s.id}" has the security role and is approved only for the read-only security review: ` +
@@ -797,7 +876,7 @@ function check(input, registry) {
         if (p) issues.push(p);
         // Ad komutta harfiyen geçmese de (tırnakla bölünmüş: gpt-x-"y"-latest) lexer'ın okuduğu değer
         // security modeliyse ham komut kalıba uymalıdır.
-        const sec = inv.kind === 'codex' && securityEntry(registry, v);
+        const sec = inv.kind === 'codex' && (securityEntry(registry, v) || advisorEntry(registry, v));
         // Kalıp denetimi tüm komutu tarar: aynı slug (son ekli ya da tırnakla bölünmüş yazımları dahil) bir
         // kez denetlenir, yoksa yazım sayısı × komut uzunluğu hook'u zaman aşımına sokar.
         if (sec && !templateChecked.has(sec.id)) { templateChecked.add(sec.id); const tp = securityTemplateProblem(registry, ti.command, sec.id, tool); if (tp) issues.push(tp); }
@@ -808,7 +887,7 @@ function check(input, registry) {
       // Model bayrağı çalışırken oluşsa da (F=-m; codex exec $F <slug>) security rolündeki modelin adı
       // çağrıda geçiyorsa sözleşme denetlenir. Bilinen yanlış alarm: istem metninde bu adı geçen başka çağrı.
       if (inv.kind === 'codex' && inv.args) {
-        for (const slug of securitySlugs(registry)) {
+        for (const slug of restrictedSlugs(registry)) {
           if (inv.models.some(v => stripSuffix(v) === slug)) continue;
           if (!inv.args.some(w => w.includes(slug))) continue;
           const p = roleProblem(registry, inv, slug);
@@ -865,5 +944,5 @@ if (require.main === module) {
     process.stdout.write(JSON.stringify({ systemMessage: `model-guard: denetim yapılamadı (${String(e && e.message).slice(0, 120)}); çağrı engellenmedi.` }));
   }
 } else {
-  module.exports = { check, invocations, lex };
+  module.exports = { check, invocations, lex, trialActive };
 }
