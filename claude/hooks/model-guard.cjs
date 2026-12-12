@@ -720,17 +720,39 @@ function securityTemplates(slug, e) {
   ];
 }
 
-// Ham komutta security rolündeki bir modelin adı geçiyorsa kalıba uymayan komut reddedilir.
+// advisor rolündeki modelin tek izinli çağrısı: MCP'siz, salt okunur, cyber programsız danışma; istek ve çıktı
+// Claude'un geçici klasöründe (güvenlik rolündeki kalıbın eşi).
+function advisorTemplates(slug, e) {
+  const efforts = (Array.isArray(e.efforts) ? e.efforts : []).filter(x => /^[a-z]+$/.test(x));
+  if (!efforts.length) return [];
+  const tier = /^[a-z]+$/.test(e.serviceTier || '') ? e.serviceTier : 'default';
+  const call = `codex exec -m ${reEscape(slug)} ${NO_MCP_RE} -c model_reasoning_effort="(?:${efforts.join('|')})" -c service_tier="${tier}"` +
+    ` -s read-only(?: --skip-git-repo-check)?(?: -C ${TPL_PATH})? -`;
+  const tmp = tplTmp();
+  const req = `${tmp}${TPL_SEG}\\.txt`;
+  const out = `${tmp}${TPL_SEG}\\.(?:md|log)`;
+  return [
+    new RegExp(`^${call} < ${req} > ${out} 2>&1$`), // Bash
+    new RegExp(`^Get-Content -Raw ${req} \\| ${call} > ${out} 2>&1$`), // PowerShell
+  ];
+}
+
+// Ham komutta security ya da advisor rolündeki bir modelin adı geçiyorsa kalıba uymayan komut reddedilir.
 function securityTemplateProblem(registry, command, only, tool) {
   const codex = (registry && registry.codex) || {};
-  for (const slug of securitySlugs(registry)) {
+  for (const slug of restrictedSlugs(registry)) {
     // Ad tek başına yetmez: komutta codex de geçmeli (grep, commit mesajı, eval çalıştırıcısı serbest).
     if (only ? slug !== only : !(command.includes(slug) && /c\W*o\W*d\W*e\W*x/i.test(command))) continue;
     const e = codex[slug];
     const cmd = command.trim();
-    const [bashTpl, psTpl] = securityTemplates(slug, e);
+    const advisor = e.role === 'advisor';
+    const [bashTpl, psTpl] = advisor ? advisorTemplates(slug, e) : securityTemplates(slug, e);
     if (bashTpl && tool !== 'PowerShell' && bashTpl.test(cmd)) continue;
     if (psTpl && tool !== 'Bash' && psTpl.test(cmd.replace(/\\/g, '/'))) continue;
+    if (advisor) return `model "${slug}" has the advisor role (read-only consultation); it may only be called in exactly this form (one line, literal paths without spaces): ` +
+      `codex exec -m ${slug} ${NO_MCP} -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" -c service_tier="${e.serviceTier || 'default'}" ` +
+      '-s read-only [--skip-git-repo-check] [-C <dir>] - < <request-file.txt> > <output-file.md|.log> 2>&1' +
+      ' (request and output files under the Claude temp folder; PowerShell: Get-Content -Raw <request-file> | codex exec … - > <output-file> 2>&1). Any command that contains both this name and "codex" must have this form.';
     return `model "${slug}" has the security role; it may only be called in exactly this form (one line, literal paths without spaces): ` +
       `codex exec -m ${slug} --cyber-access-program ${e.cyberAccessProgram} ${NO_MCP} -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" ` +
       `-c service_tier="${e.serviceTier || 'default'}" -s read-only -C <worktree> - < <request-file.txt> > <output-file.md|.log> 2>&1` +
@@ -771,6 +793,12 @@ function helpOnly(args) {
 function securitySlugs(registry) {
   const codex = (registry && registry.codex) || {};
   return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && codex[k].role === 'security');
+}
+
+// Çağrı biçimi kalıpla sınırlanan roller: security ve advisor (deneme süresi dolmuş olsa da kısıt kalır).
+function restrictedSlugs(registry) {
+  const codex = (registry && registry.codex) || {};
+  return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && (codex[k].role === 'security' || codex[k].role === 'advisor'));
 }
 
 // advisor rolündeki model yalnızca salt okunur danışma içindir: devir (yazma), inceleme, codex-rescue ve cyber
@@ -847,7 +875,7 @@ function check(input, registry) {
         if (p) issues.push(p);
         // Ad komutta harfiyen geçmese de (tırnakla bölünmüş: gpt-x-"y"-latest) lexer'ın okuduğu değer
         // security modeliyse ham komut kalıba uymalıdır.
-        const sec = inv.kind === 'codex' && securityEntry(registry, v);
+        const sec = inv.kind === 'codex' && (securityEntry(registry, v) || advisorEntry(registry, v));
         // Kalıp denetimi tüm komutu tarar: aynı slug (son ekli ya da tırnakla bölünmüş yazımları dahil) bir
         // kez denetlenir, yoksa yazım sayısı × komut uzunluğu hook'u zaman aşımına sokar.
         if (sec && !templateChecked.has(sec.id)) { templateChecked.add(sec.id); const tp = securityTemplateProblem(registry, ti.command, sec.id, tool); if (tp) issues.push(tp); }
@@ -858,7 +886,7 @@ function check(input, registry) {
       // Model bayrağı çalışırken oluşsa da (F=-m; codex exec $F <slug>) security rolündeki modelin adı
       // çağrıda geçiyorsa sözleşme denetlenir. Bilinen yanlış alarm: istem metninde bu adı geçen başka çağrı.
       if (inv.kind === 'codex' && inv.args) {
-        for (const slug of securitySlugs(registry)) {
+        for (const slug of restrictedSlugs(registry)) {
           if (inv.models.some(v => stripSuffix(v) === slug)) continue;
           if (!inv.args.some(w => w.includes(slug))) continue;
           const p = roleProblem(registry, inv, slug);
