@@ -32,8 +32,8 @@ The model registry at `~/.claude/models/registry.json` (shared with Claude Code;
 
 ## Advisor models (Astra and Fable)
 
-Two advisor models are available: Astra (Codex's frontier model) and Fable (Claude's Fable model). Use the version the registry approves, never one from memory:
-- Astra: the Codex model with role `frontier` in the registry (currently `gpt-6-astra`). A newer `*-astra` release must be evaluated and approved first.
+Two advisor models are available: Astra (Codex's advisor-role model, or its frontier model when no advisor-role model is approved) and Fable (Claude's Fable model). Use the version the registry approves, never one from memory:
+- Astra: the Codex model with role `advisor` in the registry; if none is approved (or its trial has ended), the model with role `frontier` (currently `gpt-6-astra`). The advisor-role model is only for read-only consultation, not delegated work, review, grading or subagents; if it refuses a question, ask the frontier model. Use an effort from the model's registry `efforts` list. A newer `*-astra` release must be evaluated and approved first.
 - Fable: the `fable` alias in the Claude Code CLI. The alias moves to a new Fable on its own. This is the one deliberate exception to the registry rule, because the alias cannot be held back: if the resolved model ID is not approved in the registry's `claude` section, you may still consult it, but tell the user before relying on its advice that it is an unevaluated Fable.
 
 Consult an advisor for hard design or architecture decisions, an unclear root cause, a choice between plausible approaches, before risky or hard-to-reverse steps, or when stuck. Do not consult for simple bounded work. You decide which advisor to use, whether to ask both independently for a second opinion, and the reasoning effort for each question; use the lowest effort that suffices.

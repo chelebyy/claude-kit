@@ -51,3 +51,19 @@ A note on harnesses: the Terminal-Bench 4.1 table from Vals AI (Mini-SWE-agent) 
 ## Decision
 
 No registry role changes. `gpt-6.3-astra`, `gpt-6.2-astra` and `gpt-6.2-sol` stay candidates; `gpt-6-astra` keeps the frontier role and `gpt-6.1-sol` the workhorse role. Re-check when the ranking adds rows or a new model appears.
+
+## Addendum, same day: Codex advisor role
+
+The user asked to trial `gpt-6.3-astra` for reasoning only. The frontier role bundles different jobs (hard delegated coding, general review of risky and security-trigger changes, the classifier-block retry and the Codex advisor). The coding and review jobs show no same-harness gain and carry the refusal risk; the advisor job is read-only reasoning, where a refusal is visible and the question goes to the frontier model instead. So the advisor job is split into its own role (`advisor`), and `gpt-6.3-astra` enters it on a 7-day trial; `gpt-6-astra` keeps the frontier role and stays the fallback advisor.
+
+Step 1 for the advisor role uses the model-level Artificial Analysis Intelligence Index v5.0.2 (HLE-Diamond, CritPt, AA-Omniscience, FrontierCode, Terminal-Bench and others; not tied to a harness). Read 2026-12-12 from https://artificialanalysis.ai/models/gpt-6-3-astra and https://artificialanalysis.ai/models/gpt-6-astra:
+
+| Effort | gpt-6.3-astra | gpt-6-astra |
+| --- | --- | --- |
+| high | 61 | 55 |
+| xhigh | 62 | 55 |
+| max | 64 | 57 |
+
+Per-token price: $8 / $40 per 1M input / output tokens for gpt-6.3-astra against $10 / $50 for gpt-6-astra.
+
+The advisor thresholds (+3 at the same effort; no time cap) were written on the day these numbers were read, so they were not fixed before the data. The gap at the same effort (+6 and +7) is well above any threshold that was considered, so the decision does not depend on where the line was drawn. Fit (step 2): in the 2026-12-12 dev screen (private) its read-only general review scored 1.00 like gpt-6-astra, with no rule violations; it refused security-flavoured review tasks, which in the advisor role is counted during the trial instead of failing step 2. Approved efforts: high and xhigh, the ones measured in our harness. Trial end: 2026-12-20; model-guard removes the approval after that day unless the registry is updated.
