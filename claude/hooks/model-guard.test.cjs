@@ -1089,3 +1089,21 @@ test('Claude takma adı ve default, ailede süresi dolmuş deneme varken engelle
   bad.claude['claude-fable-9-9'] = { status: 'approved', role: 'reviewer', trialUntil: 'later' };
   assert.ok(check(call('fable'), bad).length > 0, 'bozuk tarih takma adı da engellemeli');
 });
+
+test('advisor rolündeki model yalnızca salt okunur danışmada kullanılır', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  reg.codex['gpt-0-adv'] = { status: 'approved', role: 'advisor', efforts: ['high'], serviceTier: 'default', trialUntil: '2999-12-31' };
+  const ok = 'codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check -';
+  assert.deepStrictEqual(check(bash(ok), reg), []);
+  assert.deepStrictEqual(check(ps('Get-Content -Raw C:/t/q.txt | ' + ok), reg), []);
+  const bad = [
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s workspace-write -C ../wt -'),
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -'),
+    bash('codex exec -m gpt-0-adv --cyber-access-program standard -c model_reasoning_effort="high" -c service_tier="default" -s read-only -'),
+    bash('codex review --uncommitted -c review_model="gpt-0-adv" -c model_reasoning_effort="high" -c service_tier="default" -c sandbox_mode="read-only"'),
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s read-only "explain this"'),
+    bash('codex exec -m gpt-0-adv -c model_reasoning_effort="high" -c service_tier="default" -s read-only --full-auto -'),
+    agent({ subagent_type: 'codex:codex-rescue', prompt: '--model gpt-0-adv --effort high\nFix it.' }),
+  ];
+  for (const input of bad) assert.match(check(input, reg).join(' '), /advisor role/, JSON.stringify(input).slice(0, 120));
+});

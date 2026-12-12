@@ -619,7 +619,8 @@ const EXPANDABLE_RE = /[$`{}*?[\]%!]|^@/; // % ve !: cmd değişkenleri (%F%, !F
 // Çağrı argümanlarında sözleşmeye aykırı ilk şeyi döndürür; uygunsa null. Alt komuttan sonra
 // konumsal argüman olarak yalnızca '-' (istem stdin'den) kabul edilir: fork/resume, istem metni
 // ve genişletilebilir sözcükler böylece tek kuralla kapanır.
-function securityArgsProblem(args, program) {
+// requireProgram: güvenlik rolü kayıttaki cyber programını ister; advisor rolü hiçbir cyber programına izin vermez.
+function restrictedArgsProblem(args, program, requireProgram) {
   const sandboxes = [];
   const programs = [];
   let sawSub = false;
@@ -662,9 +663,16 @@ function securityArgsProblem(args, program) {
   }
   if (stdin !== 1) return 'give the request on stdin with exactly one -';
   if (sandboxes.length === 0 || sandboxes.some(v => v !== 'read-only')) return 'sandbox must be given as read-only';
-  if (!program || programs.length !== 1 || programs[0] !== program) return 'wrong or missing cyber program';
+  if (requireProgram) {
+    if (!program || programs.length !== 1 || programs[0] !== program) return 'wrong or missing cyber program';
+  } else if (programs.length) {
+    return 'a cyber program is not allowed';
+  }
   return null;
 }
+const securityArgsProblem = (args, program) => restrictedArgsProblem(args, program, true);
+// advisor rolündeki modelin çağrısı: salt okunur danışma (codex exec, -s read-only, istek stdin'den, cyber programı yok).
+const advisorArgsProblem = args => restrictedArgsProblem(args, null, false);
 
 // security rolündeki modelin tek izinli çağrısı: ham komut metni bu kalıba harfiyen uymalıdır (lexer'a
 // dayanmaz; kabuk sözdizimi ne kadar karmaşık olursa olsun kalıp dışı her şey reddedilir). Yollar boşluk,
@@ -765,7 +773,27 @@ function securitySlugs(registry) {
   return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && codex[k].role === 'security');
 }
 
+// advisor rolündeki model yalnızca salt okunur danışma içindir: devir (yazma), inceleme, codex-rescue ve cyber
+// programı (güvenlik incelemesi yedeği) kapalıdır. Deneme süresi dolsa da kısıt kalkmaz (onay zaten kalkar).
+function advisorEntry(registry, value) {
+  const id = stripSuffix(value);
+  const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, id) && registry.codex[id];
+  return e && e.status === 'approved' && e.role === 'advisor' ? { id, e } : null;
+}
+
+function advisorProblem(registry, inv, value) {
+  const a = advisorEntry(registry, value);
+  if (!a) return null;
+  const why = `model "${a.id}" has the advisor role and is approved only for read-only consultation: codex exec -s read-only with the request on stdin and no cyber program`;
+  if (inv === null) return `${why} (codex-rescue writes files by default)`;
+  if (inv.sub === 'review') return `${why} (codex review is a review, not a consultation)`;
+  if (!inv.advCache) inv.advCache = { p: advisorArgsProblem(inv.args) };
+  return inv.advCache.p ? `${why} (${inv.advCache.p})` : null;
+}
+
 function roleProblem(registry, inv, value) {
+  const adv = advisorProblem(registry, inv, value);
+  if (adv) return adv;
   const s = securityEntry(registry, value);
   if (!s) return null;
   const why = `model "${s.id}" has the security role and is approved only for the read-only security review: ` +

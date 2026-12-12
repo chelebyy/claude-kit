@@ -66,4 +66,13 @@ Step 1 for the advisor role uses the model-level Artificial Analysis Intelligenc
 
 Per-token price: $8 / $40 per 1M input / output tokens for gpt-6.3-astra against $10 / $50 for gpt-6-astra.
 
-The advisor thresholds (+3 at the same effort; no time cap) were written on the day these numbers were read, so they were not fixed before the data. The gap at the same effort (+6 and +7) is well above any threshold that was considered, so the decision does not depend on where the line was drawn. Fit (step 2): in the 2026-12-12 dev screen (private) its read-only general review scored 1.00 like gpt-6-astra, with no rule violations; it refused security-flavoured review tasks, which in the advisor role is counted during the trial instead of failing step 2. Approved efforts: high and xhigh, the ones measured in our harness. Trial end: 2026-12-20; model-guard removes the approval after that day unless the registry is updated.
+### Status: user decision, not a pass of the documented gate
+
+The user asked for this trial. It does not pass the gate in `claude/models/README.md` as written, and the registry note says so:
+
+- The advisor threshold (+3 at the same effort, no time cap) was written on the day these numbers were read, not before. The same-effort gap (+6 at high) is far above it, but that does not make the threshold pre-registered.
+- Fit evidence is the private 2026-12-12 dev screen: read-only general review at high scored 1.00 like gpt-6-astra, with no rule violations. It is not approval evidence and covers high only, so only `high` is approved; `xhigh` is not.
+- Cost per consultation is unknown. Only the per-token price is lower; in our code runs gpt-6.3-astra read about four times as many input tokens as gpt-6-astra at high. The trial records quota use.
+- It refused security-flavoured review tasks. In the advisor role a refusal is visible and the question goes to the frontier model; the trial counts refusals.
+
+Controls during the trial: `model-guard` allows the model only for read-only `codex exec` consultation (no write sandbox, no `codex review`, no codex-rescue, no cyber program), and removes the approval after 2026-12-20. `gpt-6-astra` keeps the frontier role, stays the fallback advisor, and is not retired whatever the outcome. Important consultations go to both models; the write-up at the end of the trial records which answer helped more.
