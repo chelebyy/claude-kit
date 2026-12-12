@@ -18,11 +18,36 @@ const registry = {
 };
 const realRegistry = require(path.join(__dirname, '..', 'models', 'registry.json'));
 
-test('gerçek kayıt: her Codex rolünde tam bir onaylı model var', () => {
+test('gerçek kayıt: her Codex rolünde denemesiz tam bir onaylı model, en fazla bir deneme var', () => {
   const approved = Object.values(realRegistry.codex).filter(e => e.status === 'approved');
-  for (const role of ['workhorse', 'fast', 'frontier']) {
-    assert.strictEqual(approved.filter(e => e.role === role).length, 1, `${role} rolünde tek onaylı model olmalı`);
+  for (const role of ['workhorse', 'fast', 'frontier', 'security']) {
+    const inRole = approved.filter(e => e.role === role);
+    assert.strictEqual(inRole.filter(e => !('trialUntil' in e)).length, 1, `${role} rolünde denemesiz tek onaylı model olmalı (geri dönüş hedefi)`);
+    assert.ok(inRole.filter(e => 'trialUntil' in e).length <= 1, `${role} rolünde en fazla bir deneme olmalı`);
   }
+});
+
+test('deneme: süren deneme bağlama yazılır, bitmek üzere olan ve biten uyarılır', () => {
+  const now = Date.parse('2026-12-18T12:00:00Z');
+  const reg = {
+    codex: {
+      'gpt-6-astra': { status: 'approved', role: 'frontier' },
+      'gpt-9-new': { status: 'approved', role: 'frontier', trialUntil: '2026-12-25' },
+      'gpt-9-soon': { status: 'approved', role: 'workhorse', trialUntil: '2026-12-19' },
+      'gpt-9-done': { status: 'approved', role: 'fast', trialUntil: '2026-12-10' },
+      'gpt-9-bad': { status: 'approved', role: 'fast', trialUntil: 'next week' },
+    },
+    claude: { 'claude-zz-9-9': { status: 'approved', role: 'reviewer', trialUntil: '2026-12-01' } },
+  };
+  const out = buildOutput(reg, null, now);
+  const ctx = out.hookSpecificOutput.additionalContext;
+  assert.match(ctx, /Trial: gpt-9-new takes the work of the frontier role until 2026-12-25/);
+  assert.match(out.systemMessage, /gpt-9-soon denemesi 2026-12-19 günü bitiyor/);
+  assert.match(out.systemMessage, /gpt-9-done denemesi bitti/);
+  assert.match(out.systemMessage, /gpt-9-bad denemesi bitti ya da tarihi bozuk/);
+  assert.match(ctx, /gpt-9-bad in the fast role has a malformed trialUntil/);
+  assert.doesNotMatch(ctx, /approved Claude model IDs are [^\n]*claude-zz-9-9/);
+  assert.doesNotMatch(out.systemMessage, /gpt-9-new/);
 });
 
 const catalog = (...models) => ({ models });

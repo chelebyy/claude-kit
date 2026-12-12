@@ -505,20 +505,37 @@ function stripSuffix(value) {
   return j >= 0 ? value.slice(0, j) : value;
 }
 
+// Denemedeki onay (claude/models/README.md, "Karar kuralı" 3. adım): kayıtta trialUntil (YYYY-MM-DD,
+// UTC, o gün dahil) varsa onay o günün sonunda biter. Biçimi bozuk ya da geçersiz bir tarih onayı
+// kaldırır (fail-closed). Yalnızca onayı daraltır: güvenlik rolünün kısıtları süre dolsa da uygulanır.
+const TRIAL_RE = /^\d{4}-\d{2}-\d{2}$/;
+function trialActive(e, now = Date.now()) {
+  if (!Object.prototype.hasOwnProperty.call(e, 'trialUntil')) return true;
+  const t = e.trialUntil;
+  if (typeof t !== 'string' || !TRIAL_RE.test(t)) return false;
+  const end = Date.parse(t + 'T23:59:59.999Z');
+  if (!Number.isFinite(end) || new Date(end).toISOString().slice(0, 10) !== t) return false;
+  return now <= end;
+}
+
+function activeApproved(e) {
+  return !!(e && e.status === 'approved' && trialActive(e));
+}
+
 function approvedCodex(registry, slug) {
   const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, slug) && registry.codex[slug];
-  return !!(e && e.status === 'approved');
+  return activeApproved(e);
 }
 
 function approvedClaude(registry, value) {
   const claude = (registry && registry.claude) || {};
   const id = stripSuffix(value); // claude-opus-5-5[1m] → claude-opus-5-5
-  const family = f => Object.entries(claude).some(([k, e]) => e && e.status === 'approved' && k.includes(`-${f}-`));
+  const family = f => Object.entries(claude).some(([k, e]) => activeApproved(e) && k.includes(`-${f}-`));
   if (CLAUDE_ALIASES.has(id)) return family(id);
   if (id === 'opusplan') return family('opus') && family('sonnet'); // planlamada Opus, uygulamada Sonnet
   if (id === 'default') return true; // hesabın varsayılanı; ana oturum modeliyle aynı kural
   const e = Object.prototype.hasOwnProperty.call(claude, id) && claude[id];
-  return !!(e && e.status === 'approved');
+  return activeApproved(e);
 }
 
 // Bir model değerini denetler; sorun varsa nedenini döndürür.
@@ -865,5 +882,5 @@ if (require.main === module) {
     process.stdout.write(JSON.stringify({ systemMessage: `model-guard: denetim yapılamadı (${String(e && e.message).slice(0, 120)}); çağrı engellenmedi.` }));
   }
 } else {
-  module.exports = { check, invocations, lex };
+  module.exports = { check, invocations, lex, trialActive };
 }

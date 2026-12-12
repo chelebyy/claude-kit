@@ -1031,3 +1031,44 @@ test('heredoc/here-string önündeki sayı ve {ad} öneki ayırt edilemediği i�
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - <<<hello'));
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 2>err'));
 });
+
+test('denemedeki onay trialUntil gününün sonunda biter; bozuk tarih onayı kaldırır', () => {
+  const { trialActive } = require('./model-guard.cjs');
+  const reg = JSON.parse(JSON.stringify(registry));
+  const base = { status: 'approved', role: 'frontier', efforts: ['high'], serviceTier: 'default' };
+  reg.codex['gpt-0-trial'] = { ...base, trialUntil: '2999-12-31' };
+  reg.codex['gpt-0-expired'] = { ...base, trialUntil: '2000-01-01' };
+  reg.codex['gpt-0-badtrial'] = { ...base, trialUntil: 'soon' };
+  reg.codex['gpt-0-feb31'] = { ...base, trialUntil: '2026-02-31' };
+  reg.codex['gpt-0-numtrial'] = { ...base, trialUntil: 20261219 };
+  const cmd = s => bash(`codex exec -m ${s} -c model_reasoning_effort="high" -c service_tier="default" -s read-only -`);
+  assert.deepStrictEqual(check(cmd('gpt-0-trial'), reg), []);
+  for (const s of ['gpt-0-expired', 'gpt-0-badtrial', 'gpt-0-feb31', 'gpt-0-numtrial']) {
+    assert.match(check(cmd(s), reg).join(' '), /not approved/, s);
+  }
+  const e = { status: 'approved', trialUntil: '2026-12-19' };
+  assert.strictEqual(trialActive(e, Date.parse('2026-12-19T23:59:59.999Z')), true);
+  assert.strictEqual(trialActive(e, Date.parse('2026-12-20T00:00:00.000Z')), false);
+  assert.strictEqual(trialActive({ status: 'approved' }), true);
+});
+
+test('Claude modelinin denemesi bitince Agent çağrısı engellenir', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  reg.claude['claude-zz-9-9'] = { status: 'approved', role: 'reviewer', trialUntil: '2000-01-01' };
+  reg.claude['claude-zz-9-8'] = { status: 'approved', role: 'reviewer', trialUntil: '2999-12-31' };
+  const call = model => agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model });
+  assert.ok(check(call('claude-zz-9-9'), reg).length > 0, 'süresi dolan deneme engellenmeliydi');
+  assert.deepStrictEqual(check(call('claude-zz-9-8'), reg), []);
+});
+
+test('güvenlik rolündeki modelin kısıtları deneme sürerken de bittikten sonra da kalır', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  const sec = { status: 'approved', role: 'security', efforts: ['high'], serviceTier: 'default', cyberAccessProgram: 'daybreak_blue' };
+  reg.codex['gpt-0-sectrial'] = { ...sec, trialUntil: '2999-12-31' };
+  reg.codex['gpt-0-secdone'] = { ...sec, trialUntil: '2000-01-01' };
+  for (const s of ['gpt-0-sectrial', 'gpt-0-secdone']) {
+    const issues = check(bash(`codex exec -m ${s} -c model_reasoning_effort="high" -c service_tier="default" -s workspace-write -C ../wt -`), reg);
+    assert.ok(issues.length > 0, s + ' engellenmeliydi');
+  }
+  assert.match(check(bash('codex exec -m gpt-0-sectrial -c model_reasoning_effort="high" -c service_tier="default" -s workspace-write -C ../wt -'), reg).join(' '), /security role/);
+});
