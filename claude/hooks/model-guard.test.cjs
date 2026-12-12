@@ -1072,3 +1072,20 @@ test('güvenlik rolündeki modelin kısıtları deneme sürerken de bittikten so
   }
   assert.match(check(bash('codex exec -m gpt-0-sectrial -c model_reasoning_effort="high" -c service_tier="default" -s workspace-write -C ../wt -'), reg).join(' '), /security role/);
 });
+
+test('Claude takma adı ve default, ailede süresi dolmuş deneme varken engellenir', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  const call = model => agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model });
+  for (const fam of ['fable', 'opus', 'sonnet', 'haiku']) {
+    const r = JSON.parse(JSON.stringify(reg));
+    r.claude[`claude-${fam}-9-9`] = { status: 'approved', role: 'reviewer', trialUntil: '2000-01-01' };
+    assert.ok(check(call(fam), r).length > 0, fam + ' takma adı engellenmeliydi');
+    assert.ok(check(call('default'), r).length > 0, 'default engellenmeliydi (' + fam + ')');
+    if (fam === 'opus' || fam === 'sonnet') assert.ok(check(call('opusplan'), r).length > 0, 'opusplan engellenmeliydi (' + fam + ')');
+    r.claude[`claude-${fam}-9-9`].trialUntil = '2999-12-31';
+    assert.deepStrictEqual(check(call(fam), r), [], fam + ' süren denemeyle geçmeli');
+  }
+  const bad = JSON.parse(JSON.stringify(reg));
+  bad.claude['claude-fable-9-9'] = { status: 'approved', role: 'reviewer', trialUntil: 'later' };
+  assert.ok(check(call('fable'), bad).length > 0, 'bozuk tarih takma adı da engellemeli');
+});

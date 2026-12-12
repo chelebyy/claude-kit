@@ -37,7 +37,10 @@ test('deneme: süren deneme bağlama yazılır, bitmek üzere olan ve biten uyar
       'gpt-9-done': { status: 'approved', role: 'fast', trialUntil: '2026-12-10' },
       'gpt-9-bad': { status: 'approved', role: 'fast', trialUntil: 'next week' },
     },
-    claude: { 'claude-zz-9-9': { status: 'approved', role: 'reviewer', trialUntil: '2026-12-01' } },
+    claude: {
+      'claude-zz-9-9': { status: 'approved', role: 'reviewer', trialUntil: '2026-12-01' },
+      'claude-zz-9-7': { status: 'approved', role: 'reviewer', trialUntil: '2026-12-15' },
+    },
   };
   const out = buildOutput(reg, null, now);
   const ctx = out.hookSpecificOutput.additionalContext;
@@ -47,6 +50,8 @@ test('deneme: süren deneme bağlama yazılır, bitmek üzere olan ve biten uyar
   assert.match(out.systemMessage, /gpt-9-bad denemesi bitti ya da tarihi bozuk/);
   assert.match(ctx, /gpt-9-bad in the fast role has a malformed trialUntil/);
   assert.doesNotMatch(ctx, /approved Claude model IDs are [^\n]*claude-zz-9-9/);
+  // now (18 Aralık) gerçek saatten bağımsız uygulanmalı: 15 Aralık'ta biten deneme listede olmamalı.
+  assert.doesNotMatch(ctx, /approved Claude model IDs are [^\n]*claude-zz-9-7/);
   assert.doesNotMatch(out.systemMessage, /gpt-9-new/);
 });
 
@@ -94,4 +99,15 @@ test('katalog okunamazsa Codex kısmı atlanır ama Claude satırı kalır', () 
 
 test('kayıt yoksa kullanıcı uyarılır', () => {
   assert.match(buildOutput(null, null).systemMessage, /kaydı okunamadı/);
+});
+
+test('güvenlik rolündeki deneme gölge deneme olarak bildirilir; zorunlu inceleme mevcut modelde kalır', () => {
+  const now = Date.parse('2026-12-18T12:00:00Z');
+  const reg = { codex: {
+    'gpt-daybreak-blue-latest': { status: 'approved', role: 'security' },
+    'gpt-daybreak-next': { status: 'approved', role: 'security', trialUntil: '2026-12-25' },
+  }, claude: {} };
+  const ctx = buildOutput(reg, null, now).hookSpecificOutput.additionalContext;
+  assert.match(ctx, /Shadow trial: gpt-daybreak-next runs only as an extra security review/);
+  assert.doesNotMatch(ctx, /gpt-daybreak-next takes the work/);
 });

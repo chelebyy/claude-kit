@@ -530,10 +530,15 @@ function approvedCodex(registry, slug) {
 function approvedClaude(registry, value) {
   const claude = (registry && registry.claude) || {};
   const id = stripSuffix(value); // claude-opus-5-5[1m] → claude-opus-5-5
-  const family = f => Object.entries(claude).some(([k, e]) => activeApproved(e) && k.includes(`-${f}-`));
+  // Takma ad (fable, opus, …) ve default kayıtta hangi sürüme çözüldüğünü söylemez: denetlenen ailede
+  // süresi dolmuş ya da tarihi bozuk bir deneme varsa takma ad da engellenir (fail-closed), yoksa
+  // süresi dolan bir aday takma adla çağrılmaya devam ederdi.
+  const endedTrial = inFamily => Object.entries(claude).some(([k, e]) => inFamily(k) && e && e.status === 'approved' &&
+    Object.prototype.hasOwnProperty.call(e, 'trialUntil') && !trialActive(e));
+  const family = f => !endedTrial(k => k.includes(`-${f}-`)) && Object.entries(claude).some(([k, e]) => activeApproved(e) && k.includes(`-${f}-`));
   if (CLAUDE_ALIASES.has(id)) return family(id);
   if (id === 'opusplan') return family('opus') && family('sonnet'); // planlamada Opus, uygulamada Sonnet
-  if (id === 'default') return true; // hesabın varsayılanı; ana oturum modeliyle aynı kural
+  if (id === 'default') return !endedTrial(() => true); // hesabın varsayılanı; ana oturum modeliyle aynı kural
   const e = Object.prototype.hasOwnProperty.call(claude, id) && claude[id];
   return activeApproved(e);
 }
