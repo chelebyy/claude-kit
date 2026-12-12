@@ -1104,6 +1104,13 @@ test('advisor rolündeki model yalnızca salt okunur danışmada kullanılır', 
   for (const dir of [' -C C:/All_Project/repo', ' -C //attacker/share', ' -C ../../other', ' -C C:/Users/u/AppData/Local/Temp/claude/../x', '']) {
     assert.match(check(bash(`${pre}${dir} - < ${req} > ${out} 2>&1`), reg).join(' '), /advisor role/, dir || 'no -C');
   }
+  // Kullanıcı adı yerine '..' (C:/Users/../AppData/…) geçici klasör kökü sayılmaz.
+  const dotdot = 'C:/Users/../AppData/Local/Temp/claude/s';
+  assert.match(check(bash(`${pre} -C ${dotdot} - < ${dotdot}/q.txt > ${dotdot}/a.md 2>&1`), reg).join(' '), /advisor role/);
+  const secReg = JSON.parse(JSON.stringify(registry));
+  const secCall = 'codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt -';
+  assert.deepStrictEqual(check(bash(`${secCall} < ${req} > ${out} 2>&1`), secReg), []);
+  assert.match(check(bash(`${secCall} < ${dotdot}/q.txt > ${dotdot}/a.md 2>&1`), secReg).join(' '), /security role/);
   // Model adı çalışırken eklenirse (xargs) ham komut taraması yakalar.
   assert.match(check(bash('printf "%s\\n" "-m gpt-0-adv" | xargs codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -s workspace-write -C ../wt "edit files"'), reg).join(' '), /advisor role/);
   const bad = [

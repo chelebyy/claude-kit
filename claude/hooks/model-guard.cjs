@@ -684,7 +684,7 @@ const TPL_SEG = String.raw`[A-Za-z0-9_-][A-Za-z0-9_.-]*`;
 // Ortamdan gelen kök yalnızca güvenli karakterlerden oluşuyorsa eklenir (komut bu değişkenleri değiştiremez:
 // hook Claude Code'un ortamıyla çalışır).
 function tmpRoots() {
-  const roots = [String.raw`(?:[A-Za-z]:|/[a-z])/Users/[A-Za-z0-9_.-]+/AppData/Local/Temp`, '/tmp'];
+  const roots = [String.raw`(?:[A-Za-z]:|/[a-z])/Users/[A-Za-z0-9_-][A-Za-z0-9_.-]*/AppData/Local/Temp`, '/tmp'];
   for (const v of [process.env.CLAUDE_CODE_TMPDIR, process.env.TEMP, process.env.TMP]) {
     const r = String(v || '').replace(/\\/g, '/').replace(/\/+$/, '');
     if (/^(?:[A-Za-z]:|\/)[A-Za-z0-9_./-]*$/.test(r) && !r.split('/').includes('..')) roots.push(r.replace(/[.]/g, '\\.'));
