@@ -98,6 +98,16 @@
       "evidence": "claude/models/eval/results/2026-11-08-terra-fast-and-workhorse.md"
     },
     "gpt-daybreak-blue-latest": {
+      "status": "retired",
+      "evidence": "claude/models/eval/results/2026-11-17-codex-security-review-setups.md",
+      "note": "Alias retired: OpenAI shut gpt-daybreak-blue-latest on 2026-12-14. It served gpt-5.6-sol (OpenAI API model page: snapshot gpt-5.6-sol; Daybreak trusted-access help article: Daybreak Blue on Amazon Bedrock is openai.gpt-daybreak-blue-5.6-sol), which keeps the security role under its own ID (see that entry and claude/models/eval/results/2026-12-13-daybreak-successor.md). History while approved (security role, 2026-11-08 to 2026-12-13): Codex security review (mandatory on security triggers, or as an extra review) with the security-review-gate skill via codex exec read-only. 2026-11-08, one run per case: 10/10 on 5 real commits with known vulnerabilities (Astra 7, Sol 6.1 7, Terra high 5, Terra medium 3), the only Codex model to catch the plugin/hook code-execution case. 2026-11-17 re-measure, two runs per case: high + security-review-gate 12/20 (best of four setups), high + revised local-security-review 11/20 with more false positives, xhigh 9/20, Codex Security plugin 5/20; so high stays the default and xhigh is not better on this set. Slow: several minutes per review. 2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): combined security score 0.86 at high and 0.95 at xhigh with no refusals; xhigh ahead here, unlike 2026-11-17, but dev split only, so the default stays high until a frozen run.",
+      "earlier": "2026-11-07: security role vs gpt-6-astra (high, default): blind rubric 19 vs 20 (behind on accuracy: missed the main file-server bug), ~2.2x time, ~2.4x input tokens; not assigned. Re-evaluate on a new Daybreak version."
+    },
+    "gpt-6-sol": {
+      "status": "candidate",
+      "note": "Earlier retired (replaced by gpt-6.1-sol in general roles). Now a candidate for the security role only: Daybreak Blue gives it reduced refusals on this account, and OpenAI support (2026-12-13) names it the flagship model for individual Daybreak Blue participants. 2026-12-13 paired run on the five real commits (2 runs each, high, daybreak_blue, blind): 9/20, same as the alias and gpt-5.6-sol, faster (median 143.5 s vs 193 s), no invalid extra findings; missed case A in both runs. Next: the security rule (locked security set, 3 repeats, stats.cjs) and a shadow trial beside gpt-5.6-sol. Vendor description is not evidence."
+    },
+    "gpt-5.6-sol": {
       "status": "approved",
       "role": "security",
       "efforts": [
@@ -106,17 +116,9 @@
       ],
       "serviceTier": "default",
       "cyberAccessProgram": "daybreak_blue",
-      "since": "2026-11-08",
-      "evidence": "claude/models/eval/results/2026-11-17-codex-security-review-setups.md",
-      "note": "Codex security review (mandatory on security triggers, or as an extra review) with the security-review-gate skill via codex exec read-only. 2026-11-08, one run per case: 10/10 on 5 real commits with known vulnerabilities (Astra 7, Sol 6.1 7, Terra high 5, Terra medium 3), the only Codex model to catch the plugin/hook code-execution case. 2026-11-17 re-measure, two runs per case: high + security-review-gate 12/20 (best of four setups), high + revised local-security-review 11/20 with more false positives, xhigh 9/20, Codex Security plugin 5/20; so high stays the default and xhigh is not better on this set. Slow: several minutes per review. 2026-12-07 dev-split pilot (~/model-eval-private/pilot-2026-12-02/RESULTS.md (private, dev split, not approval evidence)): combined security score 0.86 at high and 0.95 at xhigh with no refusals; xhigh ahead here, unlike 2026-11-17, but dev split only, so the default stays high until a frozen run.",
-      "earlier": "2026-11-07: security role vs gpt-6-astra (high, default): blind rubric 19 vs 20 (behind on accuracy: missed the main file-server bug), ~2.2x time, ~2.4x input tokens; not assigned. Re-evaluate on a new Daybreak version."
-    },
-    "gpt-6-sol": {
-      "status": "retired",
-      "note": "Replaced by gpt-6.1-sol."
-    },
-    "gpt-5.6-sol": {
-      "status": "retired"
+      "since": "2026-12-13",
+      "evidence": "claude/models/eval/results/2026-12-13-daybreak-successor.md",
+      "note": "Security-review role under its own model ID: the same model that served the retired alias gpt-daybreak-blue-latest (OpenAI API model page: alias snapshot gpt-5.6-sol; Daybreak trusted-access help article: Daybreak Blue on Amazon Bedrock is openai.gpt-daybreak-blue-5.6-sol). Continuity, not a new approval (claude/models/README.md, \"Karar kuralı\", security paragraph): the alias measurements of 2026-11-08, 2026-11-17 and 2026-12-07 carry over (see the alias entry), and the efforts stay high and xhigh. 2026-12-13 paired run on the five real commits (2 runs each, high, daybreak_blue, same command and request, blind graders): 9/20, the same as the alias (9/20) with the same per-case pattern; median 193 s. GPT-5.6 Sol leaves ChatGPT and Codex on 2026-12-23 but stays available through Daybreak Blue (OpenAI model release notes, 2026-11-23); if model-watch then reports it missing from the catalog, calls by its exact ID are expected to keep working (OpenAI Codex CLI Daybreak article). Successor candidate: gpt-6-sol."
     },
     "gpt-5.6-terra": {
       "status": "retired"

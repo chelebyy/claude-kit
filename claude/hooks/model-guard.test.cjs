@@ -27,12 +27,12 @@ test('kurallardaki onaylı Codex çağrıları geçer', () => {
   allowed(bash('codex exec -m gpt-6.1-sol -c model_reasoning_effort="xhigh" -c service_tier="default" -s workspace-write -C ../wt -'));
   allowed(ps('& codex exec --model gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -s read-only -'));
   // CLAUDE.md'deki Codex güvenlik incelemesi komutu, gerçek kayıtla.
-  allowed(bash('codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt - < C:/Users/u/AppData/Local/Temp/claude/s/req.txt > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
-  allowed(ps('Get-Content -Raw C:/Users/u/AppData/Local/Temp/claude/s/req.txt | codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="xhigh" -c service_tier="default" -s read-only -C C:/All_Project/wt - > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
+  allowed(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt - < C:/Users/u/AppData/Local/Temp/claude/s/req.txt > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
+  allowed(ps('Get-Content -Raw C:/Users/u/AppData/Local/Temp/claude/s/req.txt | codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="xhigh" -c service_tier="default" -s read-only -C C:/All_Project/wt - > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
   // Kalıp dışı: yönlendirmesiz, değişkenli yol, kayıtta olmayan efor.
-  denied(bash('codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C ../wt -'), /security role/);
-  denied(bash('codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/w - < $S/req.txt > $S/out.md 2>&1'), /security role/);
-  denied(bash('codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="low" -c service_tier="default" -s read-only -C C:/w - < C:/r.txt > C:/o.md 2>&1'), /security role/);
+  denied(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C ../wt -'), /security role/);
+  denied(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/w - < $S/req.txt > $S/out.md 2>&1'), /security role/);
+  denied(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="low" -c service_tier="default" -s read-only -C C:/w - < C:/r.txt > C:/o.md 2>&1'), /security role/);
 });
 
 test('onaysız ya da kayıtta olmayan Codex modeli engellenir', () => {
@@ -705,7 +705,7 @@ test('security rolündeki model başka çağrı biçiminde engellenir', () => {
   denied(bash("codex 2>'<' exec -m gpt-0-unapproved -"), /gpt-0-unapproved/);
   denied(bash("codex >'&' exec -m gpt-0-unapproved -"), /gpt-0-unapproved/);
   denied(bash("codex >'>' exec -s read-only -"), /without a model/);
-  denied(bash("codex >'>' exec -m gpt-daybreak-blue-'latest' -s danger-full-access edit"), /security role/);
+  denied(bash("codex >'>' exec -m gpt-5.6-'sol' -s danger-full-access edit"), /security role/);
   // Gerçek yönlendirmeler eskisi gibi.
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - >> log 2>&1'));
   allowed(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" - >&2'));
@@ -859,7 +859,7 @@ test('extglob grubu program adını gizlemez', () => {
 
 test('PowerShell: security modelinin çok sayıda yazımı kalıp denetimini zaman aşımına sokmaz', () => {
   let m = '';
-  for (let i = 0; i < 110000; i++) m += `-mgpt-daybreak-"blue"-latest[${i}] `;
+  for (let i = 0; i < 110000; i++) m += `-mgpt-5.6-"sol"[${i}] `;
   const t0 = Date.now();
   denied(ps('codex exec ' + m + '-m gpt-0-unapproved -'), /gpt-0-unapproved/);
   assert.ok(Date.now() - t0 < 2000, 'denetim 2 sn altında bitmeli');
@@ -1108,7 +1108,7 @@ test('advisor rolündeki model yalnızca salt okunur danışmada kullanılır', 
   const dotdot = 'C:/Users/../AppData/Local/Temp/claude/s';
   assert.match(check(bash(`${pre} -C ${dotdot} - < ${dotdot}/q.txt > ${dotdot}/a.md 2>&1`), reg).join(' '), /advisor role/);
   const secReg = JSON.parse(JSON.stringify(registry));
-  const secCall = 'codex exec -m gpt-daybreak-blue-latest --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt -';
+  const secCall = 'codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt -';
   assert.deepStrictEqual(check(bash(`${secCall} < ${req} > ${out} 2>&1`), secReg), []);
   assert.match(check(bash(`${secCall} < ${dotdot}/q.txt > ${dotdot}/a.md 2>&1`), secReg).join(' '), /security role/);
   // Model adı çalışırken eklenirse (xargs) ham komut taraması yakalar.
