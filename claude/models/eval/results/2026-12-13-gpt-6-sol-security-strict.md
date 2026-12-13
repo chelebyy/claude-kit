@@ -39,7 +39,7 @@ gpt-6-sol passes the strict measurement (not worse by more than the 0.25 margin)
 ## Shadow trial terms (2026-12-14 to 2026-12-20)
 - Mandatory review stays with gpt-5.6-sol. For every Codex security review Claude runs on a security trigger, gpt-6-sol gets the same diff and the same request (model-guard template, high, daybreak_blue) as an extra review.
 - Minimum: three reviewed changes. With fewer, the trial is inconclusive and Claude takes it to the user (extend once or stop).
-- Divergence: a finding only one model reports is checked by Claude against the code; a real high or critical one the other model missed goes to a referee (Fable; if its quota is out, a blind Claude reviewer-high) and is logged.
+- Divergence: every finding that only one of the two models reports goes to a blind referee (Fable; if its quota is out, a blind Claude reviewer-high), who decides whether it is a real problem and its severity; Claude does not filter divergences before the referee. Each ruling is logged with the review it came from.
 - Log: C:/All_Project/_seceval/shadow-trial-gpt-6-sol/log.md (private: reviews may quote private diffs); the final write-up summarises it.
 - Verdict: gpt-6-sol takes the role (trialUntil removed, gpt-5.6-sol retired from it) only if it missed no real vulnerability gpt-5.6-sol caught and had no more refusals or INCOMPLETE reviews; otherwise it returns to candidate. Either way the trial concludes the interim rule that makes a Claude security review mandatory on security triggers.
 
