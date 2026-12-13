@@ -46,7 +46,8 @@ Question: OpenAI shuts the alias gpt-daybreak-blue-latest on 2026-12-14. Which m
 - GPT-5.6 Sol leaves ChatGPT and Codex on 2026-12-23 and stays available through Daybreak Blue (OpenAI model release notes, 2026-11-23).
 
 ## Decision (Claude, with the user's approval)
-- The security role continues on the same model under its own ID: gpt-5.6-sol with --cyber-access-program daybreak_blue, efforts high and xhigh as before. This is continuity, not a new approval; the README security paragraph now names this case.
+- The security role moves to gpt-5.6-sol with --cyber-access-program daybreak_blue as a one-off exception the user approved, because the vendor withdrew the incumbent and no shadow trial was possible. Pass bar: vendor documentation names the model, and its paired score is not below the alias (9 vs 9). This does not meet the README security rule and is not a precedent; the README security paragraph records it as a dated exception.
+- Only high is approved (xhigh was not measured on this ID). Until the strict security measurement and a shadow trial of gpt-6-sol against gpt-5.6-sol decide the role (by 2027-01-15), a Claude security review is mandatory on every security trigger; no trialUntil, because every role keeps one approved model without a trial as its fallback.
 - gpt-6-sol becomes a candidate for the role and goes through the security rule (locked security set, 3 repeats, stats.cjs) and a shadow trial beside gpt-5.6-sol.
 - gpt-6-astra under the standard program is not assigned the role: it tied within noise, missed case D twice, and the frontier model already does the general review of the same changes.
 

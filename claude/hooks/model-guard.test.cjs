@@ -28,11 +28,13 @@ test('kurallardaki onaylı Codex çağrıları geçer', () => {
   allowed(ps('& codex exec --model gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -s read-only -'));
   // CLAUDE.md'deki Codex güvenlik incelemesi komutu, gerçek kayıtla.
   allowed(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt - < C:/Users/u/AppData/Local/Temp/claude/s/req.txt > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
-  allowed(ps('Get-Content -Raw C:/Users/u/AppData/Local/Temp/claude/s/req.txt | codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="xhigh" -c service_tier="default" -s read-only -C C:/All_Project/wt - > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
+  allowed(ps('Get-Content -Raw C:/Users/u/AppData/Local/Temp/claude/s/req.txt | codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/All_Project/wt - > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'));
   // Kalıp dışı: yönlendirmesiz, değişkenli yol, kayıtta olmayan efor.
   denied(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C ../wt -'), /security role/);
   denied(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="high" -c service_tier="default" -s read-only -C C:/w - < $S/req.txt > $S/out.md 2>&1'), /security role/);
   denied(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="low" -c service_tier="default" -s read-only -C C:/w - < C:/r.txt > C:/o.md 2>&1'), /security role/);
+  // Yalnızca kayıttaki eforlar (gpt-5.6-sol için yalnızca high, 2026-12-13).
+  denied(bash('codex exec -m gpt-5.6-sol --cyber-access-program daybreak_blue --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" -c model_reasoning_effort="xhigh" -c service_tier="default" -s read-only -C C:/All_Project/wt - < C:/Users/u/AppData/Local/Temp/claude/s/req.txt > C:/Users/u/AppData/Local/Temp/claude/s/out.md 2>&1'), /security role/);
 });
 
 test('onaysız ya da kayıtta olmayan Codex modeli engellenir', () => {

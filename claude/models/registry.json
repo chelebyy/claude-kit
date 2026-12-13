@@ -111,14 +111,13 @@
       "status": "approved",
       "role": "security",
       "efforts": [
-        "high",
-        "xhigh"
+        "high"
       ],
       "serviceTier": "default",
       "cyberAccessProgram": "daybreak_blue",
       "since": "2026-12-13",
       "evidence": "claude/models/eval/results/2026-12-13-daybreak-successor.md",
-      "note": "Security-review role under its own model ID: the same model that served the retired alias gpt-daybreak-blue-latest (OpenAI API model page: alias snapshot gpt-5.6-sol; Daybreak trusted-access help article: Daybreak Blue on Amazon Bedrock is openai.gpt-daybreak-blue-5.6-sol). Continuity, not a new approval (claude/models/README.md, \"Karar kuralı\", security paragraph): the alias measurements of 2026-11-08, 2026-11-17 and 2026-12-07 carry over (see the alias entry), and the efforts stay high and xhigh. 2026-12-13 paired run on the five real commits (2 runs each, high, daybreak_blue, same command and request, blind graders): 9/20, the same as the alias (9/20) with the same per-case pattern; median 193 s. GPT-5.6 Sol leaves ChatGPT and Codex on 2026-12-23 but stays available through Daybreak Blue (OpenAI model release notes, 2026-11-23); if model-watch then reports it missing from the catalog, calls by its exact ID are expected to keep working (OpenAI Codex CLI Daybreak article). Successor candidate: gpt-6-sol."
+      "note": "Security-review role under its own model ID, as a one-off user-approved exception (claude/models/README.md, \"Karar kuralı\", security paragraph): OpenAI shut the incumbent alias gpt-daybreak-blue-latest on 2026-12-14, so no shadow trial was possible. OpenAI documentation names this model behind the alias (API model page: alias snapshot gpt-5.6-sol; Daybreak Trusted Access help article: Daybreak Blue on Amazon Bedrock is openai.gpt-daybreak-blue-5.6-sol); OpenAI support did not confirm the mapping and Codex does not log the served model, so identity is consistent with the evidence, not proven. Pass bar met: 2026-12-13 paired blind run on the five real commits (2 runs each, high, daybreak_blue, same command and request) scored 9/20, not below the alias (9/20); per-case results within one point of the alias on every case; median 193 s. Only high was measured on this ID, so only high is approved (the alias also had xhigh). No trialUntil (every role keeps one approved model without a trial as the fallback); instead, until the strict security measurement and a shadow trial of gpt-6-sol against this model conclude (by 2027-01-15), a Claude security review (reviewer-high or above) is mandatory on every security trigger (CLAUDE.md, README); if the date passes without a decision, Claude takes it to the user. GPT-5.6 Sol leaves ChatGPT and Codex on 2026-12-23 but stays available through Daybreak Blue (OpenAI model release notes, 2026-11-23); if model-watch then reports it missing from the catalog, calls by its exact ID are expected to keep working (OpenAI Codex CLI Daybreak article)."
     },
     "gpt-5.6-terra": {
       "status": "retired"
