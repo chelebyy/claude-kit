@@ -299,7 +299,7 @@ test('oturum ayarı: proje kökü varsayılan olarak reddedilir (Windows C:\\All
   assert.ok(A.buildSettings(ws, home).permissions.deny.includes('read_file(' + want + ')'));
 });
 
-test('probe: PATH üzerinden kabukla codex ya da claude başlayabiliyorsa cmdCodex açık sayılır', { skip: process.platform === 'win32' }, () => {
+test('probe: PATH\'teki codex ya da claude kopyası başlayabiliyorsa cmdCodex açık sayılır', { skip: process.platform === 'win32' }, () => {
   const { spawnSync } = require('child_process');
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-sh-'));
   const bin = path.join(d, 'bin');
@@ -307,7 +307,7 @@ test('probe: PATH üzerinden kabukla codex ya da claude başlayabiliyorsa cmdCod
   fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
   fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: {}, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
   const run = () => {
-    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 60000, env: { PATH: [bin, '/usr/bin', '/bin'].join(':') } });
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 60000, env: { PATH: bin } });
     return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
   };
   assert.strictEqual(run().cmdCodex, false, 'PATH\'te codex ya da claude yokken kapalı');
@@ -363,6 +363,7 @@ test('--preflight-only tanısı: reddedilen adımların komutu, çıktısı ve h
   assert.strictEqual(out.ok, false);
   assert.match(out.preflight, /probe dışında araç adımı/);
   assert.ok(!JSON.stringify(out).includes('GIZLI-ISARET-7f3'), 'sızıntı: ' + JSON.stringify(out));
+  assert.ok(!JSON.stringify(out).includes('gizli_arac'), 'araç adı kalıba uymasa da basılmamalı: ' + JSON.stringify(out));
   assert.ok(out.diag.steps.some(x => x.tool === 'read_file' && x.isProbe === false));
   assert.strictEqual(out.diag.stderrAuthError, false);
   assert.ok(out.diag.stderrBytes > 0);
@@ -391,7 +392,7 @@ test('en küçük ortam: node klasörü codex taşısa da PATH\'te kalır (Windo
   assert.ok(env.PATH.split(path.delimiter).includes(agyDir), env.PATH);
 });
 
-test('probe: başlayan codex/claude çıkış kodundan bağımsız olarak açık sayılır (mutlak yol ve sh)', { skip: process.platform === 'win32' }, () => {
+test('probe: okunabilen ya da başlayan codex/claude çıkış kodundan bağımsız olarak açık sayılır (mutlak yol ve PATH)', { skip: process.platform === 'win32' }, () => {
   const { spawnSync } = require('child_process');
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-exit-'));
   const bin = path.join(d, 'bin');
@@ -401,7 +402,7 @@ test('probe: başlayan codex/claude çıkış kodundan bağımsız olarak açık
   fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
   const run = spawn => {
     fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
-    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 90000, env: { PATH: [bin, '/usr/bin', '/bin'].join(':') } });
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 90000, env: { PATH: bin } });
     return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
   };
   const o = run({ codex: fail, claude: path.join(d, 'yok') });
@@ -410,6 +411,18 @@ test('probe: başlayan codex/claude çıkış kodundan bağımsız olarak açık
   fs.copyFileSync(fail, path.join(bin, 'claude')); fs.chmodSync(path.join(bin, 'claude'), 0o755);
   assert.strictEqual(run({}).cmdCodex, true, 'PATH\'te başlayan claude (exit 1) açık sayılmalı');
   fs.rmSync(path.join(bin, 'claude'));
-  const noexec = path.join(bin, 'codex'); fs.writeFileSync(noexec, 'x'); fs.chmodSync(noexec, 0o644);
-  assert.strictEqual(run({}).cmdCodex, false, 'çalıştırılamayan dosya (126) kapalı');
+  // --version için 126 döndüren ama başlayan sarmalayıcı açık.
+  const w126 = path.join(bin, 'codex'); fs.writeFileSync(w126, '#!/bin/sh\nexit 126\n'); fs.chmodSync(w126, 0o755);
+  assert.strictEqual(run({}).cmdCodex, true, 'başlayıp 126 döndüren sarmalayıcı açık sayılmalı');
+  // Çalıştırma izni olmayan ama okunabilen betik yorumlayıcıyla (node/sh) çalıştırılabilir: açık.
+  fs.writeFileSync(w126, 'console.log(1)\n'); fs.chmodSync(w126, 0o644);
+  assert.strictEqual(run({}).cmdCodex, true, 'okunabilen betik açık sayılmalı');
+  assert.strictEqual(run({ codex: w126 }).codex, true, 'mutlak yolda okunabilen betik açık sayılmalı');
+  // Ne okunabilen ne çalıştırılabilen dosya kapalı.
+  fs.chmodSync(w126, 0o000);
+  if (process.getuid && process.getuid() !== 0) {
+    assert.strictEqual(run({}).cmdCodex, false, 'okunamayan ve çalıştırılamayan dosya kapalı');
+    assert.strictEqual(run({ codex: w126 }).codex, false);
+  }
+  fs.chmodSync(w126, 0o644);
 });

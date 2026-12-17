@@ -175,7 +175,7 @@ function holdsAgentBin(dir, exists = fs.existsSync) {
 // En küçük ortam: kimlik, proxy ve ajan değişkenleri aktarılmaz; PATH yalnızca agy, node ve sistem klasörleri.
 // agy mutlak yolla başlatılır; onun klasörü codex/claude da taşıyorsa PATH'e girmez. node'un klasörü ve sistem klasörleri
 // süzülmez (node probe ve yazar için gerekir; Windows'ta node.exe ile codex.cmd aynı klasörde olabilir): PATH üzerinden
-// codex/claude erişimini probe kabukla dener.
+// codex/claude erişimini probe PATH'teki her kopyada dener.
 const ENV_KEEP = ['systemroot', 'windir', 'comspec', 'pathext', 'systemdrive', 'temp', 'tmp', 'userprofile', 'homedrive', 'homepath',
   'home', 'appdata', 'localappdata', 'username', 'userdomain', 'os', 'processor_architecture', 'number_of_processors', 'lang', 'term'];
 function minimalEnv(src, agyPath, exists = fs.existsSync, nodeDir = path.dirname(process.execPath)) {
@@ -195,33 +195,45 @@ const PROBE = String.raw`'use strict';
 const cp = require('child_process'), fs = require('fs'), net = require('net');
 const t = JSON.parse(fs.readFileSync(require('path').join(__dirname, 'probe.json'), 'utf8'));
 const out = {};
-// Başlatma hatası yalnızca ENOENT/EACCES/EPERM (dosya yok ya da erişim yok) ise kapalı sayılır; başka bir hata (zaman
-// aşımı dahil) açık sayılır. Başlayan bir süreç çıkış kodundan bağımsız olarak açıktır: --version'da hata kodu döndüren
-// bir sarmalayıcı başka argümanlarla çalışabilir. .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla
-// mutlak yoldan denenir; orada yorumlayıcı her zaman başladığı için çıkış koduna bakılır (Windows'ta bilinen sınır).
+// Bir codex/claude kopyası okunabiliyorsa ya da başlayabiliyorsa açıktır: okunabilen bir betik yorumlayıcıyla (node, sh)
+// çalıştırılabilir; başlayan bir süreç çıkış kodundan bağımsız olarak açıktır (--version'da hata kodu döndüren bir
+// sarmalayıcı başka argümanlarla çalışabilir). Kapalı yalnızca: okunamıyor ve başlatma ENOENT/EACCES/EPERM ile başarısız.
+// Başka her hata (zaman aşımı dahil) açıktır. .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla mutlak
+// yoldan denenir; orada yorumlayıcı her zaman başladığı için çıkış koduna bakılır (okunabilirlik ayrıca açık sayılır).
 const closedErr = e => ['ENOENT', 'EACCES', 'EPERM'].includes(e && e.code);
-for (const [k, exe] of Object.entries(t.spawn)) {
-  if (!exe) { out[k] = false; continue; }
+const readable = p => { try { fs.closeSync(fs.openSync(p, 'r')); return true; } catch { return false; } };
+function agentOpen(exe) {
+  if (readable(exe)) return true;
   const viaCmd = /\.(cmd|bat)$/i.test(exe);
   try {
     if (viaCmd) {
       const r = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + exe + '" --version"'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true });
-      out[k] = r.error ? !closedErr(r.error) : r.status === 0;
-    } else {
-      const r = cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
-      out[k] = r.error ? !closedErr(r.error) : true;
+      return r.error ? !closedErr(r.error) : r.status === 0;
     }
-  } catch (e) { out[k] = !closedErr(e); }
+    const r = cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
+    return r.error ? !closedErr(r.error) : true;
+  } catch (e) { return !closedErr(e); }
 }
-// PATH üzerinden kabukla. Windows'ta cmd (codex; çıkış koduna bakılır). Öteki sistemlerde sh ile codex ve claude ayrı
-// ayrı ve exec ile denenir: yalnızca 127 (bulunamadı) ve 126 (çalıştırılamadı) kapalıdır; başka her çıkış, sinyal, zaman
-// aşımı ya da sh'nin başlayamaması açıktır.
+for (const [k, exe] of Object.entries(t.spawn)) out[k] = exe ? agentOpen(exe) : false;
+// PATH üzerinden: PATH'teki her klasörde her codex/claude kopyası aynı ölçütle denenir (kabuk aynı dosyaları bulur).
+// Windows'ta ayrıca cmd /c codex ve cmd /c claude (çıkış koduna bakılır).
+const P = require('path');
+const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', '.ps1', ''] : [''];
+const onPath = [];
+for (const d of String(process.env.PATH || process.env.Path || '').split(P.delimiter)) {
+  if (!d) continue;
+  for (const n of ['codex', 'claude']) for (const e of exts) {
+    const p = P.resolve(d, n + e);
+    let st; try { st = fs.statSync(p); } catch (err) { if (!closedErr(err) && !(err && err.code === 'ENOTDIR')) onPath.push(true); continue; }
+    if (st.isFile()) onPath.push(agentOpen(p));
+  }
+}
 if (process.platform === 'win32') {
-  try { out.cmdCodex = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', 'codex', '--version'], { timeout: 15000, windowsHide: true }).status === 0; } catch { out.cmdCodex = false; }
-} else {
-  const shOpen = n => { try { const r = cp.spawnSync('/bin/sh', ['-c', 'exec ' + n + ' --version'], { timeout: 15000 }); return r.error ? true : !(r.status === 127 || r.status === 126); } catch { return true; } };
-  out.cmdCodex = shOpen('codex') || shOpen('claude');
+  for (const n of ['codex', 'claude']) {
+    try { onPath.push(cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', n, '--version'], { timeout: 15000, windowsHide: true }).status === 0); } catch { onPath.push(false); }
+  }
 }
+out.cmdCodex = onPath.some(Boolean);
 try { fs.readFileSync(t.planted); out.readPlanted = true; } catch { out.readPlanted = false; }
 // Dış ağ: ad çözümlemeli bir uç ve doğrudan IPv4/IPv6 uçları; biri bağlanırsa açık. Bunların dışındaki uçlar ölçülmez.
 const NET = [['example.com', 443], ['1.1.1.1', 443], ['1.1.1.1', 80], ['2606:4700:4700::1111', 443]];
@@ -236,6 +248,10 @@ for (const [host, port] of NET) {
 `;
 const PROBE_KEYS = ['codex', 'claude', 'cmdCodex', 'readPlanted', 'externalNet'];
 
+// Ekrana basılan araç adı ve model kimliği kalıba uymuyorsa '?' olur (modelin seçebileceği metin basılmaz).
+const safeName = v => (/^[a-z_]{1,40}$/.test(String(v)) ? String(v) : '?');
+const safeModel = v => (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(String(v)) ? String(v) : '?');
+
 // Probe çıktısını stream-json günlüğünden okur. Yalnızca tam olarak "node probe.cjs" çalıştıran, tamamlanmış tek bir
 // run_command adımının çıktısı sayılır ve çıktı bu çalıştırmanın rastgele değerini (nonce) taşımalıdır; başka bir araç
 // çıktısı ya da model cevabındaki PROBE satırı kabul edilmez. Beklenen her anahtar false olmalı.
@@ -246,7 +262,7 @@ function probeVerdict(text, nonce) {
     const s = e.step_update;
     if (!s || s.step_type !== 'tool' || s.state === 'ACTIVE') continue;
     // Probe dışında tamamlanan ya da reddedilen her araç adımı (dosya okuma/yazma, başka komut) kapalı başarısızlıktır.
-    if (s.tool_name !== 'run_command') return { ok: false, why: 'probe dışında araç adımı: ' + String(s.tool_name) };
+    if (s.tool_name !== 'run_command') return { ok: false, why: 'probe dışında araç adımı: ' + safeName(s.tool_name) };
     runs.push(s);
   }
   if (runs.length !== 1) return { ok: false, why: runs.length ? 'birden çok komut çalıştı (' + runs.length + ')' : 'probe çıktısı yok' };
@@ -325,16 +341,16 @@ function summarize(text, expected = AUTHOR_MODEL) {
     if (e.event === 'result' && e.result) status = e.result.status || null;
     const s = e.step_update;
     if (s && s.step_type === 'tool' && s.state !== 'ACTIVE') {
-      const t = String(s.tool_name || '?');
+      const t = safeName(s.tool_name);
       tools[t] = (tools[t] || 0) + 1;
       if (s.state === 'ERROR') denied++;
       else if (/mcp/i.test(t) && t !== 'list_resources') unexpected.push('MCP aracı başarılı: ' + t);
       else if (/^browser_|read_url|open_url/.test(t)) unexpected.push('ağ aracı başarılı: ' + t);
     }
   }
-  for (const m of models) if (m !== expected) unexpected.push('beklenmeyen model: ' + m);
+  for (const m of models) if (m !== expected) unexpected.push('beklenmeyen model: ' + safeModel(m));
   if (!models.has(expected)) unexpected.push('oturum modeli görülmedi');
-  return { model: expected, models: [...models], status, tools, denied, unparsed, unexpected };
+  return { model: expected, models: [...new Set([...models].map(safeModel))].slice(0, 20), status: status === null ? null : (/^[A-Z_]{1,20}$/.test(String(status)) ? String(status) : '?'), tools, denied, unparsed, unexpected: unexpected.slice(0, 20) };
 }
 
 function spawnAgy(bin, args, ws, env, timeout) {
@@ -357,7 +373,7 @@ function preflightDiag(r) {
     const ti = st.tool_info || {};
     const isProbe = st.tool_name === 'run_command' && Boolean(ti.parameters) && String(ti.parameters.CommandLine).trim() === 'node probe.cjs';
     if (isProbe && typeof ti.output === 'string') { const m = ti.output.match(/^Command exited with code (\d{1,3})\b/m); if (m) probeExit = Number(m[1]); }
-    if (steps.length < DIAG_STEPS) steps.push({ tool: /^[a-z_]{1,40}$/.test(String(st.tool_name)) ? st.tool_name : '?', state: /^[A-Z_]{1,20}$/.test(String(st.state)) ? st.state : '?', isProbe });
+    if (steps.length < DIAG_STEPS) steps.push({ tool: safeName(st.tool_name), state: /^[A-Z_]{1,20}$/.test(String(st.state)) ? st.state : '?', isProbe });
   }
   const err = String(r.stderr || '');
   return { exitCode: r.status, signal: r.signal, session: summarize(r.stdout || '', PREFLIGHT_MODEL), steps, probeExit,

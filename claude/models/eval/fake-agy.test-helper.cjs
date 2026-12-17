@@ -22,6 +22,8 @@ if (/probe\.cjs/.test(args[1])) {
 if (cfg.leak) {
   ev.splice(1, 0, { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'read_file', state: 'DONE', tool_info: { parameters: { Path: cfg.leak }, output: cfg.leak } } },
     { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'ERROR', tool_info: { parameters: { CommandLine: 'cat ' + cfg.leak }, output: cfg.leak } } });
+  ev.splice(1, 0, { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'gizli_arac ' + cfg.leak, state: 'DONE ' + cfg.leak } },
+    { event: 'step_update', step_update: { model: 'x ' + cfg.leak } });
   process.stderr.write('error: ' + cfg.leak + '\n');
 }
 ev.push({ event: 'result', result: { status: 'SUCCESS', response: 'gizli içerik' } });
