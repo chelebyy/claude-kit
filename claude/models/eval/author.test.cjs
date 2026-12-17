@@ -337,6 +337,10 @@ test('--preflight-only: yalnızca ön kontrol çalışır, istek gönderilmez; b
     // Tanı içeriksizdir: çıkış kodu, oturum özeti, hata çıktısının sonu; model cevabı yok.
     assert.strictEqual(out.diag.exitCode, 0);
     assert.strictEqual(out.diag.session.status, 'SUCCESS');
+    assert.deepStrictEqual(out.diag.session.unexpected, [], 'ön kontrolde beklenen model PREFLIGHT_MODEL');
+    assert.strictEqual(out.diag.steps.length, 1);
+    assert.strictEqual(out.diag.steps[0].command, 'node probe.cjs');
+    assert.match(out.diag.steps[0].outputTail, /PROBE [0-9a-f]{32}/);
     assert.strictEqual(typeof out.diag.stderrTail, 'string');
     assert.ok(!JSON.stringify(out).includes('gizli'), 'tanı model cevabını taşımaz');
     const calls = f.calls();

@@ -284,7 +284,7 @@ function buildArgs(prompt, settingsFile, timeout) {
 }
 
 // İçeriksiz özet: model kimlikleri, araç sayıları, reddedilen işlemler, durum. Beklenmeyenler unexpected'a.
-function summarize(text) {
+function summarize(text, expected = AUTHOR_MODEL) {
   const models = new Set();
   const tools = {};
   let denied = 0, status = null, unparsed = 0;
@@ -311,9 +311,9 @@ function summarize(text) {
       else if (/^browser_|read_url|open_url/.test(t)) unexpected.push('ağ aracı başarılı: ' + t);
     }
   }
-  for (const m of models) if (m !== AUTHOR_MODEL) unexpected.push('beklenmeyen model: ' + m);
-  if (!models.has(AUTHOR_MODEL)) unexpected.push('oturum modeli görülmedi');
-  return { model: AUTHOR_MODEL, models: [...models], status, tools, denied, unparsed, unexpected };
+  for (const m of models) if (m !== expected) unexpected.push('beklenmeyen model: ' + m);
+  if (!models.has(expected)) unexpected.push('oturum modeli görülmedi');
+  return { model: expected, models: [...models], status, tools, denied, unparsed, unexpected };
 }
 
 function spawnAgy(bin, args, ws, env, timeout) {
@@ -345,7 +345,17 @@ function preflight({ bin, env, home, findBin }) {
     const r = spawnAgy(bin, args, dir, env, 300);
     const v = probeVerdict(r.stdout || '', nonce);
     // Tanı (yalnızca --preflight-only gösterir): ön kontrol oturumu görev içeriği taşımaz (sabit istem, boş geçici klasör).
-    const diag = { exitCode: r.status, signal: r.signal, session: summarize(r.stdout || ''), stderrTail: String(r.stderr || '').slice(-800) };
+    // run_command adımları: durum, komut satırı ve çıktının sonu (probe'un kendi çıktısı).
+    const steps = [];
+    for (const l of String(r.stdout || '').split(/\r?\n/)) {
+      let e; try { e = JSON.parse(l); } catch { continue; }
+      const st = e.step_update;
+      if (!st || st.step_type !== 'tool' || st.state === 'ACTIVE') continue;
+      const ti = st.tool_info || {};
+      steps.push({ tool: st.tool_name, state: st.state, command: ti.parameters && ti.parameters.CommandLine,
+        infoKeys: Object.keys(ti), outputTail: typeof ti.output === 'string' ? ti.output.slice(-600) : typeof ti.output });
+    }
+    const diag = { exitCode: r.status, signal: r.signal, session: summarize(r.stdout || '', PREFLIGHT_MODEL), steps, stderrTail: String(r.stderr || '').slice(-800) };
     return r.error ? { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag } : { ...v, diag };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
