@@ -103,8 +103,9 @@ function parseBackend(a) {
   const platform = testHooks.platform || process.platform;
   if (a.backend !== 'openshell') {
     if (given.length) throw new Error('--openshell-* seçenekleri yalnızca --backend openshell ile kullanılır');
-    // Linux'ta Codex'in kendi sandbox'ı yazmayı kısıtlar ama okumayı kısıtlamaz (ölçüldü 2026-12-16: aday
-    // ~/.codex/auth.json, özel görev seti ve ~/.ssh okunabildi) ve aday ağa çıkabilir. Bu yüzden Linux'ta Codex
+    // Linux'ta Codex'in kendi sandbox'ı ev klasörüne yazmayı kısıtlar ama okumayı kısıtlamaz (ölçüldü 2026-12-16: aday
+    // ~/.codex/auth.json, özel görev seti ve ~/.ssh okunabildi); modelin komutlarında ağ kapalıdır ama codex süreci API'ye bağlanır
+    // ve modelin gördüğü her şey modele gider. Bu yüzden Linux'ta Codex
     // adayları yalnızca OpenShell'de çalışır. Claude adaylarının araçlarını Claude Code'un izin sistemi çalışma
     // klasörüyle sınırlar (README "Bilinen sınırlar"); OpenShell onları henüz çalıştırmadığı için bu yol onlara açık kalır.
     if (platform === 'linux' && a.provider !== 'claude') {
