@@ -1749,34 +1749,43 @@ test('Linux\'ta Codex adayı --backend windows ile (varsayılan dahil) reddedili
   } finally { delete testHooks.platform; }
 });
 
-test('başlatma anı: Linux\'ta gerçek codex ana makinede başlatılmaz (testHooks.platform ve parseArgs atlansa da)', () => {
+test('başlatma anı: Linux\'ta Codex adayı ana makinede hiç başlatılmaz (komut adı ne olursa olsun; testHooks.platform ve parseArgs atlansa da)', () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-hostcodex-')));
   try {
+    const marker = path.join(dir, 'ran');
     const bin = path.join(dir, 'codex');
-    fs.writeFileSync(bin, '#!/bin/sh\n');
-    const link = path.join(dir, 'cx');
-    try { fs.symlinkSync(bin, link); } catch {}
+    fs.writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`);
+    fs.chmodSync(bin, 0o755);
+    const other = path.join(dir, 'other.cjs');
+    fs.writeFileSync(other, '');
     const rule = /Linux'ta Codex adayı ana makinede çalıştırılmaz/;
-    assert.throws(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'linux'), rule);
-    if (fs.existsSync(link)) assert.throws(() => runModule.assertNoHostCodexOnLinux({ cmd: link, pre: [] }, 'linux'), rule);
-    assert.throws(() => runModule.assertNoHostCodexOnLinux({ cmd: process.execPath, pre: [path.join(dir, 'codex.js')] }, 'linux'), rule);
-    // Testlerin sahte codex'i ve öteki platformlar etkilenmez.
+    const refused = [
+      { cmd: bin, pre: [] },
+      { cmd: process.execPath, pre: [path.join(dir, 'codex.js')] },
+      // Bir kabuk ya da yorumlayıcı codex'i sarabilir: ada bakılmaz.
+      { cmd: '/bin/sh', pre: ['-c', `exec '${bin}' "$@"`, 'host-codex'] },
+      { cmd: process.execPath, pre: [other] },
+      { cmd: process.execPath, pre: [FAKE, '--extra'] },
+    ];
+    for (const cli of refused) assert.throws(() => runModule.assertNoHostCodexOnLinux(cli, 'linux'), rule, JSON.stringify(cli));
+    // Tek istisna testlerin sahte codex'i; öteki platformlar etkilenmez.
     assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: process.execPath, pre: [FAKE] }, 'linux'));
     assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'win32'));
     assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'darwin'));
-    // Gerçek bir Linux makinesinde: evaluate() doğrudan çağrılsa ve testHooks.platform başka bir şey dese de codex başlatılmaz.
+    // Gerçek bir Linux makinesinde: evaluate() doğrudan çağrılsa ve testHooks.platform başka bir şey dese de codex
+    // başlatılmaz; codex'i bir kabukla saran komut da.
     if (process.platform === 'linux') {
-      const marker = path.join(dir, 'ran');
-      fs.writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
       const prevCmd = testHooks.codexCommand;
       const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
       try {
         testHooks.platform = 'win32';
-        testHooks.codexCommand = () => ({ cmd: bin, pre: [] });
-        const r = evaluate({ ...args, provider: 'codex', backend: 'windows' }, load('fix-pagination'), outDir);
-        assert.match(String(r.error), rule);
-        assert.strictEqual(r.pass, null);
-        assert.strictEqual(fs.existsSync(marker), false, 'codex başlatıldı');
+        for (const cli of [{ cmd: bin, pre: [] }, { cmd: '/bin/sh', pre: ['-c', `exec '${bin}' "$@"`, 'host-codex'] }]) {
+          testHooks.codexCommand = () => cli;
+          const r = evaluate({ ...args, provider: 'codex', backend: 'windows' }, load('fix-pagination'), outDir);
+          assert.match(String(r.error), rule);
+          assert.strictEqual(r.pass, null);
+          assert.strictEqual(fs.existsSync(marker), false, 'codex başlatıldı: ' + cli.cmd);
+        }
       } finally {
         testHooks.codexCommand = prevCmd;
         delete testHooks.platform;
