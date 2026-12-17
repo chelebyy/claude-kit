@@ -1766,6 +1766,11 @@ test('başlatma anı: Linux\'ta Codex adayı ana makinede hiç başlatılmaz (ko
       { cmd: '/bin/sh', pre: ['-c', `exec '${bin}' "$@"`, 'host-codex'] },
       { cmd: process.execPath, pre: [other] },
       { cmd: process.execPath, pre: [FAKE, '--extra'] },
+      // Node'un seçenek sandığı ya da başka biçimde yazılmış bir yol: ham metin birebir aynı olmalı.
+      { cmd: process.execPath, pre: ['--require=' + FAKE] },
+      { cmd: process.execPath, pre: [path.relative(process.cwd(), FAKE) || FAKE + '/'] },
+      { cmd: process.execPath, pre: [FAKE + '/.'] },
+      { cmd: process.execPath, pre: [path.join(path.dirname(FAKE), '.', path.basename(FAKE)).replace(/\/([^/]+)$/, '/./$1')] },
     ];
     for (const cli of refused) assert.throws(() => runModule.assertNoHostCodexOnLinux(cli, 'linux'), rule, JSON.stringify(cli));
     // Tek istisna testlerin sahte codex'i; öteki platformlar etkilenmez.
@@ -1779,7 +1784,10 @@ test('başlatma anı: Linux\'ta Codex adayı ana makinede hiç başlatılmaz (ko
       const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
       try {
         testHooks.platform = 'win32';
-        for (const cli of [{ cmd: bin, pre: [] }, { cmd: '/bin/sh', pre: ['-c', `exec '${bin}' "$@"`, 'host-codex'] }]) {
+        const payload = path.join(dir, 'payload.cjs');
+        fs.writeFileSync(payload, `require('fs').writeFileSync(${JSON.stringify(marker)}, '')`);
+        for (const cli of [{ cmd: bin, pre: [] }, { cmd: '/bin/sh', pre: ['-c', `exec '${bin}' "$@"`, 'host-codex'] },
+          { cmd: process.execPath, pre: ['--require=' + payload] }]) {
           testHooks.codexCommand = () => cli;
           const r = evaluate({ ...args, provider: 'codex', backend: 'windows' }, load('fix-pagination'), outDir);
           assert.match(String(r.error), rule);

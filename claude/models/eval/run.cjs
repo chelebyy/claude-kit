@@ -166,15 +166,15 @@ const testHooks = {};
 // dışa açık evaluate() ya da testHooks.platform'u değiştiren bir sarmalayıcı). Gerçek işletim sistemine bakar,
 // testHooks.platform'a değil. Linux'ta Codex adayı ana makinede (OpenShell dışında) hiç başlatılmaz: çalıştırılacak
 // komutun adına bakılmaz (bir kabuk ya da yorumlayıcı codex'i sarabilir). Tek istisna testlerin sahte codex'idir:
-// tam olarak bu Node ile bu klasördeki fake-codex.test-helper.cjs (gerçek yollar karşılaştırılır). İstisnayı kullanmak
+// tam olarak bu Node ile bu klasördeki fake-codex.test-helper.cjs; ikisi de ham metin olarak birebir aynı olmalı (Node'un
+// seçenek sandığı bir argüman, ör. --require=…, gerçek yolu aynı çıksa da kabul edilmez) ve dosya var olmalı. İstisnayı kullanmak
 // o dosyayı değiştirmeyi gerektirir; bu da çalıştırıcının kodunu değiştirmekle aynıdır. Aday ve görev yazarı
 // testHooks'a ulaşamaz (süreç içi bir nesnedir; ortam değişkeni, seçenek ya da görev alanıyla verilmez).
 const FAKE_CODEX = path.join(ROOT, 'fake-codex.test-helper.cjs');
 function assertNoHostCodexOnLinux(cli, platform = process.platform) {
   if (platform !== 'linux') return;
-  const real = x => { try { return fs.realpathSync(String(x)); } catch { return null; } };
   const pre = cli.pre || [];
-  const isFake = pre.length === 1 && real(cli.cmd) !== null && real(cli.cmd) === real(process.execPath) && real(pre[0]) === real(FAKE_CODEX);
+  const isFake = cli.cmd === process.execPath && pre.length === 1 && pre[0] === FAKE_CODEX && fs.existsSync(FAKE_CODEX);
   if (!isFake) throw new Error('Linux\'ta Codex adayı ana makinede çalıştırılmaz: yalnızca --backend openshell (README "OpenShell arka ucu")');
 }
 
