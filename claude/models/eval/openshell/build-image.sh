@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Değerlendirme imajını (OpenShell arka ucu) Podman ile kurar ve imaj kimliğini yazar. WSL2'deki dağıtımda çalıştırılır:
+# Değerlendirme imajını (OpenShell arka ucu) Podman ile kurar ve imaj kimliğini yazar. OpenShell'in çalıştığı yerde, yani
+# Windows'ta WSL2'deki dağıtımda ya da Linux'ta doğrudan çalıştırılır:
 #   bash claude/models/eval/openshell/build-image.sh <etiket>        ör. localhost/claude-kit-eval:2026-11-29
 # Sürümler sabittir ve indirilen her dosya doğrulanır: Node nodejs.org'daki SHASUMS256.txt'ye ve aşağıdaki sabit özete,
 # Codex npm kaydındaki paketin sabit sha512 özetine (package-lock "integrity" değeri). Araç takımı bir ölçüm koşuludur:

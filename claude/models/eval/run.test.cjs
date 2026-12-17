@@ -1809,7 +1809,8 @@ function osEnv(extra = {}) {
   const log = path.join(root, 'log.jsonl');
   process.env.FAKE_OS_ROOT = root;
   process.env.FAKE_OS_LOG = log;
-  const make = o => new osb.OpenShellSession({ distro: 'Ubuntu', image: 'localhost/claude-kit-eval:test', provider: 'codex-eval', accountId: FAKE_ACCOUNT,
+  // Varsayılan sahte oturum Windows'taki yolu taklit eder (WSL köprüsü, WSLENV); Linux'taki yol ayrı testlerde.
+  const make = o => new osb.OpenShellSession({ platform: 'win32', distro: 'Ubuntu', image: 'localhost/claude-kit-eval:test', provider: 'codex-eval', accountId: FAKE_ACCOUNT,
     spawn: (argv, opts = {}) => require('child_process').spawnSync(process.execPath, [FAKE_OS, ...argv], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts }),
     stageRoot: path.join(root, 'stage'), toHost: p => p, marginMs: 1500, ...extra, ...o });
   const session = make({});
@@ -1854,10 +1855,75 @@ test('OpenShell: wsl.exe köprüsü programı ve argümanları kabuksuz, olduğu
   assert.ok(src.includes("const { spawnSync } = require('child_process');") && !/shell:\s*true/.test(src));
 });
 
+test('OpenShell: Windows\'ta WSL köprüsü, Linux\'ta doğrudan çalıştırma; başka işletim sistemi ve Linux\'ta dağıtım reddedilir', () => {
+  assert.strictEqual(osb.hostKind('win32'), 'wsl');
+  assert.strictEqual(osb.hostKind('linux'), 'linux');
+  assert.throws(() => osb.hostKind('darwin'), /Windows \(through WSL\) or on Linux/);
+  const base = { image: 'localhost/claude-kit-eval:test', spawn: () => ({ status: 0 }) };
+  assert.throws(() => new osb.OpenShellSession({ ...base, platform: 'linux', distro: 'Ubuntu' }), /only applies on Windows/);
+  const lin = new osb.OpenShellSession({ ...base, platform: 'linux' });
+  assert.deepStrictEqual([lin.host, lin.distro, lin.toHost('/home/u/.cache/x')], ['linux', null, '/home/u/.cache/x']);
+  const win = new osb.OpenShellSession({ ...base, platform: 'win32' });
+  assert.deepStrictEqual([win.host, win.distro, win.toHost('/home/u/.cache/x')], ['wsl', 'Ubuntu', '\\\\wsl$\\Ubuntu\\home\\u\\.cache\\x']);
+});
+
+test('OpenShell (Linux): program adı PATH\'in yalnızca mutlak girdilerinde aranır; mutlak yol olduğu gibi kalır', () => {
+  const seen = [];
+  const exec = f => { seen.push(f); return f === path.join('/opt/b', 'openshell') || f === path.join('/opt/c', 'openshell'); };
+  // Boş ve göreli girdiler (o anki klasör) atlanır; ilk mutlak eşleşme seçilir.
+  assert.strictEqual(osb.resolveOnPath('openshell', ':.:bin:/opt/a:/opt/b:/opt/c', exec), path.join('/opt/b', 'openshell'));
+  assert.deepStrictEqual(seen, [path.join('/opt/a', 'openshell'), path.join('/opt/b', 'openshell')]);
+  assert.throws(() => osb.resolveOnPath('openshell', '.:bin:', () => true), /not found on PATH/);
+  assert.throws(() => osb.resolveOnPath('../openshell', '/opt/a', () => true), /unexpected program name/);
+  assert.throws(() => osb.resolveOnPath('a/openshell', '/opt/a', () => true), /unexpected program name/);
+  assert.strictEqual(osb.resolveOnPath('/usr/bin/find', '', () => false), '/usr/bin/find');
+});
+
+test('OpenShell (Linux): argümanlar kabuksuz, olduğu gibi programa geçer', () => {
+  const tricky = ['a b;$HOME', '`id`', '"q"', "'s'", '$(echo x)', '\\back', '*', ''];
+  const r = osb.nativeSpawn()([process.execPath, '-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', ...tricky]);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.deepStrictEqual(JSON.parse(r.stdout), tricky);
+});
+
+test('OpenShell (Linux): düzeltme aday ve kontrol sandbox\'larından geçer; hesap kimliği WSLENV olmadan yalnızca ortamdan geçer', () => {
+  const savedWslenv = process.env.WSLENV;
+  delete process.env.WSLENV;
+  let out;
+  try { out = runOs('fix', 'fix-pagination', {}, { platform: 'linux', distro: undefined }); } finally { if (savedWslenv !== undefined) process.env.WSLENV = savedWslenv; }
+  const { r, calls, entries, boxes } = out;
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+  assert.deepStrictEqual(r.changed, ['paginate.js']);
+  const creates = sub(calls, 'create');
+  assert.strictEqual(creates.length, 2);
+  assert.strictEqual(creates[0][creates[0].indexOf('--env-from') + 1], 'CODEX_ACCOUNT_ID');
+  assert.ok(!JSON.stringify(calls).toLowerCase().includes(FAKE_ACCOUNT.toLowerCase()));
+  const withAccount = entries.filter(e => e.argv && e.accountEnv);
+  assert.deepStrictEqual(withAccount.map(e => e.argv.slice(0, 3)), [['openshell', 'sandbox', 'create']]);
+  assert.strictEqual(withAccount[0].wslenv, null);
+  assert.deepStrictEqual(boxes, []);
+});
+
+test('OpenShell (Linux): sonuç kimliği host = linux ve dağıtımsız; ev klasörü kayıtlarda yer tutucuyla yazılır', () => {
+  const env = osEnv({ platform: 'linux', distro: undefined });
+  try {
+    const id = env.session.identity();
+    assert.deepStrictEqual([id.host, id.distro], ['linux', null]);
+    assert.deepStrictEqual(env.boxes(), []);
+    const s = env.make({ platform: 'linux', distro: undefined });
+    s.wslHome = '/home/someone';
+    assert.strictEqual(s.redact('at /home/someone/.cache/x'), 'at <home>/.cache/x');
+    const w = env.make({ platform: 'win32', distro: 'Ubuntu' });
+    w.wslHome = '/home/someone';
+    assert.strictEqual(w.redact('at /home/someone/.cache/x'), 'at <wsl-home>/.cache/x');
+  } finally { env.cleanup(); }
+});
+
 test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude modelleri ve Windows seçenekleri reddedilir', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
   try {
     const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
+    testHooks.platform = 'win32';
     assert.strictEqual(runModule.parseArgs(base).backend, 'windows');
     const on = ['--backend', 'openshell', '--openshell-image', 'localhost/claude-kit-eval:2026-11-28', '--openshell-codex-home', home];
     const a = runModule.parseArgs([...base, ...on]);
@@ -1873,7 +1939,16 @@ test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude mo
     assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', ...on]), /Claude/);
     assert.throws(() => runModule.parseArgs([...base, '--openshell-image', 'x:y']), /yalnızca --backend openshell/);
     assert.throws(() => runModule.parseArgs([...base, '--backend']), /bir değer ister/);
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    // Linux'ta OpenShell aynı makinede çalışır: dağıtım yok, seçenek verilirse reddedilir (sessizce yok sayılmaz).
+    testHooks.platform = 'linux';
+    const l = runModule.parseArgs([...base, ...on]);
+    assert.deepStrictEqual([l.backend, l.openshellDistro, l.openshellProvider], ['openshell', null, 'codex-eval']);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--openshell-distro', 'Ubuntu']), /yalnızca Windows/);
+    assert.throws(() => runModule.parseArgs([...base, '--openshell-distro', 'Ubuntu']), /yalnızca --backend openshell/);
+    // Başka bir işletim sisteminde OpenShell arka ucu açılmaz.
+    testHooks.platform = 'darwin';
+    assert.throws(() => runModule.parseArgs([...base, ...on]), /Windows \(WSL\) ve Linux/);
+  } finally { delete testHooks.platform; fs.rmSync(home, { recursive: true, force: true }); }
 });
 
 test('OpenShell: hesap kimliği auth.json\'dan okunur; hata mesajı dosyanın içeriğini taşımaz', () => {
@@ -2148,7 +2223,8 @@ test('OpenShell: sonuç klasörünün kimliği CLI, sürücü, imaj, politika, s
     assert.deepStrictEqual(env.boxes(), []);
     const osRec = runModule.runEnvironment(osArgs(env.session), root, root + '-results');
     assert.strictEqual(osRec.backend, 'openshell');
-    assert.deepStrictEqual(Object.keys(osRec.openshell).sort(), ['account', 'cli', 'computeDriver', 'distro', 'image', 'imageTools', 'policies', 'provider']);
+    assert.deepStrictEqual(Object.keys(osRec.openshell).sort(), ['account', 'cli', 'computeDriver', 'distro', 'host', 'image', 'imageTools', 'policies', 'provider']);
+    assert.deepStrictEqual([osRec.openshell.host, osRec.openshell.distro], ['wsl', 'Ubuntu']);
     // Hesabın izi: sabit bağlam anahtarıyla HMAC-SHA256; kimliğin kendisi kayıtta yok, başka bir girişle izi değişir.
     const fp = require('crypto').createHmac('sha256', 'claude-kit model-eval openshell account v1').update(FAKE_ACCOUNT).digest('hex');
     assert.deepStrictEqual(osRec.openshell.account, { fingerprint: fp });

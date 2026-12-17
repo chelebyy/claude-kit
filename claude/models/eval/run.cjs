@@ -5,7 +5,7 @@
 //     [--cyber-access-program <standard|daybreak_blue|daybreak_red>] [--task <id>] [--split <dev|frozen>]
 //     [--repeats <1-10>] [--tasks <görev-klasörü>] [--results <sonuç-klasörü>] [--dry-run] [--untrusted]
 //     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör>
-//       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu>] [--openshell-provider <sağlayıcı, varsayılan codex-eval>]
+//       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu; yalnızca Windows>] [--openshell-provider <sağlayıcı, varsayılan codex-eval>]
 // --tasks: depo dışındaki (ör. özel) bir görev seti; verilirse sonuçlar varsayılan olarak onun yanındaki results/
 // klasörüne yazılır, böylece özel görevlerin cevapları açık depoya girmez.
 // Her görev için: fixture geçici bir klasöre kopyalanır, Codex
@@ -32,8 +32,8 @@ const CLAUDE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 // Görev setinin bölümleri: dev (ayar ve deneme; ölçüm sonucuna göre değiştirilebilir) ve frozen (karar seti;
 // rubrik ve kontroller ilk ölçümden önce commit'lenir, sonra yalnızca yeni bir version ile değişir).
 const SPLITS = new Set(['dev', 'frozen']);
-// Arka uç: windows (bugünkü yol: Codex'in Windows sandbox'ı) ya da openshell (aday ve kontrol WSL2'deki OpenShell
-// sandbox'larında; README "OpenShell arka ucu").
+// Arka uç: windows (bugünkü yol: Codex'in kendi sandbox'ı; Linux'ta da bu adla) ya da openshell (aday ve kontrol
+// OpenShell sandbox'larında: Windows'ta WSL2'deki, Linux'ta aynı makinedeki; README "OpenShell arka ucu").
 const BACKENDS = new Set(['windows', 'openshell']);
 const OPENSHELL_FLAGS = { '--backend': 'backend', '--openshell-distro': 'openshellDistro', '--openshell-image': 'openshellImage',
   '--openshell-provider': 'openshellProvider', '--openshell-codex-home': 'openshellCodexHome' };
@@ -108,9 +108,17 @@ function parseBackend(a) {
   if (a.codexWindowsSandbox !== undefined || a.codexAuthStore !== undefined) {
     throw new Error('--codex-windows-sandbox ve --codex-auth-store --backend openshell ile kullanılmaz (aday sandbox içinde, yer tutucu giriş dosyasıyla çalışır)');
   }
-  a.openshellDistro = a.openshellDistro || 'Ubuntu';
+  // Windows'ta OpenShell WSL'deki bir dağıtımda, Linux'ta aynı makinede çalışır; dağıtım seçeneği Linux'ta reddedilir
+  // (sessizce yok sayılsa kullanıcı başka bir ortamda ölçtüğünü sanabilirdi).
+  const platform = testHooks.platform || process.platform;
+  if (platform === 'linux') {
+    if (a.openshellDistro !== undefined) throw new Error('--openshell-distro yalnızca Windows\'ta (WSL) kullanılır; Linux\'ta OpenShell aynı makinede çalışır');
+    a.openshellDistro = null;
+  } else if (platform === 'win32') {
+    a.openshellDistro = a.openshellDistro || 'Ubuntu';
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(a.openshellDistro)) throw new Error('--openshell-distro geçerli bir WSL dağıtım adı olmalı');
+  } else throw new Error('--backend openshell yalnızca Windows (WSL) ve Linux\'ta çalışır');
   a.openshellProvider = a.openshellProvider || 'codex-eval';
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(a.openshellDistro)) throw new Error('--openshell-distro geçerli bir WSL dağıtım adı olmalı');
   if (!SLUG_RE.test(a.openshellProvider)) throw new Error('--openshell-provider geçerli bir sağlayıcı adı olmalı');
   if (typeof a.openshellImage !== 'string' || !IMAGE_RE.test(a.openshellImage)) throw new Error('--openshell-image <imaj> gerekir (ör. localhost/claude-kit-eval:2026-11-28)');
   if (typeof a.openshellCodexHome !== 'string' || !fs.existsSync(a.openshellCodexHome) || !fs.statSync(a.openshellCodexHome).isDirectory()) {
@@ -408,7 +416,7 @@ function readAccountId(codexHome) {
 // OpenShell oturumu a.openshell'e sayılamaz (enumerable olmayan) bir alan olarak bağlanır: hiçbir JSON kaydına girmez.
 function attachOpenShell(a) {
   const make = testHooks.openshellSession || (o => new OpenShellSession(o));
-  const session = make({ distro: a.openshellDistro, image: a.openshellImage, provider: a.openshellProvider,
+  const session = make({ distro: a.openshellDistro, platform: testHooks.platform, image: a.openshellImage, provider: a.openshellProvider,
     accountId: readAccountId(a.openshellCodexHome), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX });
   Object.defineProperty(a, 'openshell', { value: session, enumerable: false, configurable: true });
   return session;

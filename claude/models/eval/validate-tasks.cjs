@@ -4,7 +4,7 @@
 // görevlerde ana süreçte dürüst olup her adımda aynı cevabı veren bir çözüm doğrulayıcıdan geçmez; güvenlik
 // ve bölümlü görevlerin rubric.md'si, kilitli inceleme görevlerinin claims listesi vardır.
 // Kullanım: node claude/models/eval/validate-tasks.cjs [<görev-klasörü>]   (varsayılan: depodaki tasks/)
-//   [--backend openshell --openshell-image <imaj> [--openshell-distro <WSL dağıtımı>]]
+//   [--backend openshell --openshell-image <imaj> [--openshell-distro <WSL dağıtımı; yalnızca Windows>]]
 // Kontroller görev setinin kendi dosyalarını (depo içeriği) Node izin modeliyle çalıştırır; güvenilmeyen bir görev
 // setini bununla çalıştırma. --backend openshell: üç koşul çalıştırıcının OpenShell kontrol yolundan (ayrı, ağsız
 // bir sandbox; her süreç kendi klasöründe) geçer; kontrol çalışamazsa görev geçmez.
@@ -145,7 +145,7 @@ function validateTask(t, opts = {}) {
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
-  let dir, backend = 'windows', image, distro = 'Ubuntu', untrustedFlag = false;
+  let dir, backend = 'windows', image, distro, untrustedFlag = false;
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const val = () => { const v = argv[++i]; if (v === undefined || v.startsWith('--')) { console.error(`${k} bir değer ister`); process.exit(2); } return v; };
@@ -156,10 +156,12 @@ if (require.main === module) {
     else if (!k.startsWith('--') && dir === undefined) dir = path.resolve(k);
     else { console.error(`bilinmeyen argüman: ${k}`); process.exit(2); }
   }
-  if (!['windows', 'openshell'].includes(backend) || (backend === 'openshell' ? !image || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/.test(image) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(distro) : image !== undefined)) {
+  if (!['windows', 'openshell'].includes(backend) || (backend === 'openshell' ? !image || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/.test(image) || (distro !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(distro)) : image !== undefined || distro !== undefined)) {
     console.error('--backend windows|openshell; openshell için --openshell-image <imaj> gerekir');
     process.exit(2);
   }
+  // Linux'ta OpenShell aynı makinede çalışır: dağıtım seçeneği yalnızca Windows'ta (WSL) geçerlidir.
+  if (distro !== undefined && process.platform !== 'win32') { console.error('--openshell-distro yalnızca Windows\'ta (WSL) kullanılır'); process.exit(2); }
   dir = dir || path.join(__dirname, 'tasks');
   // Yazarı güvenilmeyen set (özel kök ya da --untrusted): kontroller yalnızca OpenShell'de; çıktı içeriksizdir (görev kimliği,
   // aşama ve sonuç; yazarın metni, doğrulayıcı notları ya da kontrol çıktısı yazılmaz).
