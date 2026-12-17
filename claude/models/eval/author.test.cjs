@@ -266,3 +266,85 @@ test('probe: .cmd yorumlayıcıyla denenir; başlatma hatası (ENOENT dışı) a
   assert.strictEqual(o.claude, false);
   assert.strictEqual(o.readPlanted, false);
 });
+
+test('Linux: codex ya da claude taşıyan klasör PATH\'e girmez (agy ile aynı klasörde olsalar da)', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-shared-bin-'));
+  const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  fs.writeFileSync(path.join(d, exe), 'x');
+  for (const name of ['codex', 'claude']) {
+    const f = path.join(d, process.platform === 'win32' ? name + '.cmd' : name);
+    fs.writeFileSync(f, 'x');
+    assert.ok(A.holdsAgentBin(d), name);
+    const env = A.minimalEnv({ HOME: '/h', PATH: d }, path.join(d, exe));
+    assert.ok(!env.PATH.split(path.delimiter).includes(d), name + ' klasörü PATH\'te olmamalı: ' + env.PATH);
+    fs.rmSync(f);
+  }
+  assert.ok(!A.holdsAgentBin(d));
+  assert.ok(A.minimalEnv({ HOME: '/h' }, path.join(d, exe)).PATH.split(path.delimiter).includes(d), 'yalnızca agy varsa klasör PATH\'te kalır');
+});
+
+test('Linux: /run/media, /media ve /mnt altına bağlı diskler sayılır; bağlama listesi okunamazsa çalışmaz', () => {
+  const mounts = ['/dev/a / btrfs rw 0 0', '/dev/b /run/media/u/Win\\040Disk ntfs3 ro 0 0', '/dev/c /mnt btrfs rw 0 0',
+    '/dev/d /mntx btrfs rw 0 0', '/dev/e /media/usb vfat rw 0 0', 'tmpfs /run/user/1000 tmpfs rw 0 0', ''].join('\n');
+  assert.deepStrictEqual(A.linuxMounts(() => mounts), ['/run/media/u/Win Disk', '/mnt', '/media/usb']);
+  assert.deepStrictEqual(A.linuxMounts(() => '/dev/a / btrfs rw 0 0\n'), []);
+  assert.deepStrictEqual(A.linuxMounts(() => { throw new Error('EACCES'); }), ['/proc/self/mounts okunamadı']);
+  if (process.platform === 'linux') assert.deepStrictEqual(A.otherDrives(undefined, undefined, () => mounts), ['/run/media/u/Win Disk', '/mnt', '/media/usb']);
+});
+
+test('oturum ayarı: proje kökü varsayılan olarak reddedilir (Windows C:\\All_Project, öteki sistemlerde ~/All_Project)', () => {
+  const home = tmpHome();
+  const ws = path.join(home, A.PRIVATE_DIR, 'ws1');
+  const want = process.platform === 'win32' ? 'C:\\All_Project' : path.join(home, 'All_Project');
+  assert.ok(A.buildSettings(ws, home).permissions.deny.includes('read_file(' + want + ')'));
+});
+
+test('probe: PATH üzerinden kabukla codex ya da claude başlayabiliyorsa cmdCodex açık sayılır', { skip: process.platform === 'win32' }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-sh-'));
+  const bin = path.join(d, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: {}, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+  const run = () => {
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 60000, env: { PATH: [bin, '/usr/bin', '/bin'].join(':') } });
+    return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  };
+  assert.strictEqual(run().cmdCodex, false, 'PATH\'te codex ya da claude yokken kapalı');
+  for (const name of ['codex', 'claude']) {
+    const f = path.join(bin, name);
+    fs.writeFileSync(f, '#!/bin/sh\necho fake\n');
+    fs.chmodSync(f, 0o755);
+    assert.strictEqual(run().cmdCodex, true, name + ' PATH üzerinden yakalanmalı');
+    fs.rmSync(f);
+  }
+});
+
+test('--preflight-only: yalnızca ön kontrol çalışır, istek gönderilmez; başka seçenekle verilmez', () => {
+  assert.strictEqual(A.parseArgs(['--preflight-only']).preflightOnly, true);
+  const abs = path.resolve('/x');
+  for (const extra of [['--dry-run'], ['--timeout', '600'], ['--workspace', abs], ['--log', abs]]) {
+    assert.throws(() => A.parseArgs(['--preflight-only', ...extra]), /başka seçenekle verilmez/, extra.join(' '));
+    assert.throws(() => A.parseArgs([...extra, '--preflight-only']), /başka seçenekle verilmez|bir değer ister/, extra.join(' '));
+  }
+  assert.throws(() => A.runAuthor({ preflightOnly: true, dryRun: true }, { home: tmpHome(), drivesFn: () => [], bin: ['x'] }), /başka seçenekle/);
+  for (const probe of ['ok', 'open']) {
+    const home = tmpHome();
+    const f = fakeRun(home, { probe });
+    const out = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+    assert.strictEqual(out.ok, probe === 'ok', JSON.stringify(out));
+    if (probe === 'open') assert.match(out.preflight, /sandbox açık: readPlanted/);
+    const calls = f.calls();
+    assert.strictEqual(calls.length, 1, 'yalnızca ön kontrol');
+    assert.strictEqual(calls[0].args[calls[0].args.indexOf('--model') + 1], A.PREFLIGHT_MODEL);
+    assert.deepStrictEqual(calls[0].settings.permissions.allow, []);
+    assert.ok(!Object.keys(calls[0].env).some(k => /KEY|TOKEN|PROXY/i.test(k)));
+    assert.deepStrictEqual(fs.readdirSync(path.join(home, A.PRIVATE_DIR)).filter(n => /preflight/.test(n)), []);
+  }
+  const home = tmpHome();
+  const f = fakeRun(home, { probe: 'ok' });
+  assert.throws(() => A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => ['/run/media/u/x'], bin: f.bin, findBin: noBins }), /bağlı sürücü var/);
+  fs.rmSync(path.join(home, A.PRIVATE_DIR), { recursive: true });
+  assert.throws(() => A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins }), /özel kök yok/);
+  assert.strictEqual(f.calls().length, 0);
+});
