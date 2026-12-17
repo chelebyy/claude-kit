@@ -162,6 +162,22 @@ function codexCommand() {
 
 const testHooks = {};
 
+// parseBackend'deki Linux kuralının başlatma anındaki ikinci kontrolü (ayrıştırmadan geçmeyen çağrılar için:
+// dışa açık evaluate() ya da testHooks.platform'u değiştiren bir sarmalayıcı). Gerçek işletim sistemine bakar,
+// testHooks.platform'a değil: Linux'ta Codex adayı ana makinede (OpenShell dışında) gerçek codex ikilisiyle
+// başlatılmaz. Testlerin sahte codex'i (başka bir dosya) bu kontrole takılmaz; gerçek codex'e giden bir bağlantı
+// takılır (gerçek yollar karşılaştırılır).
+function assertNoHostCodexOnLinux(cli, platform = process.platform) {
+  if (platform !== 'linux') return;
+  const parts = [cli.cmd, ...(cli.pre || [])].map(String);
+  const real = x => { try { return fs.realpathSync(x); } catch { return x; } };
+  let codex = null;
+  try { codex = real(resolveExe('codex')); } catch {}
+  if (parts.some(x => /^codex(\.js)?$/.test(path.basename(x)) || /^codex(\.js)?$/.test(path.basename(real(x))) || (codex && real(x) === codex))) {
+    throw new Error('Linux\'ta Codex adayı ana makinede çalıştırılmaz: yalnızca --backend openshell (README "OpenShell arka ucu")');
+  }
+}
+
 // Klasördeki her girdiyi göreli yol → içerik özeti olarak çıkarır. Bağlantılar izlenmez;
 // dosya ya da klasör olmayan her girdi (bağlantı, junction vb.) ve birden fazla adı olan dosya
 // (sabit bağlantı: nlink > 1, başka bir yerdeki dosyayla aynı içerik) ayrı bir işaretle kaydedilir.
@@ -1359,6 +1375,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       ({ r, durationMs } = osRun);
     } else {
       const cli = isClaude ? (testHooks.claudeCommand || claudeCommand)() : (testHooks.codexCommand || codexCommand)();
+      if (!isClaude) assertNoHostCodexOnLinux(cli);
       const t0 = Date.now();
       // Claude Code çalışma klasörünü cwd'den alır (Codex -C ile).
       r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, ...(isClaude ? { cwd: work } : {}) });
@@ -1975,5 +1992,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

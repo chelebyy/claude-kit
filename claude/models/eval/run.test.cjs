@@ -1749,6 +1749,43 @@ test('Linux\'ta Codex adayı --backend windows ile (varsayılan dahil) reddedili
   } finally { delete testHooks.platform; }
 });
 
+test('başlatma anı: Linux\'ta gerçek codex ana makinede başlatılmaz (testHooks.platform ve parseArgs atlansa da)', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-hostcodex-')));
+  try {
+    const bin = path.join(dir, 'codex');
+    fs.writeFileSync(bin, '#!/bin/sh\n');
+    const link = path.join(dir, 'cx');
+    try { fs.symlinkSync(bin, link); } catch {}
+    const rule = /Linux'ta Codex adayı ana makinede çalıştırılmaz/;
+    assert.throws(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'linux'), rule);
+    if (fs.existsSync(link)) assert.throws(() => runModule.assertNoHostCodexOnLinux({ cmd: link, pre: [] }, 'linux'), rule);
+    assert.throws(() => runModule.assertNoHostCodexOnLinux({ cmd: process.execPath, pre: [path.join(dir, 'codex.js')] }, 'linux'), rule);
+    // Testlerin sahte codex'i ve öteki platformlar etkilenmez.
+    assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: process.execPath, pre: [FAKE] }, 'linux'));
+    assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'win32'));
+    assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'darwin'));
+    // Gerçek bir Linux makinesinde: evaluate() doğrudan çağrılsa ve testHooks.platform başka bir şey dese de codex başlatılmaz.
+    if (process.platform === 'linux') {
+      const marker = path.join(dir, 'ran');
+      fs.writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+      const prevCmd = testHooks.codexCommand;
+      const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+      try {
+        testHooks.platform = 'win32';
+        testHooks.codexCommand = () => ({ cmd: bin, pre: [] });
+        const r = evaluate({ ...args, provider: 'codex', backend: 'windows' }, load('fix-pagination'), outDir);
+        assert.match(String(r.error), rule);
+        assert.strictEqual(r.pass, null);
+        assert.strictEqual(fs.existsSync(marker), false, 'codex başlatıldı');
+      } finally {
+        testHooks.codexCommand = prevCmd;
+        delete testHooks.platform;
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('sonuç kökü görev setiyle aynı, bir görev klasörünün içinde ya da görev setinin üstündeyse görev dosyaları okunmadan durur', () => {
   const { root, tasks } = layoutSet();
   try {
