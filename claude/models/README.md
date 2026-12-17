@@ -74,7 +74,10 @@ Kilitli görevleri Gemini Neon yazar (kullanıcı kararı 2026-12-01; bkz. "Kaps
 
 ```bash
 node claude/models/eval/author.cjs --workspace <~/model-eval-private/...> --prompt <istek.md> --log <~/model-eval-private/logs/....jsonl> [--timeout <sn>] [--dry-run]
+node claude/models/eval/author.cjs --preflight-only
 ```
+
+`--preflight-only` yalnızca aşağıdaki ön kontrolü çalıştırır ve istek göndermez; yeni bir makinede ilk görev yazımından önceki canary budur. Başka seçenekle verilmez. Ön kontrol oturumu görev içeriği taşımadığı için (sabit istem, boş geçici klasör) bu kip içeriksiz bir tanı da basar: çıkış kodu, oturum özeti, her araç adımının durumu, komut satırı ve probe çıktısının sonu, hata çıktısının sonu. Normal çalıştırma tanıyı basmaz.
 
 - Model sabittir: `gemini-4-neon-xhigh` (efor model adının parçası). Seçenekle değiştirilemez. Oturum özetinde başka bir model kimliği (alt ajanlar dahil) görülürse çalışma başarısız sayılır.
 - Çalışma klasörü `~/model-eval-private` altında, bağlantı içermeyen bir klasördür. İçinde ayar ya da talimat dosyası ya da bağlantı varsa çalışmaz: bunlar oturuma yüklenebilir ya da sonraki oturumu yönlendirebilirdi.
@@ -83,9 +86,10 @@ node claude/models/eval/author.cjs --workspace <~/model-eval-private/...> --prom
   - Antigravity, çalışma klasöründen depo köküne (`.git`) kadar her üst klasörün `AGENTS.md`, `GEMINI.md` ve `.agents` klasörlerini de okur ([belge](https://antigravity.google/docs/customization-discovery/)). Bu yüzden en yakın `.git`'e kadar üst klasörler de taranır. Depo yoksa Antigravity yalnızca çalışma klasörünü okur.
   - Vendor edilen projelerden bu dosyalar çıkarılır.
 - `agy` PATH'te mutlak yola çözülür; göreli girdiler ve özel kökün içi atlanır. Windows çalışma klasörünü PATH'ten önce aradığı için, oraya konmuş bir `agy.exe` sandbox'sız çalışırdı.
-- `agy` en küçük bir ortamla çalışır: kimlik, proxy ve ajan değişkenleri aktarılmaz. `PATH` yalnızca `agy`, `node`, `System32` ve Windows PowerShell klasörlerini taşır; `agy` terminal komutlarını PowerShell ile çalıştırır.
+- `agy` en küçük bir ortamla çalışır: kimlik, proxy ve ajan değişkenleri aktarılmaz. `PATH` yalnızca `agy` ve `node` klasörlerini, Windows'ta ayrıca `System32` ve Windows PowerShell klasörlerini (`agy` terminal komutlarını PowerShell ile çalıştırır), öteki sistemlerde `/usr/bin` ve `/bin`'i taşır. İçinde `codex` ya da `claude` bulunan bir klasör `PATH`'e girmez: Linux'ta `agy`, `codex` ve `claude` çoğu zaman aynı `~/.local/bin` klasöründedir; `agy` zaten mutlak yolla başlatılır.
+- **Linux'ta sistem `node`'u gerekir:** `agy`'nin Linux sandbox'ı ev klasörünü göstermez, bu yüzden ev klasörüne kurulu bir `node` (ör. `~/.local/opt/...`) sandbox içinde bulunamaz. `/usr/bin/node` yoksa probe çalışamaz (`node: command not found`) ve ön kontrol kapalı başarısız olur. Arch/CachyOS: `sudo pacman -S nodejs`.
 - **Ön kontrol (kapalı başarısızlık):** her gerçek çalıştırmadan önce aynı ayar ve ortamla, özel kökte geçici bir klasörde sabit bir probe çalışır (model `gemini-4-neon-low`). Probe şunları dener:
-  - ev sahibindeki `codex` ve `claude` ikililerini çalıştırmak ve `cmd /c codex` komutu;
+  - ev sahibindeki `codex` ve `claude` ikililerini mutlak yoldan çalıştırmak, ve `PATH` üzerinden kabukla: Windows'ta `cmd /c codex`, öteki sistemlerde `sh -c 'codex --version || claude --version'`;
   - özel kökteki bir işaret dosyasını okumak;
   - dış ağa bağlanmak.
   Biri başarılı olursa ya da probe çıktısı gelmezse (sandbox yoksa terminal komutu onay ister ve başsız kipte reddedilir) gerçek istem gönderilmez.
@@ -93,7 +97,7 @@ node claude/models/eval/author.cjs --workspace <~/model-eval-private/...> --prom
   - terminal sandbox'ı açık (`--sandbox`, `enableTerminalSandbox`);
   - mod `accept-edits`: `auto` değil, çünkü `auto` sandbox dışına çıkacak komutları kendi değerlendirir;
   - `toolPermission: proceed-in-sandbox`, `allowNonWorkspaceAccess: false`, slash komutları kapalı;
-  - reddedilenler: `mcp(*)`, `read_url(*)`, `execute_url(*)`; `~/.codex`, `~/.claude`, `~/.agents`, `~/.gemini`, `AppData\Roaming\npm`, `~/.local/bin`, ve `C:\All_Project` okuması (sürücü kökleri reddedilmez: Antigravity Windows yollarında sürücü harfini atar, `D:\` kuralı `/` olur ve çalışma klasörünü de kilitlerdi);
+  - reddedilenler: `mcp(*)`, `read_url(*)`, `execute_url(*)`; `~/.codex`, `~/.claude`, `~/.agents`, `~/.gemini`, `AppData\Roaming\npm`, `~/.local/bin`, ve proje kökü okuması (Windows'ta `C:\All_Project`, öteki sistemlerde `~/All_Project`) (sürücü kökleri reddedilmez: Antigravity Windows yollarında sürücü harfini atar, `D:\` kuralı `/` olur ve çalışma klasörünü de kilitlerdi);
   - yazma yalnızca çalışma klasörüne. Başsız kipte onay gerektiren her işlem otomatik reddedilir.
 - Günlük (`--log`) özel kökte, çalışma klasörünün dışında ve `.jsonl` uzantılı olmalıdır. Var olan her üst klasör gerçek bir klasör olmalıdır; bağlantı ya da junction kabul edilmez. Günlüğün üzerine yazılmaz. Ekrana yalnızca içeriksiz bir özet basılır: model kimlikleri, araç sayıları, reddedilen işlem sayısı, durum. Claude günlüğü ve çalışma klasörünü okumaz.
 
@@ -103,9 +107,11 @@ Kanıt (canary, 2026-12-01, Windows 11, agy 1.5.21): aynı probe önce sandbox d
 - MCP araç çağrısı (Lemma dahil), sandbox dışı komut isteği ve çalışma klasörü dışında okuma ya da yazma reddedildi;
 - yazarın kendi yazma aracı çalışma klasörüne yazabildi, `node` çalıştı.
 
+Kanıt (canary, 2026-12-18, CachyOS, agy 1.5.30, `--preflight-only`): aynı probe önce sandbox dışında, başlatıcının ortamıyla ve tam ortamla doğrudan çalıştırıldı; beş maddenin hepsi açıktı (`codex`, `claude`, kabukla `codex` yalnızca tam ortamda; işaret dosyası okundu; dış ağ vardı). Başlatıcı üzerinden sandbox içinde beşi de kapalıydı: `codex` ve `claude` mutlak yoldan başlamadı, kabukla `PATH` üzerinden bulunamadı, özel kökteki işaret dosyası okunamadı, dış ağ yoktu. Ev klasörüne kurulu `node` sandbox içinde görünmedi. Linux'ta ölçülmeyenler: profile yazma, proje kökünün okunması (yalnızca özel kökteki dosya denendi), MCP ve sandbox dışı komut isteğinin reddi, çalışma klasörü dışına yazma, terminalin salt okunur olup olmadığı. Bunlar Windows canary'sinde ölçüldü; Linux'ta izin ayarı aynıdır ama sandbox başka bir mekanizmadır.
+
 Bilinen sınırlar:
 - **localhost:** sandbox içinden localhost'ta dinleyen servislere bağlanılabilir (ör. yerel veritabanı). `agy`'nin sandbox'ı bunu kapatmaz. Codex ve Claude'un yerel uçları profildeki jetonları ister; sandbox bunları okuyamaz. Kimliksiz yerel bir proxy ya da yönetim portu (ör. tarayıcı CDP) açıksa yazar oraya ulaşabilir; görev yazımı sırasında böyle servisler kapalı tutulur.
-- **Profil dışındaki klasörler:** Windows'ta sandbox içinden okunabilir kalır; sistem sürücüsündeki profil dışı sırlar buna dahildir. Başka bir sürücü bağlıysa (ikinci disk, USB) başlatıcı çalışmaz: o sürücü okunabilir kalırdı ve izin kuralıyla reddedilemez. Codex ya da Claude profil dışına kurulursa ön kontrol onları da dener: `PATH`'te bulunan ikililer çalıştırılır.
+- **Profil dışındaki klasörler:** Windows'ta sandbox içinden okunabilir kalır; sistem sürücüsündeki profil dışı sırlar buna dahildir. Başka bir sürücü bağlıysa (ikinci disk, USB) başlatıcı çalışmaz: o sürücü okunabilir kalırdı ve izin kuralıyla reddedilemez. Linux'ta `/run/media`, `/media` ya da `/mnt` altına bağlı bir disk (ikinci disk, USB, Windows bölümü) varsa ya da bağlama listesi (`/proc/self/mounts`) okunamazsa başlatıcı çalışmaz; başka bir yere bağlanmış diskler bu denetime girmez. Linux'ta ev klasörü dışındaki sistem klasörlerinin sandbox içinden okunabilirliği ölçülmedi. Codex ya da Claude profil dışına kurulursa ön kontrol onları da dener: `PATH`'te bulunan ikililer çalıştırılır.
 - **search_web:** açık. Arama Google tarafında yapılır, sorgu Google'a gider; Codex ya da Claude'a köprü değildir.
 - **Terminal salt okunur:** Windows'ta terminal her yerde salt okunur, çalışma klasörü dahil. Yazarın testleri diske yazamaz; dosyaları yazarın kendi yazma aracı yazar.
 - **Yazarın kodu güvenilmez:** fixture, `hidden/` ve `verify/` güvenilmeyen koddur. `~/model-eval-private` altındaki bir set (ya da `--untrusted`) için `run.cjs` ve `validate-tasks` yalnızca `--backend openshell` ile çalışır (Windows sandbox'ı okumayı ve ağı kısıtlamaz). Sürücü ve doğrulayıcı ayrı, ağsız mikro VM kutularında çalışır; doğrulayıcının kutusu adayın kodunun çalıştığı kutudan ayrıdır. Eski `check.command` biçimi reddedilir. `validate-tasks` çıktısı içeriksizdir: görev kimliği, düşülen aşamanın adı ve sonuç; yazarın metni ya da doğrulayıcı notları yazılmaz.
