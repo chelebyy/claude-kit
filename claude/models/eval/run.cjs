@@ -100,8 +100,16 @@ function parseBackend(a) {
   if (a.backend === undefined) a.backend = 'windows';
   else if (!BACKENDS.has(a.backend)) throw new Error('--backend: windows|openshell');
   const given = Object.values(OPENSHELL_FLAGS).filter(k => k !== 'backend' && a[k] !== undefined);
+  const platform = testHooks.platform || process.platform;
   if (a.backend !== 'openshell') {
     if (given.length) throw new Error('--openshell-* seçenekleri yalnızca --backend openshell ile kullanılır');
+    // Linux'ta Codex'in kendi sandbox'ı yazmayı kısıtlar ama okumayı kısıtlamaz (ölçüldü 2026-12-16: aday
+    // ~/.codex/auth.json, özel görev seti ve ~/.ssh okunabildi) ve aday ağa çıkabilir. Bu yüzden Linux'ta Codex
+    // adayları yalnızca OpenShell'de çalışır. Claude adaylarının araçlarını Claude Code'un izin sistemi çalışma
+    // klasörüyle sınırlar (README "Bilinen sınırlar"); OpenShell onları henüz çalıştırmadığı için bu yol onlara açık kalır.
+    if (platform === 'linux' && a.provider !== 'claude') {
+      throw new Error('Linux\'ta Codex adayları yalnızca --backend openshell ile çalışır: Codex\'in kendi sandbox\'ı Linux\'ta okumayı kısıtlamaz (README "OpenShell arka ucu")');
+    }
     return;
   }
   if (a.provider === 'claude') throw new Error('--backend openshell şimdilik yalnızca Codex adaylarını çalıştırır; Claude modelleri için --backend windows');
@@ -110,7 +118,6 @@ function parseBackend(a) {
   }
   // Windows'ta OpenShell WSL'deki bir dağıtımda, Linux'ta aynı makinede çalışır; dağıtım seçeneği Linux'ta reddedilir
   // (sessizce yok sayılsa kullanıcı başka bir ortamda ölçtüğünü sanabilirdi).
-  const platform = testHooks.platform || process.platform;
   if (platform === 'linux') {
     if (a.openshellDistro !== undefined) throw new Error('--openshell-distro yalnızca Windows\'ta (WSL) kullanılır; Linux\'ta OpenShell aynı makinede çalışır');
     a.openshellDistro = null;

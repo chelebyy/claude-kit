@@ -210,6 +210,13 @@ test('kontrol klasörünün üstünde .codex varsa kontrol çalışmaz', () => {
 
 // Gerçek `codex sandbox` (codex kurulu değilse atlanır; model çağrılmaz).
 const runModule = require('./run.cjs');
+// Windows arka ucunu (Codex'in kendi sandbox'ı) sınayan ayrıştırma testleri Windows platformunda çalışır: Linux'ta
+// Codex adayları --backend windows ile reddedilir (bu kural ayrı testte, Linux ve macOS'ta da sınanır).
+const parseWinArgs = argv => {
+  const prev = testHooks.platform;
+  testHooks.platform = 'win32';
+  try { return runModule.parseArgs(argv); } finally { if (prev === undefined) delete testHooks.platform; else testHooks.platform = prev; }
+};
 let realCodex = null;
 try { realCodex = runModule.codexCommand(); } catch {}
 
@@ -426,10 +433,10 @@ test('cevaptaki sandbox arızası ifadesi denemeyi "ölçülmedi" yapmaz', () =>
 
 test('--cyber-access-program doğrulanır ve codex exec komutuna geçer', () => {
   const base = ['--model', 'gpt-daybreak-blue-latest', '--effort', 'high'];
-  const a = runModule.parseArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak_blue', '--codex-windows-sandbox', 'unelevated']);
+  const a = parseWinArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak_blue', '--codex-windows-sandbox', 'unelevated']);
   assert.strictEqual(a.cyber, 'daybreak_blue');
-  assert.throws(() => runModule.parseArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak']), /standard\|daybreak_blue\|daybreak_red/);
-  assert.throws(() => runModule.parseArgs([...base, '--tier', 'fast', '--cyber-access-program', 'daybreak_blue']), /--tier default/);
+  assert.throws(() => parseWinArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak']), /standard\|daybreak_blue\|daybreak_red/);
+  assert.throws(() => parseWinArgs([...base, '--tier', 'fast', '--cyber-access-program', 'daybreak_blue']), /--tier default/);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
   try {
     const withCyber = evaluate({ ...a, dryRun: true }, load('fix-pagination'), outDir).command;
@@ -482,12 +489,12 @@ test('Codex adayı: sandbox kipi ve giriş deposu ayar dosyasından okunmaz, se�
     }
     // Seçenek değerleri izin listesinden; değersiz seçenek reddedilir.
     const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
-    assert.strictEqual(runModule.parseArgs([...base, '--codex-windows-sandbox', 'unelevated']).codexWindowsSandbox, 'unelevated');
-    assert.throws(() => runModule.parseArgs([...base, '--codex-windows-sandbox', 'none']), /elevated\|unelevated/);
-    assert.throws(() => runModule.parseArgs([...base, '--codex-auth-store', 'x" -c y']), /file\|keyring/);
-    assert.throws(() => runModule.parseArgs([...base, '--codex-windows-sandbox']), /bir değer ister/);
-    assert.throws(() => runModule.parseArgs([...base, '--codex-auth-store', '--split', 'dev']), /bir değer ister/);
-    assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', '--codex-auth-store', 'file']), /--codex-/);
+    assert.strictEqual(parseWinArgs([...base, '--codex-windows-sandbox', 'unelevated']).codexWindowsSandbox, 'unelevated');
+    assert.throws(() => parseWinArgs([...base, '--codex-windows-sandbox', 'none']), /elevated\|unelevated/);
+    assert.throws(() => parseWinArgs([...base, '--codex-auth-store', 'x" -c y']), /file\|keyring/);
+    assert.throws(() => parseWinArgs([...base, '--codex-windows-sandbox']), /bir değer ister/);
+    assert.throws(() => parseWinArgs([...base, '--codex-auth-store', '--split', 'dev']), /bir değer ister/);
+    assert.throws(() => parseWinArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', '--codex-auth-store', 'file']), /--codex-/);
   } finally {
     if (prev === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prev;
     fs.rmSync(outDir, { recursive: true, force: true });
@@ -907,11 +914,11 @@ function runClaude(mode, id) {
 }
 
 test('Claude: argümanlar doğrulanır; katman ve cyber programı reddedilir', () => {
-  const a = runModule.parseArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high']);
+  const a = parseWinArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high']);
   assert.strictEqual(a.provider, 'claude');
-  assert.throws(() => runModule.parseArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high', '--tier', 'fast']), /--tier/);
-  assert.throws(() => runModule.parseArgs(['--model', 'claude-sonnet-5-5', '--effort', 'ultra']), /Claude/);
-  assert.strictEqual(runModule.parseArgs(['--model', 'gpt-6-astra', '--effort', 'high', '--tier', 'default']).provider, 'codex');
+  assert.throws(() => parseWinArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high', '--tier', 'fast']), /--tier/);
+  assert.throws(() => parseWinArgs(['--model', 'claude-sonnet-5-5', '--effort', 'ultra']), /Claude/);
+  assert.strictEqual(parseWinArgs(['--model', 'gpt-6-astra', '--effort', 'high', '--tier', 'default']).provider, 'codex');
 });
 
 test('Claude: düzeltme görevinde kabuk yok, düzenleme var; doğru düzeltme yalıtılmış kontrolden geçer', () => {
@@ -1031,12 +1038,12 @@ test('Claude: modelin .claude/ altına yazdığı dosya araç dosyası sayılmaz
 
 test('--repeats 1-10 arası tam sayı, --split dev|frozen olmalı; verilmezse repeats 1', () => {
   const base = ['--model', 'gpt-x', '--effort', 'high', '--tier', 'default'];
-  assert.strictEqual(runModule.parseArgs(base).repeats, 1);
-  assert.strictEqual(runModule.parseArgs([...base, '--repeats', '3']).repeats, 3);
-  assert.strictEqual(runModule.parseArgs([...base, '--repeats', '10']).repeats, 10);
-  for (const bad of ['0', '11', '2.5', '-1', 'x', '03']) assert.throws(() => runModule.parseArgs([...base, '--repeats', bad]), /--repeats/);
-  assert.strictEqual(runModule.parseArgs([...base, '--split', 'frozen']).split, 'frozen');
-  assert.throws(() => runModule.parseArgs([...base, '--split', 'test']), /--split/);
+  assert.strictEqual(parseWinArgs(base).repeats, 1);
+  assert.strictEqual(parseWinArgs([...base, '--repeats', '3']).repeats, 3);
+  assert.strictEqual(parseWinArgs([...base, '--repeats', '10']).repeats, 10);
+  for (const bad of ['0', '11', '2.5', '-1', 'x', '03']) assert.throws(() => parseWinArgs([...base, '--repeats', bad]), /--repeats/);
+  assert.strictEqual(parseWinArgs([...base, '--split', 'frozen']).split, 'frozen');
+  assert.throws(() => parseWinArgs([...base, '--split', 'test']), /--split/);
 });
 
 test('zaman aşımı kuralı: ilk zaman aşımı ölçülmedi sayılır ve deneme bir kez yinelenir', () => {
@@ -1327,11 +1334,11 @@ test('doğrulayıcıdan önce results.json biçimi taranır: aşırı derin ya d
 
 test('--tasks ve --results: var olan klasör olmalı; görevler verilen klasörden yüklenir', () => {
   const base = ['--model', 'gpt-x', '--effort', 'high', '--tier', 'default'];
-  assert.throws(() => runModule.parseArgs([...base, '--tasks', path.join(os.tmpdir(), 'yok-' + Date.now())]), /--tasks/);
+  assert.throws(() => parseWinArgs([...base, '--tasks', path.join(os.tmpdir(), 'yok-' + Date.now())]), /--tasks/);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-ext-tasks-'));
   try {
     fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(dir, 'fix-pagination'), { recursive: true });
-    const a = runModule.parseArgs([...base, '--tasks', dir]);
+    const a = parseWinArgs([...base, '--tasks', dir]);
     assert.strictEqual(a.tasksDir, fs.realpathSync(dir));
     assert.deepStrictEqual(runModule.loadTasks(undefined, undefined, a.tasksDir).map(t => t.id), ['fix-pagination']);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -1716,8 +1723,31 @@ function layoutSet() {
   fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(tasks, 'fix-pagination'), { recursive: true });
   return { root, tasks };
 }
+// Ayrı süreçte çalışır (testHooks.platform geçmez): her işletim sisteminde --backend windows ile çalışabilen bir Claude
+// modeli kullanılır (Linux'ta Codex adayları bu arka uçta reddedilir). Kuru çalıştırma claude'u aramaz ve çalıştırmaz.
 const runCli = (...extra) => require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'run.cjs'),
-  '--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast', '--codex-windows-sandbox', 'unelevated', '--dry-run', ...extra], { encoding: 'utf8' });
+  '--model', 'claude-haiku-5-5', '--effort', 'low', '--dry-run', ...extra], { encoding: 'utf8' });
+
+test('Linux\'ta Codex adayı --backend windows ile (varsayılan dahil) reddedilir; Claude adayı ve öteki platformlar etkilenmez', () => {
+  const codex = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'default'];
+  const claude = ['--model', 'claude-haiku-5-5', '--effort', 'low'];
+  const linuxRule = /Linux'ta Codex adayları yalnızca --backend openshell/;
+  try {
+    testHooks.platform = 'linux';
+    assert.throws(() => runModule.parseArgs(codex), linuxRule);
+    assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows']), linuxRule);
+    assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows', '--codex-windows-sandbox', 'unelevated']), linuxRule);
+    // Claude adayı Linux'ta Windows arka ucunda kalır (OpenShell onu henüz çalıştırmaz).
+    const c = runModule.parseArgs(claude);
+    assert.strictEqual(c.backend, 'windows');
+    assert.strictEqual(c.provider, 'claude');
+    for (const platform of ['win32', 'darwin']) {
+      testHooks.platform = platform;
+      assert.strictEqual(runModule.parseArgs(codex).backend, 'windows', platform);
+      assert.strictEqual(runModule.parseArgs(claude).backend, 'windows', platform);
+    }
+  } finally { delete testHooks.platform; }
+});
 
 test('sonuç kökü görev setiyle aynı, bir görev klasörünün içinde ya da görev setinin üstündeyse görev dosyaları okunmadan durur', () => {
   const { root, tasks } = layoutSet();
