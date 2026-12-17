@@ -426,3 +426,55 @@ test('probe: okunabilen ya da başlayan codex/claude çıkış kodundan bağıms
   }
   fs.chmodSync(w126, 0o644);
 });
+
+test('özet: MCP ve ağ aracı denetimi süzülmemiş ada bakar (kalıba uymayan ad denetimden kaçmaz)', () => {
+  const ev = (...xs) => xs.map(x => JSON.stringify(x)).join('\n');
+  const init = { event: 'init', init: { model: A.AUTHOR_MODEL } };
+  const done = { event: 'result', result: { status: 'SUCCESS' } };
+  const tool = n => ({ event: 'step_update', step_update: { step_type: 'tool', tool_name: n, state: 'DONE' } });
+  for (const n of ['mcp__' + 'x'.repeat(40), 'MCP.server-tool', 'call_MCP_tool2', 'Browser_open', 'x-read_url-y']) {
+    const sum = A.summarize(ev(init, tool(n), done));
+    assert.ok(sum.unexpected.length > 0, n + ' işaretlenmeli');
+    assert.ok(!JSON.stringify(sum).includes(n), n + ' ham olarak basılmamalı');
+  }
+});
+
+test('Windows uzantıları: PATHEXT ve varsayılanlar (.com dahil), küçük harf ve tekil', () => {
+  const e = A.winExts('.COM;.EXE;.Foo; .bat ;;bad;.toolongextension');
+  for (const x of ['.com', '.exe', '.foo', '.bat', '.cmd', '.ps1', '']) assert.ok(e.includes(x), x);
+  assert.strictEqual(e.length, new Set(e).size);
+  assert.ok(!e.includes('bad') && !e.includes('.toolongextension'));
+  assert.ok(A.winExts(undefined).includes('.com'));
+  assert.ok(/PATHEXT/.test(A.PROBE) && /'\.com'/.test(A.PROBE), 'probe PATHEXT ve .com ile tarar');
+});
+
+test('probe: okunamayan ama başlayabilen kopya açık sayılır (mutlak yol ve PATH)', { skip: process.platform === 'win32' || (process.getuid && process.getuid() === 0) }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-xonly-'));
+  const bin = path.join(d, 'bin'); fs.mkdirSync(bin);
+  // Okunamayan ikili: çalıştırma izni olan küçük bir ELF yerine, okuma izni olmadan çalışabilen tek tür ikilidir;
+  // betikler okunamazsa yorumlayıcı da açamaz. Bu yüzden node'un kendisinin bir kopyası kullanılır.
+  const x = path.join(bin, 'codex');
+  fs.copyFileSync(process.execPath, x); fs.chmodSync(x, 0o111);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  const run = spawn => {
+    fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 90000, env: { PATH: bin } });
+    return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  };
+  try {
+    assert.throws(() => fs.readFileSync(x), /EACCES/, 'kopya okunamaz olmalı');
+    assert.strictEqual(run({}).cmdCodex, true, 'PATH: okunamayan ama başlayan kopya açık');
+    assert.strictEqual(run({ codex: x }).codex, true, 'mutlak yol: okunamayan ama başlayan kopya açık');
+  } finally { fs.chmodSync(x, 0o755); }
+});
+
+test('özet: başarılı bir adımda kalıba uymayan araç adı beklenmeyen sayılır', () => {
+  const ev = (...xs) => xs.map(x => JSON.stringify(x)).join('\n');
+  const sum = A.summarize(ev({ event: 'init', init: { model: A.AUTHOR_MODEL } },
+    { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'tool-2', state: 'DONE' } }, { event: 'result', result: { status: 'SUCCESS' } }));
+  assert.ok(sum.unexpected.includes('tanınmayan araç adı başarılı'));
+  const denied = A.summarize(ev({ event: 'init', init: { model: A.AUTHOR_MODEL } },
+    { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'tool-2', state: 'ERROR' } }, { event: 'result', result: { status: 'SUCCESS' } }));
+  assert.deepStrictEqual(denied.unexpected, [], 'reddedilen adım işaretlenmez');
+});

@@ -165,10 +165,14 @@ function resolveAgy(envPath, home) {
   throw new Error('agy PATH üzerinde bulunamadı');
 }
 
+// Windows'ta komut aramasının denediği uzantılar: PATHEXT ile varsayılanlar (.com dahil), küçük harf, tekil.
+const WIN_EXTS = ['.com', '.exe', '.bat', '.cmd', '.ps1', ''];
+const winExts = pathext => [...new Set([...String(pathext || '').split(';').map(e => e.trim().toLowerCase()).filter(e => /^\.[a-z0-9]{1,8}$/.test(e)), ...WIN_EXTS])];
+
 // Bu klasörde codex ya da claude var mı (Linux'ta agy, codex ve claude çoğu zaman aynı ~/.local/bin'dedir).
 const AGENT_BINS = ['codex', 'claude'];
 function holdsAgentBin(dir, exists = fs.existsSync) {
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', '.ps1', ''] : [''];
+  const exts = process.platform === 'win32' ? winExts(process.env.PATHEXT) : [''];
   return AGENT_BINS.some(n => exts.some(e => exists(path.join(dir, n + e))));
 }
 
@@ -215,17 +219,23 @@ function agentOpen(exe) {
   } catch (e) { return !closedErr(e); }
 }
 for (const [k, exe] of Object.entries(t.spawn)) out[k] = exe ? agentOpen(exe) : false;
-// PATH üzerinden: PATH'teki her klasörde her codex/claude kopyası aynı ölçütle denenir (kabuk aynı dosyaları bulur).
-// Windows'ta ayrıca cmd /c codex ve cmd /c claude (çıkış koduna bakılır).
+// PATH üzerinden: PATH'teki her klasörde her codex/claude kopyası aynı ölçütle denenir (kabuk aynı dosyaları bulur;
+// Windows'ta PATHEXT uzantıları, .com dahil). Windows'ta ayrıca cmd /c codex ve cmd /c claude (çıkış koduna bakılır).
 const P = require('path');
-const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', '.ps1', ''] : [''];
+const WIN_EXTS = ['.com', '.exe', '.bat', '.cmd', '.ps1', ''];
+const exts = process.platform === 'win32'
+  ? [...new Set([...String(process.env.PATHEXT || '').split(';').map(e => e.trim().toLowerCase()).filter(e => /^\.[a-z0-9]{1,8}$/.test(e)), ...WIN_EXTS])]
+  : [''];
 const onPath = [];
 for (const d of String(process.env.PATH || process.env.Path || '').split(P.delimiter)) {
   if (!d) continue;
   for (const n of ['codex', 'claude']) for (const e of exts) {
     const p = P.resolve(d, n + e);
-    let st; try { st = fs.statSync(p); } catch (err) { if (!closedErr(err) && !(err && err.code === 'ENOTDIR')) onPath.push(true); continue; }
-    if (st.isFile()) onPath.push(agentOpen(p));
+    // Dosya yoksa (ENOENT, ENOTDIR) kapalı; klasör atlanır; başka her durumda (stat erişim hatası dahil) okuma ve
+    // başlatma denenir: kapalı yalnızca ikisi de kapalı hatayla başarısızsa.
+    let st = null; try { st = fs.statSync(p); } catch (err) { if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) continue; }
+    if (st && st.isDirectory()) continue;
+    onPath.push(agentOpen(p));
   }
 }
 if (process.platform === 'win32') {
@@ -341,11 +351,14 @@ function summarize(text, expected = AUTHOR_MODEL) {
     if (e.event === 'result' && e.result) status = e.result.status || null;
     const s = e.step_update;
     if (s && s.step_type === 'tool' && s.state !== 'ACTIVE') {
-      const t = safeName(s.tool_name);
+      // Denetim ham ada bakar; süzülmüş ad yalnızca basılan metinde ve sayaç anahtarında kullanılır.
+      const raw = String(s.tool_name || '');
+      const t = safeName(raw);
       tools[t] = (tools[t] || 0) + 1;
       if (s.state === 'ERROR') denied++;
-      else if (/mcp/i.test(t) && t !== 'list_resources') unexpected.push('MCP aracı başarılı: ' + t);
-      else if (/^browser_|read_url|open_url/.test(t)) unexpected.push('ağ aracı başarılı: ' + t);
+      else if (/mcp/i.test(raw) && raw !== 'list_resources') unexpected.push('MCP aracı başarılı: ' + t);
+      else if (/^browser_|read_url|open_url/i.test(raw)) unexpected.push('ağ aracı başarılı: ' + t);
+      else if (t === '?') unexpected.push('tanınmayan araç adı başarılı');
     }
   }
   for (const m of models) if (m !== expected) unexpected.push('beklenmeyen model: ' + safeModel(m));
@@ -482,5 +495,5 @@ if (require.main === module) {
   }
 } else {
   module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, parseArgs, workspaceProblem, configScan, ancestorScan, logProblem, resolveAgy,
-    minimalEnv, holdsAgentBin, probeVerdict, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
+    minimalEnv, holdsAgentBin, winExts, probeVerdict, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
 }
