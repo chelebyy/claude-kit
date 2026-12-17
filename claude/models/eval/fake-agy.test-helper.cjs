@@ -19,5 +19,11 @@ if (/probe\.cjs/.test(args[1])) {
   if (cfg.probe === 'echo') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'echo ' + line }, output: line + '\n' } } });
   else if (cfg.probe !== 'none') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'node probe.cjs' }, output: 'Command output:\n' + line + '\n' } } });
 } else ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE' } });
+if (cfg.leak) {
+  ev.splice(1, 0, { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'read_file', state: 'DONE', tool_info: { parameters: { Path: cfg.leak }, output: cfg.leak } } },
+    { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'ERROR', tool_info: { parameters: { CommandLine: 'cat ' + cfg.leak }, output: cfg.leak } } });
+  process.stderr.write('error: ' + cfg.leak + '\n');
+}
 ev.push({ event: 'result', result: { status: 'SUCCESS', response: 'gizli içerik' } });
 process.stdout.write(ev.map(x => JSON.stringify(x)).join('\n') + '\n');
+if (cfg.exit) process.exitCode = cfg.exit;

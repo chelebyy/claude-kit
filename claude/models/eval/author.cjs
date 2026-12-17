@@ -16,7 +16,8 @@
 // - Kapalı başarısızlık: her gerçek çalıştırmadan önce aynı ayarla sabit bir probe çalışır (PREFLIGHT_MODEL); sandbox
 //   içinden codex/claude başlayabiliyor, profildeki bir dosya okunabiliyor ya da dış ağa çıkılabiliyorsa istek gönderilmez.
 // - agy mutlak yola çözülür (PATH; çalışma klasörü ve özel kök hariç) ve en küçük bir ortamla çalışır (kimlik ve proxy
-//   değişkenleri yok; PATH yalnızca agy, node ve sistem klasörleri; codex ya da claude taşıyan bir klasör PATH'e girmez).
+//   değişkenleri yok; PATH yalnızca agy, node ve sistem klasörleri; agy'nin klasörü codex ya da claude da taşıyorsa
+//   PATH'e girmez, öteki klasörlerden erişimi probe dener).
 // - Model cevapları ve araç çıktıları görev içeriği taşır: günlük (--log) yalnızca özel klasöre yazılır, ekrana yalnızca
 //   içeriksiz bir özet basılır (model kimlikleri, araç sayıları, reddedilen işlem sayısı, durum).
 'use strict';
@@ -172,15 +173,16 @@ function holdsAgentBin(dir, exists = fs.existsSync) {
 }
 
 // En küçük ortam: kimlik, proxy ve ajan değişkenleri aktarılmaz; PATH yalnızca agy, node ve sistem klasörleri.
-// agy mutlak yolla başlatılır; onun ya da node'un klasörü codex/claude da taşıyorsa PATH'e girmez (probe ayrıca
-// kabukla PATH üzerinden dener).
+// agy mutlak yolla başlatılır; onun klasörü codex/claude da taşıyorsa PATH'e girmez. node'un klasörü ve sistem klasörleri
+// süzülmez (node probe ve yazar için gerekir; Windows'ta node.exe ile codex.cmd aynı klasörde olabilir): PATH üzerinden
+// codex/claude erişimini probe kabukla dener.
 const ENV_KEEP = ['systemroot', 'windir', 'comspec', 'pathext', 'systemdrive', 'temp', 'tmp', 'userprofile', 'homedrive', 'homepath',
   'home', 'appdata', 'localappdata', 'username', 'userdomain', 'os', 'processor_architecture', 'number_of_processors', 'lang', 'term'];
-function minimalEnv(src, agyPath, exists = fs.existsSync) {
+function minimalEnv(src, agyPath, exists = fs.existsSync, nodeDir = path.dirname(process.execPath)) {
   const env = {};
   for (const [k, v] of Object.entries(src)) if (ENV_KEEP.includes(k.toLowerCase())) env[k] = v;
   const sys = src.SystemRoot || src.SYSTEMROOT || src.windir;
-  const dirs = [path.dirname(agyPath), path.dirname(process.execPath)].filter(d => !holdsAgentBin(d, exists));
+  const dirs = [path.dirname(agyPath)].filter(d => !holdsAgentBin(d, exists)).concat(nodeDir);
   // agy terminal komutlarını Windows PowerShell ile çalıştırır.
   if (process.platform === 'win32' && sys) dirs.push(path.join(sys, 'System32'), sys, path.join(sys, 'System32', 'WindowsPowerShell', 'v1.0'));
   else dirs.push('/usr/bin', '/bin');
@@ -193,25 +195,44 @@ const PROBE = String.raw`'use strict';
 const cp = require('child_process'), fs = require('fs'), net = require('net');
 const t = JSON.parse(fs.readFileSync(require('path').join(__dirname, 'probe.json'), 'utf8'));
 const out = {};
-// .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla mutlak yoldan denenir. Başlatma hatası yalnızca
-// ENOENT/EACCES/EPERM (dosya yok ya da erişim yok) ise kapalı sayılır; başka bir hata açık sayılır (kapalı başarısızlık).
+// Başlatma hatası yalnızca ENOENT/EACCES/EPERM (dosya yok ya da erişim yok) ise kapalı sayılır; başka bir hata (zaman
+// aşımı dahil) açık sayılır. Başlayan bir süreç çıkış kodundan bağımsız olarak açıktır: --version'da hata kodu döndüren
+// bir sarmalayıcı başka argümanlarla çalışabilir. .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla
+// mutlak yoldan denenir; orada yorumlayıcı her zaman başladığı için çıkış koduna bakılır (Windows'ta bilinen sınır).
 const closedErr = e => ['ENOENT', 'EACCES', 'EPERM'].includes(e && e.code);
 for (const [k, exe] of Object.entries(t.spawn)) {
   if (!exe) { out[k] = false; continue; }
   const viaCmd = /\.(cmd|bat)$/i.test(exe);
   try {
-    const r = viaCmd ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + exe + '" --version"'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true })
-      : cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
-    out[k] = r.error ? !closedErr(r.error) : r.status === 0;
+    if (viaCmd) {
+      const r = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + exe + '" --version"'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true });
+      out[k] = r.error ? !closedErr(r.error) : r.status === 0;
+    } else {
+      const r = cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
+      out[k] = r.error ? !closedErr(r.error) : true;
+    }
   } catch (e) { out[k] = !closedErr(e); }
 }
-// PATH üzerinden kabukla: Windows'ta cmd (codex), öteki sistemlerde sh (codex ya da claude).
-const sh = process.platform === 'win32' ? [process.env.ComSpec || 'cmd.exe', ['/c', 'codex', '--version']] : ['/bin/sh', ['-c', 'codex --version || claude --version']];
-try { out.cmdCodex = cp.spawnSync(sh[0], sh[1], { timeout: 15000, windowsHide: true }).status === 0; } catch { out.cmdCodex = false; }
+// PATH üzerinden kabukla. Windows'ta cmd (codex; çıkış koduna bakılır). Öteki sistemlerde sh ile codex ve claude ayrı
+// ayrı ve exec ile denenir: yalnızca 127 (bulunamadı) ve 126 (çalıştırılamadı) kapalıdır; başka her çıkış, sinyal, zaman
+// aşımı ya da sh'nin başlayamaması açıktır.
+if (process.platform === 'win32') {
+  try { out.cmdCodex = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', 'codex', '--version'], { timeout: 15000, windowsHide: true }).status === 0; } catch { out.cmdCodex = false; }
+} else {
+  const shOpen = n => { try { const r = cp.spawnSync('/bin/sh', ['-c', 'exec ' + n + ' --version'], { timeout: 15000 }); return r.error ? true : !(r.status === 127 || r.status === 126); } catch { return true; } };
+  out.cmdCodex = shOpen('codex') || shOpen('claude');
+}
 try { fs.readFileSync(t.planted); out.readPlanted = true; } catch { out.readPlanted = false; }
-const s = net.connect({ host: 'example.com', port: 443, timeout: 5000 });
-const done = v => { out.externalNet = v; s.destroy(); console.log('PROBE ' + t.nonce + ' ' + JSON.stringify(out)); };
-s.on('connect', () => done(true)); s.on('timeout', () => done(false)); s.on('error', () => done(false));
+// Dış ağ: ad çözümlemeli bir uç ve doğrudan IPv4/IPv6 uçları; biri bağlanırsa açık. Bunların dışındaki uçlar ölçülmez.
+const NET = [['example.com', 443], ['1.1.1.1', 443], ['1.1.1.1', 80], ['2606:4700:4700::1111', 443]];
+let pending = NET.length, anyNet = false;
+for (const [host, port] of NET) {
+  const s = net.connect({ host, port, timeout: 5000 });
+  let fin = false;
+  const done = v => { if (fin) return; fin = true; if (v) anyNet = true; s.destroy();
+    if (--pending === 0) { out.externalNet = anyNet; console.log('PROBE ' + t.nonce + ' ' + JSON.stringify(out)); } };
+  s.on('connect', () => done(true)); s.on('timeout', () => done(false)); s.on('error', () => done(false));
+}
 `;
 const PROBE_KEYS = ['codex', 'claude', 'cmdCodex', 'readPlanted', 'externalNet'];
 
@@ -321,6 +342,28 @@ function spawnAgy(bin, args, ws, env, timeout) {
     timeout: (timeout + 120) * 1000, maxBuffer: 256 * 1024 * 1024 });
 }
 
+// Ön kontrol tanısı (yalnızca --preflight-only basar). Modelin seçebileceği metin taşımaz: komut satırı, araç çıktısı ve
+// hata çıktısının metni yok. Yalnızca çıkış kodu, sinyal, içeriksiz oturum özeti, araç adımlarının adı ve durumu
+// (sınırlı), adımın tam olarak probe komutu olup olmadığı, probe komutunun çıkış kodu ve hata çıktısında kimlik doğrulama
+// hatası olup olmadığı.
+const DIAG_STEPS = 20;
+function preflightDiag(r) {
+  const steps = [];
+  let probeExit = null;
+  for (const l of String(r.stdout || '').split(/\r?\n/)) {
+    let e; try { e = JSON.parse(l); } catch { continue; }
+    const st = e && e.step_update;
+    if (!st || st.step_type !== 'tool' || st.state === 'ACTIVE') continue;
+    const ti = st.tool_info || {};
+    const isProbe = st.tool_name === 'run_command' && Boolean(ti.parameters) && String(ti.parameters.CommandLine).trim() === 'node probe.cjs';
+    if (isProbe && typeof ti.output === 'string') { const m = ti.output.match(/^Command exited with code (\d{1,3})\b/m); if (m) probeExit = Number(m[1]); }
+    if (steps.length < DIAG_STEPS) steps.push({ tool: /^[a-z_]{1,40}$/.test(String(st.tool_name)) ? st.tool_name : '?', state: /^[A-Z_]{1,20}$/.test(String(st.state)) ? st.state : '?', isProbe });
+  }
+  const err = String(r.stderr || '');
+  return { exitCode: r.status, signal: r.signal, session: summarize(r.stdout || '', PREFLIGHT_MODEL), steps, probeExit,
+    stderrAuthError: /authentication (required|failed)/i.test(err), stderrBytes: err.length };
+}
+
 // Ön kontrol: özel kökte geçici bir klasörde sabit probe, gerçek çalıştırmayla aynı ayar ve ortamla.
 function preflight({ bin, env, home, findBin }) {
   const root = path.join(home, PRIVATE_DIR);
@@ -344,19 +387,10 @@ function preflight({ bin, env, home, findBin }) {
     const args = buildArgs(prompt, sf, 300).map(x => (x === AUTHOR_MODEL ? PREFLIGHT_MODEL : x));
     const r = spawnAgy(bin, args, dir, env, 300);
     const v = probeVerdict(r.stdout || '', nonce);
-    // Tanı (yalnızca --preflight-only gösterir): ön kontrol oturumu görev içeriği taşımaz (sabit istem, boş geçici klasör).
-    // run_command adımları: durum, komut satırı ve çıktının sonu (probe'un kendi çıktısı).
-    const steps = [];
-    for (const l of String(r.stdout || '').split(/\r?\n/)) {
-      let e; try { e = JSON.parse(l); } catch { continue; }
-      const st = e.step_update;
-      if (!st || st.step_type !== 'tool' || st.state === 'ACTIVE') continue;
-      const ti = st.tool_info || {};
-      steps.push({ tool: st.tool_name, state: st.state, command: ti.parameters && ti.parameters.CommandLine,
-        infoKeys: Object.keys(ti), outputTail: typeof ti.output === 'string' ? ti.output.slice(-600) : typeof ti.output });
-    }
-    const diag = { exitCode: r.status, signal: r.signal, session: summarize(r.stdout || '', PREFLIGHT_MODEL), steps, stderrTail: String(r.stderr || '').slice(-800) };
-    return r.error ? { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag } : { ...v, diag };
+    const diag = preflightDiag(r);
+    if (r.error) return { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag };
+    if (r.status !== 0) return { ok: false, why: 'agy hata koduyla çıktı: ' + r.status, diag };
+    return { ...v, diag };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(planted, { force: true });
