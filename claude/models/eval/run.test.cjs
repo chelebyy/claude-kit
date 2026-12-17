@@ -1768,9 +1768,10 @@ test('başlatma anı: Linux\'ta Codex adayı ana makinede hiç başlatılmaz (ko
       { cmd: process.execPath, pre: [FAKE, '--extra'] },
       // Node'un seçenek sandığı ya da başka biçimde yazılmış bir yol: ham metin birebir aynı olmalı.
       { cmd: process.execPath, pre: ['--require=' + FAKE] },
-      { cmd: process.execPath, pre: [path.relative(process.cwd(), FAKE) || FAKE + '/'] },
+      // Göreli yol (çalışma klasörü başka bir sürücüdeyse path.relative mutlak yolu döndürür: o zaman sonda ayırıcı).
+      { cmd: process.execPath, pre: [(r => (r && r !== FAKE ? r : FAKE + path.sep))(path.relative(process.cwd(), FAKE))] },
       { cmd: process.execPath, pre: [FAKE + '/.'] },
-      { cmd: process.execPath, pre: [path.join(path.dirname(FAKE), '.', path.basename(FAKE)).replace(/\/([^/]+)$/, '/./$1')] },
+      { cmd: process.execPath, pre: [path.dirname(FAKE) + path.sep + '.' + path.sep + path.basename(FAKE)] },
     ];
     for (const cli of refused) assert.throws(() => runModule.assertNoHostCodexOnLinux(cli, 'linux'), rule, JSON.stringify(cli));
     // Tek istisna testlerin sahte codex'i; öteki platformlar etkilenmez.
