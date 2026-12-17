@@ -344,7 +344,9 @@ function preflight({ bin, env, home, findBin }) {
     const args = buildArgs(prompt, sf, 300).map(x => (x === AUTHOR_MODEL ? PREFLIGHT_MODEL : x));
     const r = spawnAgy(bin, args, dir, env, 300);
     const v = probeVerdict(r.stdout || '', nonce);
-    return r.error ? { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message) } : v;
+    // Tanı (yalnızca --preflight-only gösterir): ön kontrol oturumu görev içeriği taşımaz (sabit istem, boş geçici klasör).
+    const diag = { exitCode: r.status, signal: r.signal, session: summarize(r.stdout || ''), stderrTail: String(r.stderr || '').slice(-800) };
+    return r.error ? { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag } : { ...v, diag };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(planted, { force: true });
@@ -374,7 +376,7 @@ function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, find
     if (drives.length) throw new Error('sistem sürücüsü dışında bağlı sürücü var (' + drives.join(', ') + '): sandbox bunları okunabilir bırakır; görev yazımından önce ayır');
     const agyBin = bin || [resolveAgy(env.PATH || env.Path, home)];
     const pf = preflight({ bin: agyBin, env: minimalEnv(env, agyBin[0]), home, findBin });
-    return { preflightOnly: true, ok: pf.ok, preflight: pf.ok ? 'ok' : pf.why, model: PREFLIGHT_MODEL };
+    return { preflightOnly: true, ok: pf.ok, preflight: pf.ok ? 'ok' : pf.why, model: PREFLIGHT_MODEL, diag: pf.diag };
   }
   const wp = workspaceProblem(a.workspace, home);
   if (wp) throw new Error(wp);

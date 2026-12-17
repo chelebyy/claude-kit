@@ -334,6 +334,11 @@ test('--preflight-only: yalnızca ön kontrol çalışır, istek gönderilmez; b
     const out = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
     assert.strictEqual(out.ok, probe === 'ok', JSON.stringify(out));
     if (probe === 'open') assert.match(out.preflight, /sandbox açık: readPlanted/);
+    // Tanı içeriksizdir: çıkış kodu, oturum özeti, hata çıktısının sonu; model cevabı yok.
+    assert.strictEqual(out.diag.exitCode, 0);
+    assert.strictEqual(out.diag.session.status, 'SUCCESS');
+    assert.strictEqual(typeof out.diag.stderrTail, 'string');
+    assert.ok(!JSON.stringify(out).includes('gizli'), 'tanı model cevabını taşımaz');
     const calls = f.calls();
     assert.strictEqual(calls.length, 1, 'yalnızca ön kontrol');
     assert.strictEqual(calls[0].args[calls[0].args.indexOf('--model') + 1], A.PREFLIGHT_MODEL);
