@@ -346,17 +346,17 @@ const PS_RUNNER = /(?:^|[^a-z0-9_-])(?:iex|invoke-expression)(?:$|[^a-z0-9_-])|s
 // Üye operatöründen sonra boşluk, satır sonu ya da ters tırnak olabilir ([ScriptBlock]::⏎Create,
 // $ExecutionContext.InvokeCommand. InvokeScript); sözcüklere bölünen bu biçimler ham metinde aranır.
 const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*create(?![a-z0-9_])|\.[\s`]*(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
-// <#…#> blok yorumlarını ve #… satır yorumlarını boşlukla değiştirir ([ScriptBlock]::#x⏎Create). indexOf ve tek
+// <#…#> blok yorumlarını ve #… satır yorumlarını (CR, LF ya da CRLF'de biter) boşlukla değiştirir ([ScriptBlock]::#x⏎Create). indexOf ve tek
 // geçişli replace ile doğrusal; kapanmayan blok yorum metnin sonuna kadar sürer. Dizgi içindeki # de atılır: bu
 // kopya ham metinle birlikte (ya da) denendiği için yalnızca fazladan eşleşme, yani yanlış alarm üretebilir.
 function stripPsComments(src) {
   let out = '';
   for (let i = 0; ;) {
     const a = src.indexOf('<#', i);
-    if (a < 0) return (out + src.slice(i)).replace(/#[^\n]*/g, ' ');
+    if (a < 0) return (out + src.slice(i)).replace(/#[^\r\n]*/g, ' ');
     out += src.slice(i, a) + ' ';
     const b = src.indexOf('#>', a + 2);
-    if (b < 0) return out.replace(/#[^\n]*/g, ' ');
+    if (b < 0) return out.replace(/#[^\r\n]*/g, ' ');
     i = b + 2;
   }
 }
@@ -427,7 +427,11 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     // sözcük de aday olur. Yürüyüşün bittiği indeksi döndürür.
     // Bir seçenek kümesindeki her o ya da O sırayla bir değer alır (-co pipefail, -oo a b, -oe pipefail).
     const valueCount = w => (w.match(/[oO]/g) || []).length;
+    // asOption: seçenek olarak işlenen indeksler. Orada başlayacak bir yürüyüş aynı durumla (bekleyen değer yok,
+    // seçenekler açık) aynı yolu izlerdi; ek tarama bu bayrakları yeniden yürümez.
+    const asOption = new Set();
     const walkScript = (k, nested, depth) => {
+      asOption.add(k);
       let s = nextArg(k + 1), opts = true, needValue = valueCount(words[k]);
       while (s < words.length) {
         step();
@@ -436,7 +440,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         if (s + 1 < words.length && FD_PREFIX.test(w) && words[s + 1].includes(REDIR)) { s = nextArg(s + 1); continue; }
         if (needValue > 0) { needValue--; s = nextArg(s + 1); continue; }
         if (opts && w === '--') { opts = false; s = nextArg(s + 1); continue; }
-        if (opts && /^[-+][a-zA-Z]+$/.test(w)) { needValue = valueCount(w); s = nextArg(s + 1); continue; }
+        if (opts && /^[-+][a-zA-Z]+$/.test(w)) { asOption.add(s); needValue = valueCount(w); s = nextArg(s + 1); continue; }
         break;
       }
       return s;
@@ -511,7 +515,14 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           // Yönlendirmeler seçenek ayrıştırmasını bitirmez (bash 2>/dev/null -c "…").
           if (w === HEREDOC) continue;
           if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
-          if (SCRIPT_FLAG[nested].test(w)) { k = j; break; }
+          if (SCRIPT_FLAG[nested].test(w)) {
+            k = j;
+            // bash tek tireli uzun seçenekleri de kabul eder (-norc, -restricted) ve bunlar da bu biçime uyar;
+            // küme mi uzun seçenek mi ayırt edilmediği için asıl -c sonra gelebilir (-norc --rcfile f -c '…',
+            // -restricted --rcfile f -c '…'). Her zaman belirsiz sayılır: listedeki her betik bayrağı taranır.
+            if (nested === 'bash') ambiguous = true;
+            break;
+          }
           if (nested === 'bash') {
             // bash 0<<<x -c '…': önek yönlendirmenin parçası sayılıp geçilir (öteki okumada 0 betik dosyasıdır).
             if (j + 1 < words.length && FD_PREFIX.test(w) && words[j + 1].includes(REDIR)) {
@@ -523,7 +534,11 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
               // pipefail) ya da değerin kendisi (--rcfile 0 <<<x -o pipefail: değer 0). Önekten sonraki
               // argüman bir seçenekse değer önektir, değilse o argümandır; öteki okuma aşağıdaki ek
               // taramayla kapsanır.
-              // Kümedeki her o/O için bir değer atlanır (-oo pipefail errexit -c …).
+              // Kümedeki her o/O için bir değer atlanır (-oo pipefail errexit -c …). bash tek tireli uzun seçenekleri
+              // de kabul eder (-login, -noprofile, -posix: değer almaz); bir küme mi uzun seçenek mi ayırt
+              // edilmediği için atlanan bir değerden sonra her iki okuma da kapsansın: liste belirsiz sayılır ve
+              // aşağıda her betik bayrağından sonraki sözcük ayrıca taranır (yalnızca yanlış alarm üretir).
+              ambiguous = true;
               for (let n = 0; n < values && j < words.length; n++) {
                 j = nextArg(j + 1);
                 while (j + 1 < words.length && FD_PREFIX.test(words[j]) && words[j + 1].includes(REDIR)) {
@@ -541,16 +556,16 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         // Belirsiz önekte her iki okuma da kapsansın: listedeki her betik bayrağından (ve --'den, art arda
         // öneklerden) sonraki sözcük betik olarak taranır. Liste başına bir kez: sonraki kabuklar zaten bu
         // taramanın içindedir; böylece doğrusal kalır. Fazla tarama yalnızca yanlış alarm üretir.
-        // Yönlendirme hedefleri bayrak sayılmaz (> -c: iki okumada da hedeftir); bir yürüyüşün geçtiği sözcükler
-        // yeniden yürünmez (reached), böylece her indeks en fazla bir kez ziyaret edilir.
+        // Yönlendirme hedefleri bayrak sayılmaz (> -c: iki okumada da hedeftir). Bir yürüyüşün seçenek olarak
+        // işlediği bayrak yeniden yürünmez (asOption); değer olarak yutulan ya da -- sonrasında görülen bayrak
+        // kendi yürüyüşünü alır (-norc -co pipefail '…', -norc --rcfile -- -c '…'). Adım bütçesi sınır koyar.
         if (ambiguous && !ambScanned) {
           ambScanned = true;
           if (depth >= MAX_DEPTH) tooDeep();
-          let reached = 0;
           for (let j = nextArg(i + 1); j < words.length; j = nextArg(j + 1)) {
             step();
-            if (j < reached || !SCRIPT_FLAG.bash.test(words[j])) continue;
-            reached = walkScript(j, 'bash', depth) + 1;
+            if (asOption.has(j) || !SCRIPT_FLAG.bash.test(words[j])) continue;
+            walkScript(j, 'bash', depth);
           }
         }
         // Betik bulunamadıysa sonraki aynı türden kabuk da işlensin (find … -exec sh ./a.sh +

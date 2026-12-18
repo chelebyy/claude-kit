@@ -1258,6 +1258,8 @@ test('bash betik bayrağından sonra seçenekleri ayrıştırır; betik ilk seç
     // Kümedeki her o/O bir değer alır (bash'te ölçüldü).
     `bash -co pipefail ${S}`, `bash -oc pipefail ${S}`, `bash -cO extglob ${S}`, `bash -c -oo pipefail errexit ${S}`,
     `bash -c -oO pipefail extglob ${S}`, `bash -oo pipefail errexit -c ${S}`, `bash -oe pipefail -c ${S}`,
+    // Tek tireli uzun seçenekler değer almaz; içlerindeki o harfi -c'yi yutmamalı.
+    `bash -login -c ${S}`, `bash -noprofile -c ${S}`, `bash -posix -c ${S}`, `bash -norc -login -c ${S}`, `bash -norc --rcfile f -c ${S}`, `bash -restricted --rcfile f -c ${S}`, `bash -restricted --rcfile -- -c ${S}`,
   ]) denied(bash(c), /unapproved/);
   allowed(bash("bash -c -e 'echo ok'"));
 });
@@ -1273,6 +1275,9 @@ test('PowerShell üye operatöründen sonraki satır yorumu çalıştırıcıyı
   for (const c of [
     `[ScriptBlock]::#c\nCreate("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.#c\nInvokeScript("${U}")`,
     `$ExecutionContext.InvokeCommand.#c\r\nNewScriptBlock("${U}").Invoke()`, `[ScriptBlock]::<#a#>#b\nCreate("${U}").Invoke()`,
+    // PowerShell tek başına CR'yi de satır sonu sayar.
+    `[ScriptBlock]::#c\rCreate("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.#c\rInvokeScript("${U}")`,
+    `$ExecutionContext.InvokeCommand.#c\rNewScriptBlock("${U}").Invoke()`,
   ]) denied(ps(c), /unapproved/);
 });
 
