@@ -1313,12 +1313,32 @@ test('heredoc ayırıcısı bash gibi tam sözcüktür; baştaki heredoc ve atam
     // bash'te ölçüldü: gövde x/cat (EOFx, xcat) satırında biter, sonraki satır çalışır.
     `cat <<x/cat\nx/cat\n${U}`, `cat <<EOF"x"\nEOFx\n${U}`, `cat <<x\\cat\nxcat\n${U}`, `cat <<x.y/z\nx.y/z\n${U}`,
     `<<x/cat eval "${U}"`, `<<x"cat" eval "${U}"`, `<< x/cat bash -c "${U}"`, `<<-x'/cat' sh -c "${U}"`,
+    // bash'te ölçüldü: çift tırnak içindeki \" kaçıştır; ters bölü + satır sonu silinir; iç içe alt simge atamadır.
+    `cat <<"x\\"/cat"\nx"/cat\n${U}`, `cat <<EO\\\nF\nEOF\n${U}`, `cat <<"EO\\\nF"\nEOF\n${U}`, `a[b[0]]=/cat eval "${U}"`,
+    `>x a[b[0]]=/cat sh -c "${U}"`,
     `a=/cat eval "${U}"`, `a=/cat sh -c "${U}"`, `>/dev/null a=/cat eval "${U}"`, `2>&1 a=/cat sh -c "${U}"`, `<<<x a=/cat eval "${U}"`,
   ]) denied(bash(c), /unapproved/);
   allowed(bash(`cat <<'EOF'\n${U}\nEOF`));
   // Atamaya benzeyen baştaki sözcük tırnaklı bir komut adı da olabilir; komut metin aracı sayılmaz (eval taranır).
   allowed(bash(`a=1 cat "${U}"`));
   denied(bash(`"a=/x/sh" cat eval "${U}"`), /unapproved/);
+});
+
+test('emin olunamayan heredoc gövdesi komut olarak okunur; akıllı tırnak iç içe kabukta harftir', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    // bash'te ölçüldü: ikinci satır çalışır (<< burada heredoc değildir ya da ayırıcı farklı okunur).
+    `x=a; echo \${x/<</y}\n${U}`, `x=a; echo \${x:-<<}\n${U}`, `echo $[2<<1]\n${U}`,
+    `cat <<$'a'\na\n${U}`, `cat <<$"a"\na\n${U}`, `cat <<a$'x'\nax\n${U}\na$x`, `x=\`cat <<a\`\n${U}`,
+    `cat <<x\rfoo\nx\rfoo\n${U}`, `cat <<"a\\"b"\na"b\n${U}`, `cat << a\\\nb\nab\n${U}`,
+  ]) denied(bash(c), /unapproved/);
+  allowed(bash(`cat <<'EOF'\n${U}\nEOF`));
+  // Kapanmayan heredoc her satırda yeniden aranınca karesel olmaz: bütçeyle sınırlıdır.
+  const many = ('cat <<a\n' + 'y\n'.repeat(50)).repeat(20000) + U;
+  const t0 = Date.now();
+  denied(bash(many), /unapproved|too large/);
+  assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+  for (const c of [`bash -c 'echo \u201Ca; ${U}; echo \u201D'`, `cmd /c 'echo \u201C & ${U} & echo \u201D'`]) denied(ps(c), /unapproved/);
 });
 
 test('süreç ikamesi zinciri doğrusal taranır', () => {

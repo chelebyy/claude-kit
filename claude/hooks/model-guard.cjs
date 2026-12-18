@@ -83,7 +83,8 @@ function commandWord(ws, shell) {
   for (let j = 0; j < ws.length; j++) {
     const w = ws[j];
     if (w === HEREDOC) return '';
-    if (shell === 'bash' && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(w)) return '';
+    // a=/cat, a[b[0]]=/cat, a+=x: alt simgeler iç içe olabildiği için = içeren her sözcük atamaya benzer sayılır.
+    if (shell === 'bash' && /^[A-Za-z_]/.test(w) && w.includes('=')) return '';
     if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
     return w;
   }
@@ -117,6 +118,9 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   // sınırlayıcı satır ham satırlar üzerinden bulunur; tarama her durumda onun ardından sürer. Sınırlayıcı
   // tırnaksızsa (<<EOF) bash gövdedeki $( … ) ve `…` ikamelerini çalıştırır: bunlar yalnızca gövde
   // diliminin içinde taranır (kapanmamış bir ikame gövdenin dışına taşamaz). Tırnaklı gövde düz metindir.
+  // Bitiş satırı aranan toplam metin sınırlıdır (her satırda kapanmayan heredoc karesel olurdu): aşılırsa denetim
+  // "çok karmaşık" diye reddedilir.
+  let heredocScan = 0;
   function skipHeredocs(pending, depth) {
     for (const h of pending) {
       const start = i;
@@ -128,19 +132,26 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // Sondaki \ sayısı geriye doğru sayılır (düzenli ifade uzun \ dizilerinde karesel olurdu).
       let joined = '';
       let logicalStart = i;
+      let found = false;
       for (let p = i; p < src.length;) {
         let end = src.indexOf('\n', p);
         if (end < 0) end = src.length;
+        heredocScan += end - p + 1;
+        if (heredocScan > 2 * SCAN_BUDGET) tooComplex();
         const raw = src.slice(p, end).replace(/\r$/, '');
         let k = raw.length;
         while (k > 0 && raw.charCodeAt(k - 1) === 92) k--;
         if (!h.quoted && (raw.length - k) % 2 === 1) { joined += raw.slice(0, -1); p = end + 1; continue; }
         const logical = joined + raw;
-        if ((h.strip ? logical.replace(/^\t+/, '') : logical) === h.delim) { bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
+        if ((h.strip ? logical.replace(/^\t+/, '') : logical) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
         joined = '';
         p = end + 1;
         logicalStart = p;
       }
+      // Bitiş satırı yoksa ayırıcı bash'ten farklı okunmuş olabilir (ya da bash hiçbir şey çalıştırmaz): kalan
+      // metin her zamanki gibi komut olarak okunur. Fazla tarama yalnızca yanlış alarm üretir.
+      // Aynı satırdaki sonraki heredoc'lar da aranmaz (bash bu gövdeyi bitiremezse ardından hiçbir şey çalışmaz).
+      if (!found) { i = start; break; }
       if (!h.quoted && bodyEnd > start) {
         for (const w of lexOnce(src.slice(start, bodyEnd), shell, comments, depth, true)) out.push(w);
       }
@@ -213,18 +224,62 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         const strip = src[j] === '-';
         if (strip) j++;
         while (src[j] === ' ' || src[j] === '\t') j++;
-        let delim = '', quoted = false;
-        while (j < src.length && !/[\s;&|<>()]/.test(src[j])) { // her adımda j ilerler: doğrusal
-          const d = src[j];
-          if (d === "'" || d === '"') {
-            const e = src.indexOf(d, j + 1);
-            const stop = e < 0 ? src.length : e;
-            delim += src.slice(j + 1, stop); quoted = true; j = stop + 1; continue;
+        // Kurallar bash'inki: ters bölü + satır sonu (tırnaksız ve çift tırnak içinde) silinir; çift tırnak içinde
+        // ters bölü yalnızca " \ $ ` önünde kaçıştır; tek tırnak içi düzdür. Kapanmayan tırnakta heredoc sayılmaz
+        // (bash sözdizimi hatası verir; metin her zamanki gibi taranır). Her adımda j ilerler: doğrusal.
+        // Ayırıcı bir harf, _, tırnak, $' $" ya da ters bölüyle başlamalı: ${x/<</y}, $[2<<1] gibi yerlerde heredoc
+        // sayılmaz ve metin komut olarak okunur (yalnızca yanlış alarm üretir). $"…" çift tırnak gibi, $'…' tek tırnak
+        // gibi okunur ($ düşer; $'…' içinde \' ve \\ çözülür, başka bir kaçış varsa heredoc sayılmaz). Ayırıcıda
+        // $( ${ $[ ya da ters tırnak varsa bash'in okuması (ikame) burada kurulmaz; heredoc sayılmaz.
+        const dstart = j;
+        let delim = '', quoted = false, ok = /[A-Za-z_'"\\]/.test(src[j] ?? '') || (src[j] === '$' && /['"]/.test(src[j + 1] ?? ''));
+        while (ok && j < src.length) {
+          let d = src[j];
+          if (d === '\\' && src[j + 1] === '\n') { j += 2; continue; }
+          if (/[ \t\n;&|<>()]/.test(d)) break;
+          if (d === '$' && src[j + 1] === "'") {
+            quoted = true; j += 2;
+            let closed = false;
+            while (j < src.length) {
+              const q = src[j];
+              if (q === "'") { closed = true; j++; break; }
+              if (q === '\\') {
+                const n = src[j + 1];
+                if (n === "'" || n === '\\') { delim += n; j += 2; continue; }
+                closed = false; break;
+              }
+              delim += q; j++;
+            }
+            if (!closed) { ok = false; break; }
+            continue;
+          }
+          if (d === '$' && src[j + 1] === '"') { j++; d = '"'; }
+          if (d === '`' || (d === '$' && /['"({[]/.test(src[j + 1] ?? ''))) { ok = false; break; }
+          if (d === "'") {
+            const e = src.indexOf("'", j + 1);
+            if (e < 0) { ok = false; break; }
+            delim += src.slice(j + 1, e); quoted = true; j = e + 1; continue;
+          }
+          if (d === '"') {
+            quoted = true; j++;
+            let closed = false;
+            while (j < src.length) {
+              const q = src[j];
+              if (q === '"') { closed = true; j++; break; }
+              if (q === '\\' && j + 1 < src.length) {
+                const n = src[j + 1];
+                if (n === '\n') { j += 2; continue; }
+                if (n === '"' || n === '\\' || n === '$' || n === '`') { delim += n; j += 2; continue; }
+              }
+              delim += q; j++;
+            }
+            if (!closed) { ok = false; break; }
+            continue;
           }
           if (d === '\\') { quoted = true; delim += src[j + 1] ?? ''; j += 2; continue; }
           delim += d; j++;
         }
-        if (delim !== '' || quoted) {
+        if (ok && j > dstart && (delim !== '' || quoted)) {
           pending.push({ strip, delim, quoted });
           flushWord(); words.push(HEREDOC); i = j; continue;
         }
@@ -418,15 +473,18 @@ const TEXT_TOOLS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-s
 function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0 }) {
   const step = () => { if (++visited.steps > SCAN_STEPS) tooComplex(); };
   // Aynı (kabuk, betik) çifti bir denetimde bir kez taranır; toplam taranan metin bütçeyle sınırlıdır.
-  // PowerShell akıllı tırnakları ASCII tırnaklarla eşdeğer sayar (‘ ’ ‚ ‛ tek, “ ” „ çift; kaçış kuralları da aynı):
-  // iex “codex …”, powershell -Command “…”. Birebir eşlendiği için lexer, here-string ve çalıştırıcı taraması aynı
-  // metni görür. bash'te bu karakterler sıradan harftir.
-  const src = shell === 'ps' ? String(rawCommand).replace(/[\u2018-\u201B]/g, "'").replace(/[\u201C-\u201E]/g, '"') : String(rawCommand);
+  const src = String(rawCommand);
   const key = `${shell}\0${src}`;
   if (visited.keys.has(key)) return out;
   visited.keys.add(key);
   visited.chars += src.length;
   if (visited.chars > SCAN_BUDGET) tooComplex();
+  // PowerShell akıllı tırnakları (‘ ’ ‚ ‛ tek, “ ” „ çift) ASCII tırnak gibi okur. Metin yerinde değiştirilmez:
+  // iç içe bash/cmd betiklerinde bu karakterler sıradan harftir. ASCII'ye çevrilmiş kopya ek olarak taranır.
+  if (shell === 'ps' && /[\u2018-\u201E]/.test(src)) {
+    if (depth >= MAX_DEPTH) tooDeep();
+    invocations(src.replace(/[\u2018-\u201B]/g, "'").replace(/[\u201C-\u201E]/g, '"'), 'ps', depth + 1, out, visited);
+  }
   const lists = lex(src, shell);
   // PowerShell ifade çalıştırıcıları (iex, Invoke-Expression, [scriptblock]::Create) tek bir dizgiyi komut
   // olarak çalıştırır; dizgi çoğu zaman başka bir sözcük listesinden gelir ("…" | iex, iex ("…"),
