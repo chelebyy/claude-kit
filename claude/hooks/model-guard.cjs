@@ -140,14 +140,15 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     // Sözcüğün yönlendirme işareti taşıyıp taşımadığı ve son iki karakteri eklenen parçadan izlenir: her
     // & | < > karakterinde büyüyen sözcüğün tamamını taramak (düzenli ifade, includes) karesel olurdu.
     let wordRedir = false;
+    let redirAdds = 0; // sözcüğe eklenen yönlendirme işaretli parça sayısı (süreç ikamesinde öneki ayırmak için)
     let tail1 = '', tail2 = ''; // sözcüğün sondan ikinci ve son karakteri (metin kurmadan)
     const pending = [];
     const add = s => {
       word = (word === null ? '' : word) + s;
-      if (!wordRedir && s.includes(REDIR)) wordRedir = true;
+      if (s.includes(REDIR)) { wordRedir = true; redirAdds++; }
       if (s.length >= 2) { tail1 = s[s.length - 2]; tail2 = s[s.length - 1]; } else if (s.length === 1) { tail1 = tail2; tail2 = s; }
     };
-    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; tail1 = ''; tail2 = ''; };
+    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; redirAdds = 0; tail1 = ''; tail2 = ''; };
     const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
 
     while (i < src.length) {
@@ -202,11 +203,17 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       }
       // PowerShell argüman kipinde komutun ortasındaki (ifade) değeri argüman olur: genişletilebilir yer
       // tutucu olarak eklenir (güvenlik sözleşmesi reddeder), içi yine komut olarak taranır.
-      // bash süreç ikamesi <(…) / >(…): yönlendirme değil, bir dosya yoluna genişleyen argümandır (cat <(x),
-      // codex exec -o >(cat) -c …). Genişletilebilir yer tutucu olur (codex argümanında reddedilir), içi komut
-      // olarak taranır ve çağrı bölünmez: ) sonrasındaki sözcükler hâlâ aynı komutun argümanıdır.
-      if (c === '(' && shell === 'bash' && (word === REDIR + '<' || word === REDIR + '>')) {
-        word = null; wordRedir = false; tail1 = ''; tail2 = '';
+      // bash süreç ikamesi <(…) / >(…): yönlendirme değil, bir dosya yoluna genişleyen sözcük parçasıdır
+      // (cat <(x), codex exec -o >(cat) -c …, -o 2>(cat): argüman 2/dev/fd/N, >/>(cat): hedef //dev/fd/N).
+      // Genişletilebilir yer tutucu olur (codex argümanında reddedilir), içi komut olarak taranır ve çağrı
+      // bölünmez: ) sonrasındaki sözcükler hâlâ aynı komutun argümanıdır. Sözcükteki tek yönlendirme bu
+      // işaretse (>(, 2>() işaret atılır ve sözcük argüman olur; sözcük zaten bir yönlendirmenin hedefiyse
+      // (>/>() olduğu gibi kalır. Sözcük en fazla bir kez kesilir; tarama doğrusal kalır.
+      if (c === '(' && shell === 'bash' && word !== null && tail1 === REDIR && (tail2 === '<' || tail2 === '>')) {
+        if (redirAdds === 1) {
+          const prefix = word.slice(0, -2);
+          word = prefix === '' ? null : prefix; wordRedir = false; redirAdds = 0; tail1 = ''; tail2 = '';
+        }
         i++; add('$(…)');
         if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
         continue;
@@ -335,6 +342,21 @@ const FD_PREFIX = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
 // Microsoft.PowerShell.Utility\Invoke-Expression, tam tür adı [System.Management.Automation.ScriptBlock]::Create,
 // $ExecutionContext.InvokeCommand.InvokeScript/NewScriptBlock). Fazla eşleşme yalnızca yanlış alarm üretir.
 const PS_RUNNER = /(?:^|[^a-z0-9_-])(?:iex|invoke-expression)(?:$|[^a-z0-9_-])|scriptblock\]::create|\.(?:invokescript|newscriptblock)(?:$|[^a-z0-9_])/i;
+// Üye operatöründen sonra boşluk, satır sonu ya da ters tırnak olabilir ([ScriptBlock]::⏎Create,
+// $ExecutionContext.InvokeCommand. InvokeScript); sözcüklere bölünen bu biçimler ham metinde aranır.
+const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*create(?![a-z0-9_])|\.[\s`]*(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
+// <#…#> blok yorumlarını boşlukla değiştirir (indexOf ile doğrusal; kapanmayan yorum metnin sonuna kadar sürer).
+function stripPsBlockComments(src) {
+  let out = '';
+  for (let i = 0; ;) {
+    const a = src.indexOf('<#', i);
+    if (a < 0) return out + src.slice(i);
+    out += src.slice(i, a) + ' ';
+    const b = src.indexOf('#>', a + 2);
+    if (b < 0) return out;
+    i = b + 2;
+  }
+}
 // PowerShell here-string açılışı (lexer gövdeyi @HERESTRING ile değiştirir; çalıştırıcıya giden gövde ayrıca
 // taranır). Kullanımda her seferinde yeni bir g nesnesi kurulur: iç içe taramalar lastIndex'i paylaşmasın.
 const PS_HERE_OPEN = String.raw`@(['"])[ \t]*\r?\n`;
@@ -367,9 +389,12 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   // $s = "…"; iex $s) ve lexer o bağı tutmaz. Komutta bir metin aracının argümanı olmayan bir çalıştırıcı
   // varsa komuttaki boşluk içeren her sözcük ayrıca PowerShell betiği olarak taranır (fazla tarama yalnızca
   // yanlış alarm üretir). -Command:"…" gibi iki nokta üst üsteli parametre öneki atılır. Lexer here-string
-  // gövdelerini sözcüğe koymadığı için (@HERESTRING) gövdeler ham metinden ayrıca taranır. Her sözcük ve gövde
+  // gövdelerini sözcüğe koymadığı için (@HERESTRING) gövdeler ham metinden ayrıca taranır. Üye operatöründen
+  // sonra boşluk ya da yorum taşıyan çalıştırıcı (]:: Create, . InvokeScript) ham metinde aranır; orada metin
+  // aracı ayrımı yapılmaz (yalnızca yanlış alarm üretir). Her sözcük ve gövde
   // bir kez taranır; ortak bütçe ve derinlik sınırı geçerlidir.
-  if (shell === 'ps' && lists.some(ws => !TEXT_TOOLS.has(baseName(ws[0])) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))) {
+  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(ws[0])) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
+    || PS_RUNNER_SPACED.test(src) || PS_RUNNER_SPACED.test(stripPsBlockComments(src)))) {
     if (depth >= MAX_DEPTH) tooDeep();
     for (const ws of lists) {
       for (const w of ws) {
@@ -412,6 +437,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     // üretir, eksik tarama onaysız modeli geçirir).
     const seen = {};
     let evalScanned = false;
+    let ambScanned = false;
     const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(words[0]));
     for (let i = 0; i < words.length; i++) {
       // bash eval argümanlarını boşlukla birleştirip komut olarak çalıştırır (eval "codex …", builtin eval,
@@ -453,6 +479,9 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         // değildir). bash'in değer alan seçeneklerinin değeri atlanır (-o pipefail, --rcfile x).
         // cmd ise /c ya da /k'yı öndeki sözcüklerden bağımsız kabul eder; orada sınır yok.
         let k = -1;
+        // Lexer'ın ayırt edemediği sayı ya da {ad} öneki (0<<<x ile 0 <<<x) seçenek bölgesinde görüldüyse
+        // hangi okumanın doğru olduğu bilinmez; aşağıda listedeki her betik bayrağından sonraki sözcük de taranır.
+        let ambiguous = false;
         for (let j = i + 1; j < words.length; j++) {
           step();
           const w = words[j];
@@ -461,19 +490,44 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
           if (SCRIPT_FLAG[nested].test(w)) { k = j; break; }
           if (nested === 'bash') {
+            // bash 0<<<x -c '…': önek yönlendirmenin parçası sayılıp geçilir (öteki okumada 0 betik dosyasıdır).
+            if (j + 1 < words.length && FD_PREFIX.test(w) && words[j + 1].includes(REDIR)) {
+              ambiguous = true; j = nextArg(j + 1) - 1; continue;
+            }
             if (/^[-+][a-zA-Z]*[oO]$/.test(w) || w === '--rcfile' || w === '--init-file') {
               // Değer konumundaki sayı ya da {ad} yönlendirmenin öneki olabilir (-o 0<<<x pipefail: değer
-              // pipefail) ya da değerin kendisi (-o 0 <<<x -c …: değer 0). Betik bayrağını bulan okuma
-              // seçilir: önekten sonraki argüman betik bayrağı değilse değer odur, bayraksa değer önektir.
+              // pipefail) ya da değerin kendisi (--rcfile 0 <<<x -o pipefail: değer 0). Önekten sonraki
+              // argüman bir seçenekse değer önektir, değilse o argümandır; öteki okuma aşağıdaki ek
+              // taramayla kapsanır.
               j = nextArg(j + 1);
               while (j + 1 < words.length && FD_PREFIX.test(words[j]) && words[j + 1].includes(REDIR)) {
+                ambiguous = true;
                 const v = nextArg(j + 1);
-                if (v >= words.length || SCRIPT_FLAG.bash.test(words[v])) break;
+                if (v >= words.length || /^[-+]/.test(words[v])) break;
                 j = v;
               }
               continue;
             }
             if (!/^[-+]/.test(w)) break;
+          }
+        }
+        // Belirsiz önekte her iki okuma da kapsansın: listedeki her betik bayrağından (ve --'den, art arda
+        // öneklerden) sonraki sözcük betik olarak taranır. Liste başına bir kez: sonraki kabuklar zaten bu
+        // taramanın içindedir; böylece doğrusal kalır. Fazla tarama yalnızca yanlış alarm üretir.
+        if (ambiguous && !ambScanned) {
+          ambScanned = true;
+          if (depth >= MAX_DEPTH) tooDeep();
+          for (let j = i + 1; j < words.length; j++) {
+            step();
+            if (!SCRIPT_FLAG.bash.test(words[j])) continue;
+            let s = nextArg(j + 1);
+            if (words[s] === '--') s = nextArg(s + 1);
+            invocations(words[s] ?? '', 'bash', depth + 1, out, visited);
+            while (s + 1 < words.length && FD_PREFIX.test(words[s]) && words[s + 1].includes(REDIR)) {
+              s = nextArg(s + 1);
+              if (words[s] === '--') s = nextArg(s + 1);
+              invocations(words[s] ?? '', 'bash', depth + 1, out, visited);
+            }
           }
         }
         // Betik bulunamadıysa sonraki aynı türden kabuk da işlensin (find … -exec sh ./a.sh +

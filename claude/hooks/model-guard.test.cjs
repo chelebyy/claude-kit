@@ -1217,6 +1217,38 @@ test('bash süreç ikamesi argümandır: içi taranır, çağrıyı bölmez', ()
   allowed(bash('diff <(sort a) <(sort b)'));
 });
 
+// 2026-12-19 düzeltme turu 2 bulguları.
+test('seçenek değerindeki önek bir sonraki seçeneği yutmaz; bayrak aranırken gelen önek de taranır', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash --rcfile 0 <<<x -o pipefail -c ${S}`, `bash --rcfile 0 >x -o pipefail -c ${S}`, `bash --init-file {a} <<<x -o pipefail -c ${S}`,
+    `bash --rcfile 0 <<<x --init-file f -c ${S}`, `sh --init-file 3 <<EOF -o errexit -c ${S}\nbody\nEOF`, `bash -O 0 <<<x -o pipefail -c ${S}`,
+    // Önek betik bayrağı aranırken gelirse (bash 0<<<x -c …) yönlendirme okuması da denenir.
+    `bash 0<<<x -c ${S}`, `sh 0<<<x -c ${S}`, `bash -e 0<<<x -c ${S}`, `bash {a}>x -c ${S}`,
+  ]) denied(bash(c), /unapproved/);
+});
+
+test('önekli ya da sözcük içindeki süreç ikamesi çağrıyı bölmez', () => {
+  const ok = 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default';
+  for (const c of [
+    `${ok} -o 2>(cat) -c model=gpt-0-unapproved -`, `${ok} >/>(cat) -c model=gpt-0-unapproved -`, `${ok} 2>/>(cat) -c model=gpt-0-unapproved -`,
+  ]) denied(bash(c), /unapproved/);
+  // bash'te ölçüldü: 2>(…) bir argümandır (2/dev/fd/N), >/>(…) hedefi //dev/fd/N olan bir yönlendirmedir;
+  // >>( ve &>( sözdizimi hatasıdır. Önceki biçimler bozulmaz.
+  allowed(bash('diff <(sort a) 2>(cat) <(sort b)'));
+  denied(bash('cat 2>(codex exec -m gpt-0-unapproved -)'), /unapproved/);
+});
+
+test('PowerShell üye erişiminde boşluk, satır sonu ve yorum çalıştırıcıyı gizlemez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `[System.Management.Automation.ScriptBlock]::\nCreate("${U}").Invoke()`, `[ScriptBlock]:: Create("${U}").Invoke()`,
+    `[ScriptBlock] ::Create("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.\nInvokeScript("${U}")`,
+    `$ExecutionContext.InvokeCommand. InvokeScript("${U}")`, `$ExecutionContext.InvokeCommand. NewScriptBlock("${U}").Invoke()`,
+    `[ScriptBlock]::<#c#>Create("${U}").Invoke()`,
+  ]) denied(ps(c), /unapproved/);
+});
+
 test('çok sayıda eval ya da iex taramayı zaman aşımına sokmaz', () => {
   let t0 = Date.now();
   check(bash('eval '.repeat(50000) + 'true'), registry);
