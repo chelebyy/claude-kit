@@ -141,14 +141,16 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     // & | < > karakterinde büyüyen sözcüğün tamamını taramak (düzenli ifade, includes) karesel olurdu.
     let wordRedir = false;
     let redirAdds = 0; // sözcüğe eklenen yönlendirme işaretli parça sayısı (süreç ikamesinde öneki ayırmak için)
+    let beforeRedir = null; // son yönlendirme parçası eklenmeden önceki sözcük (kopyalamadan öneki geri almak için)
     let tail1 = '', tail2 = ''; // sözcüğün sondan ikinci ve son karakteri (metin kurmadan)
     const pending = [];
     const add = s => {
+      const prev = word;
       word = (word === null ? '' : word) + s;
-      if (s.includes(REDIR)) { wordRedir = true; redirAdds++; }
+      if (s.includes(REDIR)) { beforeRedir = prev; wordRedir = true; redirAdds++; }
       if (s.length >= 2) { tail1 = s[s.length - 2]; tail2 = s[s.length - 1]; } else if (s.length === 1) { tail1 = tail2; tail2 = s; }
     };
-    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; redirAdds = 0; tail1 = ''; tail2 = ''; };
+    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = ''; };
     const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
 
     while (i < src.length) {
@@ -208,11 +210,11 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // Genişletilebilir yer tutucu olur (codex argümanında reddedilir), içi komut olarak taranır ve çağrı
       // bölünmez: ) sonrasındaki sözcükler hâlâ aynı komutun argümanıdır. Sözcükteki tek yönlendirme bu
       // işaretse (>(, 2>() işaret atılır ve sözcük argüman olur; sözcük zaten bir yönlendirmenin hedefiyse
-      // (>/>() olduğu gibi kalır. Sözcük en fazla bir kez kesilir; tarama doğrusal kalır.
+      // (>/>() olduğu gibi kalır. Önek kopyalanmadan geri alınır; tarama doğrusal kalır.
       if (c === '(' && shell === 'bash' && word !== null && tail1 === REDIR && (tail2 === '<' || tail2 === '>')) {
         if (redirAdds === 1) {
-          const prefix = word.slice(0, -2);
-          word = prefix === '' ? null : prefix; wordRedir = false; redirAdds = 0; tail1 = ''; tail2 = '';
+          // Önek kopyalanmaz (x>(y)>(y)… zincirinde her kesim büyüyen sözcüğü kopyalayıp karesel oluyordu).
+          word = beforeRedir === '' ? null : beforeRedir; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = '';
         }
         i++; add('$(…)');
         if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
@@ -439,8 +441,9 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         invocations(w, nested, depth + 1, out, visited);
         if (s + 1 < words.length && FD_PREFIX.test(w) && words[s + 1].includes(REDIR)) { s = nextArg(s + 1); continue; }
         if (needValue > 0) { needValue--; s = nextArg(s + 1); continue; }
-        if (opts && w === '--') { opts = false; s = nextArg(s + 1); continue; }
-        if (opts && /^[-+][a-zA-Z]+$/.test(w)) { asOption.add(s); needValue = valueCount(w); s = nextArg(s + 1); continue; }
+        // Tek başına - seçenekleri -- gibi bitirir; tek başına + boş bir kümedir (bash -c - '…', -c + '…').
+        if (opts && (w === '--' || w === '-')) { opts = false; s = nextArg(s + 1); continue; }
+        if (opts && /^[-+][a-zA-Z]*$/.test(w)) { asOption.add(s); needValue = valueCount(w); s = nextArg(s + 1); continue; }
         break;
       }
       return s;

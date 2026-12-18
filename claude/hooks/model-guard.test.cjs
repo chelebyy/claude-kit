@@ -1260,6 +1260,8 @@ test('bash betik bayrağından sonra seçenekleri ayrıştırır; betik ilk seç
     `bash -c -oO pipefail extglob ${S}`, `bash -oo pipefail errexit -c ${S}`, `bash -oe pipefail -c ${S}`,
     // Tek tireli uzun seçenekler değer almaz; içlerindeki o harfi -c'yi yutmamalı.
     `bash -login -c ${S}`, `bash -noprofile -c ${S}`, `bash -posix -c ${S}`, `bash -norc -login -c ${S}`, `bash -norc --rcfile f -c ${S}`, `bash -restricted --rcfile f -c ${S}`, `bash -restricted --rcfile -- -c ${S}`,
+    // Tek başına - seçenekleri bitirir, + boş kümedir (bash, sh, zsh'te ölçüldü).
+    `bash -c - ${S}`, `bash -c + ${S}`, `bash -ce - ${S}`, `bash -c -e - ${S}`, `bash -c -o pipefail - ${S}`, `bash -c + -- ${S}`, `sh -c - ${S}`,
   ]) denied(bash(c), /unapproved/);
   allowed(bash("bash -c -e 'echo ok'"));
 });
@@ -1279,6 +1281,14 @@ test('PowerShell üye operatöründen sonraki satır yorumu çalıştırıcıyı
     `[ScriptBlock]::#c\rCreate("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.#c\rInvokeScript("${U}")`,
     `$ExecutionContext.InvokeCommand.#c\rNewScriptBlock("${U}").Invoke()`,
   ]) denied(ps(c), /unapproved/);
+});
+
+test('süreç ikamesi zinciri doğrusal taranır', () => {
+  const c = 'cat x' + '>(y)'.repeat(40000) + '; codex exec -m gpt-0-unapproved -';
+  const t0 = Date.now();
+  denied(bash(c), /unapproved/);
+  // Her kesimde sözcüğü kopyalayan sürümde ~1,6 s; doğrusalda onlarca ms.
+  assert.ok(Date.now() - t0 < 800, `${Date.now() - t0} ms`);
 });
 
 test('belirsiz önekli listede betik bayrağı taraması doğrusaldır', () => {
