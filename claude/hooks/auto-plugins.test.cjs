@@ -7,9 +7,20 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+// Bu dosyanın bütün geçici klasörleri tek bir kökün altında; testler bitince kök silinir (izni kısılmış klasörler dahil).
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'auto-plugins-test-')));
+test.after(() => {
+  const open = (d) => {
+    let st; try { st = fs.lstatSync(d); } catch { return; }
+    if (!st.isDirectory()) return;
+    try { fs.chmodSync(d, 0o700); } catch {}
+    for (const n of fs.readdirSync(d)) open(path.join(d, n));
+  };
+  try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { open(TMP); fs.rmSync(TMP, { recursive: true, force: true }); }
+});
 
 const HOOK = path.join(__dirname, 'auto-plugins.cjs');
-const tmp = p => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = p => fs.mkdtempSync(path.join(TMP, p));
 
 function setup({ plugins = [], skills = [] }) {
   const config = tmp('ap-config-');
