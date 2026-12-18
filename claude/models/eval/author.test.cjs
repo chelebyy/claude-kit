@@ -170,15 +170,54 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
   assert.doesNotThrow(() => run({ log: path.join(root, 'logs', 'nogit.jsonl') }));
   fs.rmSync(path.join(root, 'AGENTS.md'));
   fs.mkdirSync(path.join(root, '.git'));
-  for (const name of ['AGENTS.md', '.agent', '_agents', 'GEMINI.md']) {
+  // Özel kökteki üst klasör önceki bir oturumun çalışma klasörü olabilir: bulgu sabit metinle bildirilir, ad basılmaz.
+  const privMsgs = new Set();
+  for (const name of ['AGENTS.md', '.agent', '_agents', 'GEMINI.md', 'aGeNtS.md', 'settings.json']) {
     const p = path.join(root, name);
     if (name.startsWith('.') || name.startsWith('_')) fs.mkdirSync(p); else fs.writeFileSync(p, 'x');
-    assert.throws(() => run({}), new RegExp(name.replace('.', '\\.')), name + ' üst klasörde bulunmalı');
+    let m = '';
+    try { run({}); } catch (e) { m = e.message; }
+    assert.match(m, /özel kökteki üst klasörlerinde ayar\/talimat dosyası var; ayrıntı gösterilmez/, name + ' üst klasörde bulunmalı');
+    assert.doesNotMatch(m, /agents|gemini|settings/i, 'özel kökteki ad basılmamalı: ' + m);
+    privMsgs.add(m);
     fs.rmSync(p, { recursive: true });
   }
+  assert.strictEqual(privMsgs.size, 1, 'özel kökteki bulgular aynı metni vermeli');
+  // Özel kökün dışındaki üst klasör (kullanıcının kendi klasörü): yol ve küçük harfli ad basılır.
+  fs.rmSync(path.join(root, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.git'));
+  fs.writeFileSync(path.join(home, 'GEMINI.md'), 'x');
+  assert.throws(() => run({}), (e) => e.message.includes(path.join(home, 'gemini.md')) && !/GEMINI/.test(e.message));
+  fs.rmSync(path.join(home, 'GEMINI.md')); fs.rmSync(path.join(home, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(root, '.git'));
+  // Çalışma klasöründeki bulgular sabit bir metinle reddedilir: önceki bir oturumun seçtiği adlar, türler ve sayılar hata
+  // metnine girmez. Farklı içerikli iki klasör bayt bayt aynı mesajı verir.
+  const msgOf = () => { try { run({}); } catch (e) { return e.message; } return ''; };
   fs.writeFileSync(path.join(ws, 'CLAUDE.md'), 'x');
-  assert.throws(() => run({}), /CLAUDE\.md/);
+  const fixedMsg = msgOf();
+  assert.match(fixedMsg, /çalışma klasöründe ayar\/talimat dosyası ya da bağlantı var; ayrıntı gösterilmez/);
   fs.rmSync(path.join(ws, 'CLAUDE.md'));
+  const chosen = path.join(ws, 'CEVAP-gizli-ad', 'ikinci-ad');
+  fs.mkdirSync(path.join(chosen, '.agents'), { recursive: true });
+  for (let i = 0; i < 9; i++) fs.mkdirSync(path.join(chosen, 'k' + i, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(chosen, 'AGENTS.md'), 'x');
+  fs.writeFileSync(path.join(ws, 'CEVAP-dosya.txt'), 'x');
+  fs.linkSync(path.join(ws, 'CEVAP-dosya.txt'), path.join(ws, 'CEVAP-ikiz.txt'));
+  const msg = msgOf();
+  assert.strictEqual(msg, fixedMsg, 'mesaj klasörün içeriğine göre değişmemeli');
+  assert.doesNotMatch(msg, /CEVAP|gizli|ikinci|ikiz|×|\d/, 'model seçimi ad ya da sayı basılmamalı: ' + msg);
+  fs.rmSync(path.join(ws, 'CEVAP-gizli-ad'), { recursive: true });
+  fs.rmSync(path.join(ws, 'CEVAP-dosya.txt')); fs.rmSync(path.join(ws, 'CEVAP-ikiz.txt'));
+  // Tarama hatası (okunamayan klasör) yolu değil yalnızca hata kodunu taşır.
+  if (process.platform !== 'win32' && process.getuid && process.getuid() !== 0) {
+    const locked = path.join(ws, 'CEVAP-kilitli');
+    fs.mkdirSync(path.join(locked, 'ic'), { recursive: true });
+    fs.chmodSync(locked, 0o000);
+    let em = '';
+    try { em = msgOf(); } finally { fs.chmodSync(locked, 0o700); fs.rmSync(locked, { recursive: true }); }
+    assert.match(em, /taranamadı \(EACCES\); yol gösterilmez/);
+    assert.doesNotMatch(em, /CEVAP|kilitli/, 'tarama hatası yolu basmamalı: ' + em);
+  }
   const target = fs.mkdtempSync(path.join(os.tmpdir(), 'author-out-'));
   try { fs.symlinkSync(target, path.join(root, 'jlogs'), 'junction'); } catch (e) { t.diagnostic('junction kurulamadı: ' + e.code); return; }
   assert.throws(() => run({ log: path.join(root, 'jlogs', 'a.jsonl') }), /bağlantı/);
