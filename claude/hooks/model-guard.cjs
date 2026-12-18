@@ -28,6 +28,15 @@ const SCAN_BUDGET = 4000000;
 // taramayı karesel yapabilir; adımlar da sınırlıdır.
 const SCAN_STEPS = 20000000;
 function tooComplex() { const e = new Error('command too complex'); e.tooComplex = true; throw e; }
+// Bir bash heredoc'u güvenle okunamadığında (ayırıcı okunamaz, bitiş satırı yok ya da yalnızca \r'siz eşleşir, <<
+// bir genişletme ya da aritmetik içinde olabilir) gövdenin nerede bittiği bilinemez: gövdeyi komut gibi okumak da
+// güvenli değildir (gövdedeki bir kesme işareti tırnak açıp sonrasını gizler). Kalan metinde (tırnak ve ters bölüler
+// atılarak) codex, claude ya da agy geçiyorsa komut engellenir.
+const HEREDOC_GUARDED = /codex|claude|agy|antigravity/i;
+function heredocUnclear() { const e = new Error('heredoc unclear'); e.heredocUnclear = true; throw e; }
+// Heredoc bitiş satırı aramasının bir denetimdeki toplam işi (check() başında sıfırlanır; iç içe her betik ve gövde
+// aynı sayacı kullanır).
+let heredocWork = 0;
 
 function registryPath() {
   return process.env.MODEL_GUARD_REGISTRY || path.join(os.homedir(), '.claude', 'models', 'registry.json');
@@ -118,9 +127,18 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   // sınırlayıcı satır ham satırlar üzerinden bulunur; tarama her durumda onun ardından sürer. Sınırlayıcı
   // tırnaksızsa (<<EOF) bash gövdedeki $( … ) ve `…` ikamelerini çalıştırır: bunlar yalnızca gövde
   // diliminin içinde taranır (kapanmamış bir ikame gövdenin dışına taşamaz). Tırnaklı gövde düz metindir.
-  // Bitiş satırı aranan toplam metin sınırlıdır (her satırda kapanmayan heredoc karesel olurdu): aşılırsa denetim
-  // "çok karmaşık" diye reddedilir.
-  let heredocScan = 0;
+  // Bitiş satırı aranan toplam metin denetim başına sınırlıdır (her satırda kapanmayan heredoc karesel olurdu):
+  // aşılırsa denetim "çok karmaşık" diye reddedilir.
+  // unclear(p): p'den sonraki metin güvenle okunamaz; korunan bir ad geçiyorsa engellenir. Kalan metin bir sonektir:
+  // p'den sonra temiz bulunduysa daha sonraki her konum da temizdir (doğrusal).
+  let clearFrom = Infinity;
+  const unclear = p => {
+    if (p >= clearFrom) return;
+    heredocWork += src.length - p;
+    if (heredocWork > 2 * SCAN_BUDGET) tooComplex();
+    if (HEREDOC_GUARDED.test(src.slice(p).replace(/\\\r?\n/g, '').replace(/['"\\]/g, ''))) heredocUnclear();
+    clearFrom = p;
+  };
   function skipHeredocs(pending, depth) {
     for (const h of pending) {
       const start = i;
@@ -136,28 +154,28 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       for (let p = i; p < src.length;) {
         let end = src.indexOf('\n', p);
         if (end < 0) end = src.length;
-        heredocScan += end - p + 1;
-        if (heredocScan > 2 * SCAN_BUDGET) tooComplex();
+        heredocWork += end - p + 1;
+        if (heredocWork > 2 * SCAN_BUDGET) tooComplex();
         const rawCr = src.slice(p, end);
         const raw = rawCr.replace(/\r$/, '');
         // Satır devamı bash'teki gibi ham satıra göre: \ ardından \r gelirse devam değildir.
         let k = rawCr.length;
         while (k > 0 && rawCr.charCodeAt(k - 1) === 92) k--;
         if (!h.quoted && (rawCr.length - k) % 2 === 1) { joined += rawCr.slice(0, -1); p = end + 1; continue; }
-        // bash satırı \r ile birlikte karşılaştırır; \r'siz hali de eşleşirse gövde orada biter (erken bitiş yalnızca
-        // fazla tarama üretir).
+        // bash satırı \r ile birlikte karşılaştırır. Yalnızca \r'siz hali eşleşirse bash gövdeyi orada bitirmez:
+        // belirsiz sayılır.
         const logical = joined + raw;
         const logicalCr = joined + rawCr;
         const cut = t => (h.strip ? t.replace(/^\t+/, '') : t);
-        if (cut(logical) === h.delim || cut(logicalCr) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
+        if (cut(logicalCr) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
+        if (cut(logical) === h.delim) unclear(start);
         joined = '';
         p = end + 1;
         logicalStart = p;
       }
-      // Bitiş satırı yoksa ayırıcı bash'ten farklı okunmuş olabilir (ya da bash hiçbir şey çalıştırmaz): kalan
-      // metin her zamanki gibi komut olarak okunur. Fazla tarama yalnızca yanlış alarm üretir.
-      // Aynı satırdaki sonraki heredoc'lar da aranmaz (bash bu gövdeyi bitiremezse ardından hiçbir şey çalışmaz).
-      if (!found) { i = start; break; }
+      // Bitiş satırı yoksa ayırıcı bash'ten farklı okunmuş olabilir: belirsizdir. Kalan metin yine komut olarak
+      // okunur; aynı satırdaki sonraki heredoc'lar aranmaz.
+      if (!found) { unclear(start); i = start; break; }
       if (!h.quoted && bodyEnd > start) {
         for (const w of lexOnce(src.slice(start, bodyEnd), shell, comments, depth, true)) out.push(w);
       }
@@ -234,6 +252,9 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         continue;
       }
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
+      // ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırma ya da genişletmenin parçasıdır, heredoc değildir; bu
+      // bağlam yalnızca kabaca izlendiği için (kaçışlar, iç içe listeler) belirsiz sayılır.
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && (arith || paramOpen > 0)) unclear(i);
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && !arith && paramOpen === 0) {
         // bash ayırıcı olarak sözcüğün tamamını alır (boşluğa ya da ; & | < > ( ) karakterine kadar); tırnaklar ve
         // ters bölüler kaldırılır, biri varsa gövde genişletilmez: <<x/cat → x/cat, <<EOF"x" → EOFx, <<x\cat → xcat.
@@ -245,12 +266,11 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         // Kurallar bash'inki: ters bölü + satır sonu (tırnaksız ve çift tırnak içinde) silinir; çift tırnak içinde
         // ters bölü yalnızca " \ $ ` önünde kaçıştır; tek tırnak içi düzdür. Kapanmayan tırnakta heredoc sayılmaz
         // (bash sözdizimi hatası verir; metin her zamanki gibi taranır). Her adımda j ilerler: doğrusal.
-        // Ayırıcı bir harf, _, tırnak, $' $" ya da ters bölüyle başlamalı: ${x/<</y}, $[2<<1] gibi yerlerde heredoc
-        // sayılmaz ve metin komut olarak okunur (yalnızca yanlış alarm üretir). $"…" çift tırnak gibi, $'…' tek tırnak
-        // gibi okunur ($ düşer; $'…' içinde \' ve \\ çözülür, başka bir kaçış varsa heredoc sayılmaz). Ayırıcıda
-        // $( ${ $[ ya da ters tırnak varsa bash'in okuması (ikame) burada kurulmaz; heredoc sayılmaz.
+        // $"…" çift tırnak gibi, $'…' tek tırnak gibi okunur ($ düşer; $'…' içinde \' ve \\ çözülür). Okunamayan
+        // ayırıcıda (başka bir ANSI-C kaçışı, $( ${ $[ ya da ters tırnak, tırnak içinde de; kapanmayan tırnak; boş
+        // sözcük) heredoc sayılmaz ve kalan metin belirsizdir.
         const dstart = j;
-        let delim = '', quoted = false, ok = /[A-Za-z_'"\\]/.test(src[j] ?? '') || (src[j] === '$' && /['"]/.test(src[j + 1] ?? ''));
+        let delim = '', quoted = false, ok = true;
         while (ok && j < src.length) {
           let d = src[j];
           if (d === '\\' && src[j + 1] === '\n') { j += 2; continue; }
@@ -284,6 +304,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
             while (j < src.length) {
               const q = src[j];
               if (q === '"') { closed = true; j++; break; }
+              if (q === '`' || (q === '$' && /[({[]/.test(src[j + 1] ?? ''))) break;
               if (q === '\\' && j + 1 < src.length) {
                 const n = src[j + 1];
                 if (n === '\n') { j += 2; continue; }
@@ -301,6 +322,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
           pending.push({ strip, delim, quoted });
           flushWord(); words.push(HEREDOC); i = j; continue;
         }
+        unclear(i);
       }
       if (shell === 'ps' && c === '@' && (src[i + 1] === "'" || src[i + 1] === '"') && /^[ \t]*\r?\n/.test(src.slice(i + 2, i + 40))) {
         const close = '\n' + src[i + 1] + '@';
@@ -1158,10 +1180,12 @@ function check(input, registry) {
     const tp = securityTemplateProblem(registry, ti.command, null, tool);
     if (tp) return [tp];
     let invs;
+    heredocWork = 0;
     try {
       invs = invocations(ti.command, tool === 'Bash' ? 'bash' : 'ps');
     } catch (e) {
       if (e && e.tooComplex) return ['the command is too large or too deeply nested to check in time; split or flatten it'];
+      if (e && e.heredocUnclear) return ['a bash heredoc in this command cannot be read reliably (unusual delimiter, no terminator line, or << inside ${ }, $[ ] or (( ))) and codex, claude or agy text follows it; use a plain delimiter such as <<\'EOF\' with a matching terminator line'];
       if (e && e.agy) return [AGY_MSG];
       if (!e || !e.tooDeep) throw e;
       return [`the command nests $( ), backticks, parentheses or shell scripts more than ${MAX_DEPTH} levels deep and cannot be checked; flatten it`];

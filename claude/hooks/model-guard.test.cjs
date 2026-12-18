@@ -1324,27 +1324,32 @@ test('heredoc ayırıcısı bash gibi tam sözcüktür; baştaki heredoc ve atam
   denied(bash(`"a=/x/sh" cat eval "${U}"`), /unapproved/);
 });
 
-test('emin olunamayan heredoc gövdesi komut olarak okunur; akıllı tırnak iç içe kabukta harftir', () => {
+test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak iç içe kabukta harftir', () => {
   const U = 'codex exec -m gpt-0-unapproved -';
+  const D = /unapproved|cannot be read/;
   for (const c of [
-    // bash'te ölçüldü: ikinci satır çalışır (<< burada heredoc değildir ya da ayırıcı farklı okunur).
+    // bash'te ölçüldü: son satır çalışır (<< burada heredoc değildir ya da ayırıcı farklı okunur).
     `x=a; echo \${x/<</y}\n${U}`, `x=a; echo \${x:-<<}\n${U}`, `echo $[2<<1]\n${U}`,
     `cat <<$'a'\na\n${U}`, `cat <<$"a"\na\n${U}`, `cat <<a$'x'\nax\n${U}\na$x`, `x=\`cat <<a\`\n${U}`,
     `cat <<x\rfoo\nx\rfoo\n${U}`, `cat <<"a\\"b"\na"b\n${U}`, `cat << a\\\nb\nab\n${U}`,
-  ]) denied(bash(c), /unapproved/);
-  // bash'te ölçüldü: ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırmadır; \r bash'te ayırıcının parçasıdır.
-  for (const c of [
+    // ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırmadır; \r bash'te ayırıcının ve satırın parçasıdır.
     `x=a; echo \${x/<<y z}\n${U}\ny`, `x=a; echo \${x/a; <<y}\n${U}\ny`, `echo $((1<<x))\n${U}\nx`, `((y=1<<x))\n${U}\nx`,
     `echo "$((1<<x))"\n${U}\nx`, `echo $[1<<x]\n${U}\nx`, `cat <<x\r\nx\r\n${U}\nx\r\r`, `cat <<x\na\\\r\nx\n${U}`,
-  ]) denied(bash(c), /unapproved/);
+    // Gövdeyi komut gibi okumak güvenli değildir: gövdedeki kesme işareti tırnak açar.
+    `cat <<1\nit's\n1\n${U}`, `cat <<-1\nit's\n1\n${U}`, `cat <</x\nit's\n/x\n${U}`, `cat <<a <<1\na\nit's\n1\n${U}`,
+    `cat <<x\nx\r\nit's\nx\n${U}`, `echo \\\${ ; cat <<E\nit's\nE\n${U}`, `cat <<$'\\x61'\nit's\na\n${U}`,
+    `cat <<a$(x)\nit's\na$(x)\n${U}`, `cat <<"a$(echo ")")"\nit's\na$(echo ")")\n${U}`,
+  ]) denied(bash(c), D);
   // bash'te ölçüldü: boşa çıkan tırnaksız genişletme kaybolur, betik sonraki sözcüktür.
-  for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), /unapproved/);
-  for (const c of [`cat <<'EOF'\n${U}\nEOF`, `echo '\${' <<'EOF'\n${U}\nEOF`, `echo $((1+2)) <<'EOF'\n${U}\nEOF`]) allowed(bash(c));
-  // Kapanmayan heredoc her satırda yeniden aranınca karesel olmaz: bütçeyle sınırlıdır.
-  const many = ('cat <<a\n' + 'y\n'.repeat(50)).repeat(20000) + U;
-  const t0 = Date.now();
-  denied(bash(many), /unapproved|too large/);
-  assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+  for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), D);
+  // Gövde düz metindir: ayırıcı güvenle okunur ve bitiş satırı bash'inkiyle aynıdır.
+  for (const c of [`cat <<'EOF'\n${U}\nEOF`, `echo '\${' <<'EOF'\n${U}\nEOF`, `echo $((1+2)) <<'EOF'\n${U}\nEOF`, `cat <<1\n${U}\n1`, `cat <<$x\n${U}\n$x`, `cat <<'EOF'\r\n${U}\r\nEOF\r`]) allowed(bash(c));
+  // Kapanmayan heredoc her satırda yeniden aranınca karesel olmaz: bütçe denetim başınadır (iç içe gövdeler dahil).
+  for (const many of [('cat <<a\n' + 'y\n'.repeat(50)).repeat(20000) + U, U + '\n' + ('cat <<E\n$(\n' + '<<a\n'.repeat(1950) + ')\nE\n').repeat(70)]) {
+    const t0 = Date.now();
+    denied(bash(many), /unapproved|too large|cannot be read/);
+    assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+  }
   for (const c of [`bash -c 'echo \u201Ca; ${U}; echo \u201D'`, `cmd /c 'echo \u201C & ${U} & echo \u201D'`]) denied(ps(c), /unapproved/);
 });
 
