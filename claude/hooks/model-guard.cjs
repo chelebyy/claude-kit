@@ -74,6 +74,18 @@ const redirTargetIsNext = w => {
   return k >= 0 && w.slice(k).replace(/^(?:\u0001[<>&|])+/, '') === '';
 };
 
+// Komut adı: baştaki yönlendirmeler ve hedefleri atlandıktan sonraki ilk sözcük (>/tmp/cat eval "…" içinde
+// komut eval'dir, hedefin adı cat olsa da). Metin aracı denetimi buna bakar.
+function commandWord(ws) {
+  for (let j = 0; j < ws.length; j++) {
+    const w = ws[j];
+    if (w === HEREDOC) continue;
+    if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
+    return w;
+  }
+  return '';
+}
+
 function lex(src, shell) {
   // İki tarama yorum içermeyen girdide aynı listeleri üretir; tekrarlar atılır ki iç içe kabuklar
   // her seviyede iki kez taranmasın.
@@ -347,7 +359,8 @@ const FD_PREFIX = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
 const PS_RUNNER = /(?:^|[^a-z0-9_-])(?:iex|invoke-expression)(?:$|[^a-z0-9_-])|scriptblock\]::create|\.(?:invokescript|newscriptblock)(?:$|[^a-z0-9_])/i;
 // Üye operatöründen sonra boşluk, satır sonu ya da ters tırnak olabilir ([ScriptBlock]::⏎Create,
 // $ExecutionContext.InvokeCommand. InvokeScript); sözcüklere bölünen bu biçimler ham metinde aranır.
-const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*create(?![a-z0-9_])|\.[\s`]*(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
+// Üye adı tırnaklı da yazılabilir ([ScriptBlock]:: 'Create'(…), . "InvokeScript"(…)).
+const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*['"]?create(?![a-z0-9_])|\.[\s`]*['"]?(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
 // <#…#> blok yorumlarını ve #… satır yorumlarını (CR, LF ya da CRLF'de biter) boşlukla değiştirir ([ScriptBlock]::#x⏎Create). indexOf ve tek
 // geçişli replace ile doğrusal; kapanmayan blok yorum metnin sonuna kadar sürer. Dizgi içindeki # de atılır: bu
 // kopya ham metinle birlikte (ya da) denendiği için yalnızca fazladan eşleşme, yani yanlış alarm üretebilir.
@@ -398,7 +411,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   // sonra boşluk ya da yorum taşıyan çalıştırıcı (]:: Create, . InvokeScript) ham metinde aranır; orada metin
   // aracı ayrımı yapılmaz (yalnızca yanlış alarm üretir). Her sözcük ve gövde
   // bir kez taranır; ortak bütçe ve derinlik sınırı geçerlidir.
-  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(ws[0])) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
+  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(commandWord(ws))) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
     || PS_RUNNER_SPACED.test(src) || PS_RUNNER_SPACED.test(stripPsComments(src)))) {
     if (depth >= MAX_DEPTH) tooDeep();
     for (const ws of lists) {
@@ -468,7 +481,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     const seen = {};
     let evalScanned = false;
     let ambScanned = false;
-    const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(words[0]));
+    const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(commandWord(words)));
     for (let i = 0; i < words.length; i++) {
       // bash eval argümanlarını boşlukla birleştirip komut olarak çalıştırır (eval "codex …", builtin eval,
       // command eval, then eval …). Yalnızca tam "eval" sözcüğü sayılır (claude/models/eval gibi yollar

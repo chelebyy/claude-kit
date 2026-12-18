@@ -1283,6 +1283,16 @@ test('PowerShell üye operatöründen sonraki satır yorumu çalıştırıcıyı
   ]) denied(ps(c), /unapproved/);
 });
 
+test('baştaki yönlendirmenin hedefi komut adı sayılmaz; tırnaklı üye adı çalıştırıcıyı gizlemez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [`>/tmp/cat eval "${U}"`, `>/tmp/x/cat sh -c "${U}"`, `2>/dev/null >/tmp/cat bash -c "${U}"`]) denied(bash(c), /unapproved/);
+  allowed(bash(`>/tmp/x echo "${U}"`));
+  for (const c of [
+    `[ScriptBlock]:: 'Create'("${U}").Invoke()`, `$ExecutionContext.InvokeCommand. 'InvokeScript'("${U}")`,
+    `[ScriptBlock]::#c\n'Create'(@'\n${U}\n'@).Invoke()`, `$ExecutionContext.InvokeCommand. "NewScriptBlock"("${U}").Invoke()`,
+  ]) denied(ps(c), /unapproved/);
+});
+
 test('süreç ikamesi zinciri doğrusal taranır', () => {
   const c = 'cat x' + '>(y)'.repeat(40000) + '; codex exec -m gpt-0-unapproved -';
   const t0 = Date.now();
