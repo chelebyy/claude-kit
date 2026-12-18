@@ -1316,7 +1316,9 @@ test('heredoc ayırıcısı bash gibi tam sözcüktür; baştaki heredoc ve atam
     `a=/cat eval "${U}"`, `a=/cat sh -c "${U}"`, `>/dev/null a=/cat eval "${U}"`, `2>&1 a=/cat sh -c "${U}"`, `<<<x a=/cat eval "${U}"`,
   ]) denied(bash(c), /unapproved/);
   allowed(bash(`cat <<'EOF'\n${U}\nEOF`));
+  // Atamaya benzeyen baştaki sözcük tırnaklı bir komut adı da olabilir; komut metin aracı sayılmaz (eval taranır).
   allowed(bash(`a=1 cat "${U}"`));
+  denied(bash(`"a=/x/sh" cat eval "${U}"`), /unapproved/);
 });
 
 test('süreç ikamesi zinciri doğrusal taranır', () => {

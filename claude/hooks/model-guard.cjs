@@ -76,13 +76,14 @@ const redirTargetIsNext = w => {
 
 // Komut adı: baştaki yönlendirmeler ve hedefleri atlandıktan sonraki ilk sözcük (>/tmp/cat eval "…" içinde
 // komut eval'dir, hedefin adı cat olsa da). Metin aracı denetimi buna bakar.
-// Baştaki heredoc'ta durulur ve '' döner (metin aracı sayılmaz; yalnızca fazladan tarama). bash'te baştaki atama
-// sözcükleri (a=/cat eval "…") komut adı değildir, atlanır.
+// Baştaki heredoc'ta ve bash'te atamaya benzeyen sözcükte durulur ve '' döner: komut metin aracı sayılmaz (yalnızca
+// fazladan tarama). a=/cat eval "…" içinde komut eval'dir; tırnaklı "a=/x/sh" ise atama değil komut adıdır ve lexer
+// tırnağı izlemediği için ikisi ayırt edilmez.
 function commandWord(ws, shell) {
   for (let j = 0; j < ws.length; j++) {
     const w = ws[j];
     if (w === HEREDOC) return '';
-    if (shell === 'bash' && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(w)) continue;
+    if (shell === 'bash' && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(w)) return '';
     if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
     return w;
   }
