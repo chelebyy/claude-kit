@@ -138,12 +138,18 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         if (end < 0) end = src.length;
         heredocScan += end - p + 1;
         if (heredocScan > 2 * SCAN_BUDGET) tooComplex();
-        const raw = src.slice(p, end).replace(/\r$/, '');
-        let k = raw.length;
-        while (k > 0 && raw.charCodeAt(k - 1) === 92) k--;
-        if (!h.quoted && (raw.length - k) % 2 === 1) { joined += raw.slice(0, -1); p = end + 1; continue; }
+        const rawCr = src.slice(p, end);
+        const raw = rawCr.replace(/\r$/, '');
+        // Satır devamı bash'teki gibi ham satıra göre: \ ardından \r gelirse devam değildir.
+        let k = rawCr.length;
+        while (k > 0 && rawCr.charCodeAt(k - 1) === 92) k--;
+        if (!h.quoted && (rawCr.length - k) % 2 === 1) { joined += rawCr.slice(0, -1); p = end + 1; continue; }
+        // bash satırı \r ile birlikte karşılaştırır; \r'siz hali de eşleşirse gövde orada biter (erken bitiş yalnızca
+        // fazla tarama üretir).
         const logical = joined + raw;
-        if ((h.strip ? logical.replace(/^\t+/, '') : logical) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
+        const logicalCr = joined + rawCr;
+        const cut = t => (h.strip ? t.replace(/^\t+/, '') : t);
+        if (cut(logical) === h.delim || cut(logicalCr) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
         joined = '';
         p = end + 1;
         logicalStart = p;
@@ -161,7 +167,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   }
 
   // Bir komut listesi okur; endChar (')' ya da '`') görülünce döner.
-  function list(endChar, depth) {
+  // arith: liste $(( … )) ya da (( … )) içindedir; orada << kaydırma işlecidir, heredoc değildir.
+  function list(endChar, depth, arith = false) {
     let words = [];
     let word = null;
     // Sözcüğün yönlendirme işareti taşıyıp taşımadığı ve son iki karakteri eklenen parçadan izlenir: her
@@ -171,7 +178,17 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     let beforeRedir = null; // son yönlendirme parçası eklenmeden önceki sözcük (kopyalamadan öneki geri almak için)
     let tail1 = '', tail2 = ''; // sözcüğün sondan ikinci ve son karakteri (metin kurmadan)
     const pending = [];
-    const add = s => {
+    // Bu listede açık kalan ${ ve $[ sayısı: içlerinde << heredoc değildir (bash boşluk ve ; dahil hepsini
+    // genişletmenin parçası okur, bu yüzden sözcük bitince sıfırlanmaz). Yanlış sayım yalnızca fazla tarama üretir.
+    let paramOpen = 0;
+    let lastCh = '';
+    const add = (s, quotedPiece = false) => {
+      for (let k = 0; !quotedPiece && k < s.length; k++) {
+        const ch = s[k];
+        if ((ch === '{' || ch === '[') && lastCh === '$') paramOpen++;
+        else if ((ch === '}' || ch === ']') && paramOpen > 0) paramOpen--;
+        lastCh = ch;
+      }
       const prev = word;
       word = (word === null ? '' : word) + s;
       if (s.includes(REDIR)) { beforeRedir = prev; wordRedir = true; redirAdds++; }
@@ -202,12 +219,13 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         while (i < src.length && src[i] !== '\n' && !(endChar === '`' && src[i] === '`')) i++;
         continue;
       }
-      if (c === "'") { i++; add(single()); continue; }
-      if (c === '"') { i++; add(double(depth)); continue; }
+      if (c === "'") { i++; add(single(), true); lastCh = ''; continue; }
+      if (c === '"') { i++; add(double(depth), true); lastCh = ''; continue; }
       if (c === '$' && src[i + 1] === '(' && shell !== 'cmd') {
+        const ar = arith || src[i + 2] === '(';
         i += 2; add('$(…)');
         // Sınırda iç içe inmeyi bırak ama metni atlama: içerik bu listede düz komut olarak taranır.
-        if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
+        if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
         continue;
       }
       if (c === '`' && shell === 'bash') {
@@ -216,7 +234,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         continue;
       }
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
-      if (shell === 'bash' && c === '<' && src[i + 1] === '<') {
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && !arith && paramOpen === 0) {
         // bash ayırıcı olarak sözcüğün tamamını alır (boşluğa ya da ; & | < > ( ) karakterine kadar); tırnaklar ve
         // ters bölüler kaldırılır, biri varsa gövde genişletilmez: <<x/cat → x/cat, <<EOF"x" → EOFx, <<x\cat → xcat.
         // Kısa okunan ayırıcı gövdeyi bash'in bitirdiği satırdan sonra da sürdürüp sonraki komutları gizliyordu.
@@ -314,7 +332,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // yine komut olarak taranır. Gruptan sonra sözcük bölünür: ?(x)codex içindeki codex program adı olarak
       // görünür kalsın (yoksa program adı gizlenir ve çağrı denetlenmez).
       if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); flushWord(); continue; }
-      if (c === '(') { i++; flushCmd(); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); continue; }
+      if (c === '(') { i++; flushCmd(); if (depth < MAX_DEPTH) list(')', depth + 1, arith || src[i] === '('); else tooDeep(); continue; }
       // >&, <&, 2>&1, &>log, &>>log: & yönlendirmenin parçasıdır, komut ayırıcı değil (yoksa sonraki
       // sözcükler çağrının dışında kalır: codex exec 2>&1 -m <onaysız> denetlenmezdi).
       // Yalnızca lexer'ın işaretlediği (tırnaksız) < ya da > sonrası: tırnaklı "x>"& yine ayırıcıdır.
@@ -362,9 +380,10 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (shell === 'bash' && c === '\\' && /["\\$`\n]/.test(src[i + 1] || '')) { s += src[i + 1]; i += 2; continue; }
       if (shell === 'ps' && c === '`' && i + 1 < src.length) { s += escaped(src[i + 1]); i += 2; continue; }
       if (shell !== 'cmd' && c === '$' && src[i + 1] === '(') {
+        const ar = src[i + 2] === '(';
         i += 2; s += '$(…)';
         // Sınırda dizgiyi burada bitir: kalan metin komut olarak taranır, atlanmaz.
-        if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
+        if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
         continue;
       }
       if (shell === 'bash' && c === '`') {
@@ -381,7 +400,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     while (i < src.length) {
       const c = src[i];
       if (c === '\\') { i += 2; continue; }
-      if (c === '$' && src[i + 1] === '(') { i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1); else tooDeep(); continue; }
+      if (c === '$' && src[i + 1] === '(') { const ar = src[i + 2] === '('; i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1, ar); else tooDeep(); continue; }
       if (c === '`') { i++; if (depth0 < MAX_DEPTH) list('`', depth0 + 1); else tooDeep(); continue; }
       i++;
     }
@@ -541,6 +560,10 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         // Tek başına - seçenekleri -- gibi bitirir; tek başına + boş bir kümedir (bash -c - '…', -c + '…').
         if (opts && (w === '--' || w === '-')) { opts = false; s = nextArg(s + 1); continue; }
         if (opts && /^[-+][a-zA-Z]*$/.test(w)) { asOption.add(s); needValue = valueCount(w); s = nextArg(s + 1); continue; }
+        // Tırnaksız bir genişletme ($x, ${x/…}, $(…)) boşa çıkıp sözcükle birlikte kaybolabilir; o zaman betik
+        // sonraki sözcüktür (bash -c $x '…'). Sonraki sözcük de betik olarak taranır (fazla tarama yalnızca
+        // yanlış alarm üretir).
+        if (w.includes('$')) { s = nextArg(s + 1); continue; }
         break;
       }
       return s;
@@ -623,6 +646,8 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
             if (nested === 'bash') ambiguous = true;
             break;
           }
+          // Tırnaksız bir genişletme ($x, ${x/…}, $(…)) boşa çıkıp kaybolabilir (bash $x -c '…'): arama sürer.
+          if (w.includes('$')) continue;
           if (nested === 'bash') {
             // bash 0<<<x -c '…': önek yönlendirmenin parçası sayılıp geçilir (öteki okumada 0 betik dosyasıdır).
             if (j + 1 < words.length && FD_PREFIX.test(w) && words[j + 1].includes(REDIR)) {

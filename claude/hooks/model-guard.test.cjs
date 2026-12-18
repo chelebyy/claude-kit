@@ -1332,7 +1332,14 @@ test('emin olunamayan heredoc gövdesi komut olarak okunur; akıllı tırnak iç
     `cat <<$'a'\na\n${U}`, `cat <<$"a"\na\n${U}`, `cat <<a$'x'\nax\n${U}\na$x`, `x=\`cat <<a\`\n${U}`,
     `cat <<x\rfoo\nx\rfoo\n${U}`, `cat <<"a\\"b"\na"b\n${U}`, `cat << a\\\nb\nab\n${U}`,
   ]) denied(bash(c), /unapproved/);
-  allowed(bash(`cat <<'EOF'\n${U}\nEOF`));
+  // bash'te ölçüldü: ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırmadır; \r bash'te ayırıcının parçasıdır.
+  for (const c of [
+    `x=a; echo \${x/<<y z}\n${U}\ny`, `x=a; echo \${x/a; <<y}\n${U}\ny`, `echo $((1<<x))\n${U}\nx`, `((y=1<<x))\n${U}\nx`,
+    `echo "$((1<<x))"\n${U}\nx`, `echo $[1<<x]\n${U}\nx`, `cat <<x\r\nx\r\n${U}\nx\r\r`, `cat <<x\na\\\r\nx\n${U}`,
+  ]) denied(bash(c), /unapproved/);
+  // bash'te ölçüldü: boşa çıkan tırnaksız genişletme kaybolur, betik sonraki sözcüktür.
+  for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), /unapproved/);
+  for (const c of [`cat <<'EOF'\n${U}\nEOF`, `echo '\${' <<'EOF'\n${U}\nEOF`, `echo $((1+2)) <<'EOF'\n${U}\nEOF`]) allowed(bash(c));
   // Kapanmayan heredoc her satırda yeniden aranınca karesel olmaz: bütçeyle sınırlıdır.
   const many = ('cat <<a\n' + 'y\n'.repeat(50)).repeat(20000) + U;
   const t0 = Date.now();
