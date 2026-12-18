@@ -526,6 +526,11 @@ function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, find
   // Claude çalışma klasörünü okumaz.
   if (inWs.length) throw new Error('çalışma klasöründe ayar/talimat dosyası ya da bağlantı var; ayrıntı gösterilmez. ' +
     'Yeni ve boş bir çalışma klasörü kullan; Claude bu klasörü okumaz, incelemek gerekirse kullanıcı kendisi bakar.');
+  // Özel kökün içindeki üst klasörler önceki bir oturumun çalışma klasörü olabilir: orada hangi adların bulunduğu da onun
+  // seçimidir, bu yüzden sabit metin. Özel kökün dışındaki yollar kullanıcının kendi klasörleridir (yazar oraya yazamaz).
+  const privRoot = path.join(home, PRIVATE_DIR);
+  if (above.some(p => inside(privRoot, p))) throw new Error('çalışma klasörünün özel kökteki üst klasörlerinde ayar/talimat dosyası var; ayrıntı gösterilmez. ' +
+    'Çalışma klasörünü özel kökün doğrudan altında yeni ve boş bir klasör olarak aç; Claude bu klasörleri okumaz.');
   if (above.length) throw new Error('çalışma klasörünün üst klasörlerinde ayar/talimat dosyası var: ' + above.slice(0, 10).join(', '));
   const logAbs = path.resolve(a.log);
   const lp = logProblem(logAbs, ws, home);

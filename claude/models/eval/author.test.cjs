@@ -170,16 +170,26 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
   assert.doesNotThrow(() => run({ log: path.join(root, 'logs', 'nogit.jsonl') }));
   fs.rmSync(path.join(root, 'AGENTS.md'));
   fs.mkdirSync(path.join(root, '.git'));
-  for (const name of ['AGENTS.md', '.agent', '_agents', 'GEMINI.md']) {
+  // Özel kökteki üst klasör önceki bir oturumun çalışma klasörü olabilir: bulgu sabit metinle bildirilir, ad basılmaz.
+  const privMsgs = new Set();
+  for (const name of ['AGENTS.md', '.agent', '_agents', 'GEMINI.md', 'aGeNtS.md', 'settings.json']) {
     const p = path.join(root, name);
     if (name.startsWith('.') || name.startsWith('_')) fs.mkdirSync(p); else fs.writeFileSync(p, 'x');
-    assert.throws(() => run({}), new RegExp(name.toLowerCase().replace('.', '\\.')), name + ' üst klasörde bulunmalı (küçük harfle)');
+    let m = '';
+    try { run({}); } catch (e) { m = e.message; }
+    assert.match(m, /özel kökteki üst klasörlerinde ayar\/talimat dosyası var; ayrıntı gösterilmez/, name + ' üst klasörde bulunmalı');
+    assert.doesNotMatch(m, /agents|gemini|settings/i, 'özel kökteki ad basılmamalı: ' + m);
+    privMsgs.add(m);
     fs.rmSync(p, { recursive: true });
   }
-  // Üst klasördeki adın harf düzeni (önceki bir oturumun seçimi olabilir) basılmaz.
-  fs.writeFileSync(path.join(root, 'aGeNtS.md'), 'x');
-  assert.throws(() => run({}), (e) => /agents\.md/.test(e.message) && !/aGeNtS/.test(e.message));
-  fs.rmSync(path.join(root, 'aGeNtS.md'));
+  assert.strictEqual(privMsgs.size, 1, 'özel kökteki bulgular aynı metni vermeli');
+  // Özel kökün dışındaki üst klasör (kullanıcının kendi klasörü): yol ve küçük harfli ad basılır.
+  fs.rmSync(path.join(root, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.git'));
+  fs.writeFileSync(path.join(home, 'GEMINI.md'), 'x');
+  assert.throws(() => run({}), (e) => e.message.includes(path.join(home, 'gemini.md')) && !/GEMINI/.test(e.message));
+  fs.rmSync(path.join(home, 'GEMINI.md')); fs.rmSync(path.join(home, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(root, '.git'));
   // Çalışma klasöründeki bulgular sabit bir metinle reddedilir: önceki bir oturumun seçtiği adlar, türler ve sayılar hata
   // metnine girmez. Farklı içerikli iki klasör bayt bayt aynı mesajı verir.
   const msgOf = () => { try { run({}); } catch (e) { return e.message; } return ''; };
