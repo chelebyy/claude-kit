@@ -235,7 +235,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // Gerçek yönlendirme: önündeki sözcük yalnızca dosya tanımlayıcısı (2>, &>, *>) değilse ayrı bir
       // argümandır (-o>x: argüman -o, yönlendirme >x).
       if (c === '>' || c === '<') {
-        if (word !== null && !wordRedir && !/^(?:\d+|&|\*)$/.test(word)) flushWord();
+        // bash'te x<(…), -o2>(…), {a}>(…) tek sözcüktür (süreç ikamesi sözcüğün parçası): sözcük bölünmez.
+        if (word !== null && !wordRedir && !(shell === 'bash' && src[i + 1] === '(') && !/^(?:\d+|&|\*)$/.test(word)) flushWord();
         add(REDIR + c); i++; continue;
       }
       if (c === ';' || c === '&' || c === '|' || c === ')') { i++; flushCmd(); continue; }
@@ -345,15 +346,17 @@ const PS_RUNNER = /(?:^|[^a-z0-9_-])(?:iex|invoke-expression)(?:$|[^a-z0-9_-])|s
 // Üye operatöründen sonra boşluk, satır sonu ya da ters tırnak olabilir ([ScriptBlock]::⏎Create,
 // $ExecutionContext.InvokeCommand. InvokeScript); sözcüklere bölünen bu biçimler ham metinde aranır.
 const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*create(?![a-z0-9_])|\.[\s`]*(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
-// <#…#> blok yorumlarını boşlukla değiştirir (indexOf ile doğrusal; kapanmayan yorum metnin sonuna kadar sürer).
-function stripPsBlockComments(src) {
+// <#…#> blok yorumlarını ve #… satır yorumlarını boşlukla değiştirir ([ScriptBlock]::#x⏎Create). indexOf ve tek
+// geçişli replace ile doğrusal; kapanmayan blok yorum metnin sonuna kadar sürer. Dizgi içindeki # de atılır: bu
+// kopya ham metinle birlikte (ya da) denendiği için yalnızca fazladan eşleşme, yani yanlış alarm üretebilir.
+function stripPsComments(src) {
   let out = '';
   for (let i = 0; ;) {
     const a = src.indexOf('<#', i);
-    if (a < 0) return out + src.slice(i);
+    if (a < 0) return (out + src.slice(i)).replace(/#[^\n]*/g, ' ');
     out += src.slice(i, a) + ' ';
     const b = src.indexOf('#>', a + 2);
-    if (b < 0) return out;
+    if (b < 0) return out.replace(/#[^\n]*/g, ' ');
     i = b + 2;
   }
 }
@@ -394,7 +397,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   // aracı ayrımı yapılmaz (yalnızca yanlış alarm üretir). Her sözcük ve gövde
   // bir kez taranır; ortak bütçe ve derinlik sınırı geçerlidir.
   if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(ws[0])) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
-    || PS_RUNNER_SPACED.test(src) || PS_RUNNER_SPACED.test(stripPsBlockComments(src)))) {
+    || PS_RUNNER_SPACED.test(src) || PS_RUNNER_SPACED.test(stripPsComments(src)))) {
     if (depth >= MAX_DEPTH) tooDeep();
     for (const ws of lists) {
       for (const w of ws) {
@@ -418,6 +421,24 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     // Yönlendirme sözcüklerini (ve ayrı yazılmış hedeflerini) atlayıp j'den sonraki ilk argümanın yerini
     // verir. Kabuk yönlendirmeleri komutun argümanlarına girmez: bash -c > /dev/null '…' içinde betik
     // '…'dur. Heredoc işareti tek sözcüktür (gövdeyi lexer zaten okudu); <<< işleneni atlanır.
+    // bash betik bayrağından sonra seçenek ayrıştırmayı sürdürür (bash -c -e '…', -c -o pipefail '…', -c -c '…',
+    // -c -- '…'); betik ilk seçenek olmayan sözcüktür. Yol üstündeki her sözcük betik olarak taranır (seçenekler ve
+    // değerleri yalnızca yanlış alarm üretebilir); belirsiz sayı ya da {ad} önekinde (0<<<x) yönlendirmeden sonraki
+    // sözcük de aday olur. Yürüyüşün bittiği indeksi döndürür.
+    const walkScript = (k, nested, depth) => {
+      let s = nextArg(k + 1), opts = true, needValue = false;
+      while (s < words.length) {
+        step();
+        const w = words[s];
+        invocations(w, nested, depth + 1, out, visited);
+        if (s + 1 < words.length && FD_PREFIX.test(w) && words[s + 1].includes(REDIR)) { s = nextArg(s + 1); continue; }
+        if (needValue) { needValue = false; s = nextArg(s + 1); continue; }
+        if (opts && w === '--') { opts = false; s = nextArg(s + 1); continue; }
+        if (opts && /^[-+][a-zA-Z]+$/.test(w)) { needValue = /[oO]$/.test(w); s = nextArg(s + 1); continue; }
+        break;
+      }
+      return s;
+    };
     const nextArg = j => {
       while (j < words.length) {
         step();
@@ -514,20 +535,16 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         // Belirsiz önekte her iki okuma da kapsansın: listedeki her betik bayrağından (ve --'den, art arda
         // öneklerden) sonraki sözcük betik olarak taranır. Liste başına bir kez: sonraki kabuklar zaten bu
         // taramanın içindedir; böylece doğrusal kalır. Fazla tarama yalnızca yanlış alarm üretir.
+        // Yönlendirme hedefleri bayrak sayılmaz (> -c: iki okumada da hedeftir); bir yürüyüşün geçtiği sözcükler
+        // yeniden yürünmez (reached), böylece her indeks en fazla bir kez ziyaret edilir.
         if (ambiguous && !ambScanned) {
           ambScanned = true;
           if (depth >= MAX_DEPTH) tooDeep();
-          for (let j = i + 1; j < words.length; j++) {
+          let reached = 0;
+          for (let j = nextArg(i + 1); j < words.length; j = nextArg(j + 1)) {
             step();
-            if (!SCRIPT_FLAG.bash.test(words[j])) continue;
-            let s = nextArg(j + 1);
-            if (words[s] === '--') s = nextArg(s + 1);
-            invocations(words[s] ?? '', 'bash', depth + 1, out, visited);
-            while (s + 1 < words.length && FD_PREFIX.test(words[s]) && words[s + 1].includes(REDIR)) {
-              s = nextArg(s + 1);
-              if (words[s] === '--') s = nextArg(s + 1);
-              invocations(words[s] ?? '', 'bash', depth + 1, out, visited);
-            }
+            if (j < reached || !SCRIPT_FLAG.bash.test(words[j])) continue;
+            reached = walkScript(j, 'bash', depth) + 1;
           }
         }
         // Betik bulunamadıysa sonraki aynı türden kabuk da işlensin (find … -exec sh ./a.sh +
@@ -538,18 +555,10 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           // $0, $1 … olur ama taranmaya devam edilir: "find … -exec sh -c : \; -exec codex …" ve
           // sh -c 'exec "$@"' _ codex … gibi biçimler orada gerçek çağrı taşır.
           // Betik bayrağından (ve --'den) sonraki yönlendirmeler betik değildir (bash -c > /dev/null '…').
-          let s = nextArg(k + 1);
-          if (words[s] === '--') s = nextArg(s + 1);
-          if (depth >= MAX_DEPTH) tooDeep();
-          invocations(words[s] ?? '', nested, depth + 1, out, visited);
           // Lexer sayıyı ya da {ad}'ı yönlendirmeden ayrı sözcük verir: bash -c 0<<<x '…' içinde betik '…',
-          // bash -c 0 <<<x '…' içinde 0'dır; ayırt edilemediği için yönlendirmeden (ve ardından gelen
-          // --'den) sonraki argüman da taranır, art arda gelen öneklerde her aday. s yalnızca ileri gider.
-          while (s + 1 < words.length && FD_PREFIX.test(words[s]) && words[s + 1].includes(REDIR)) {
-            s = nextArg(s + 1);
-            if (words[s] === '--') s = nextArg(s + 1);
-            invocations(words[s] ?? '', nested, depth + 1, out, visited);
-          }
+          // bash -c 0 <<<x '…' içinde 0'dır; ayırt edilemediği için ikisi de taranır (walkScript).
+          if (depth >= MAX_DEPTH) tooDeep();
+          const s = walkScript(k, nested, depth);
           seen.bash = false; // sonraki "sh -c" de işlensin; i her seferinde ileri gittiği için doğrusal
           i = s - 1; // betik sözcüğü de dış taramada komut adı olarak denensin (yalnızca yanlış alarm üretir)
           continue;

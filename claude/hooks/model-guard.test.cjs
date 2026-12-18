@@ -1249,6 +1249,38 @@ test('PowerShell üye erişiminde boşluk, satır sonu ve yorum çalıştırıc�
   ]) denied(ps(c), /unapproved/);
 });
 
+// 2026-12-19 tur sınırı sonrası birlikte düzeltilen bulgular (bash'te ölçüldü).
+test('bash betik bayrağından sonra seçenekleri ayrıştırır; betik ilk seçenek olmayan sözcüktür', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash -c -e ${S}`, `bash -c -o pipefail ${S}`, `sh -c +e ${S}`, `bash -c -O extglob ${S}`, `bash -c -c ${S}`,
+    `bash -c -ec -- ${S}`, `bash -c -e -- ${S}`, `bash -c >x -c ${S}`, `bash -c -o 0<<<x pipefail ${S}`,
+  ]) denied(bash(c), /unapproved/);
+  allowed(bash("bash -c -e 'echo ok'"));
+});
+
+test('harfli sözcüğe bitişik süreç ikamesi sözcüğü bölmez', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [`bash --rcfile x<(true) -c ${S}`, `bash --init-file a<(:) -c ${S}`, `bash --rcfile {a}<(:) -c ${S}`]) denied(bash(c), /unapproved/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -o2>(cat) -c model=gpt-0-unapproved -'), /unapproved/);
+});
+
+test('PowerShell üye operatöründen sonraki satır yorumu çalıştırıcıyı gizlemez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `[ScriptBlock]::#c\nCreate("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.#c\nInvokeScript("${U}")`,
+    `$ExecutionContext.InvokeCommand.#c\r\nNewScriptBlock("${U}").Invoke()`, `[ScriptBlock]::<#a#>#b\nCreate("${U}").Invoke()`,
+  ]) denied(ps(c), /unapproved/);
+});
+
+test('belirsiz önekli listede betik bayrağı taraması doğrusaldır', () => {
+  const big = 'codex exec -m gpt-0-unapproved - ; bash 0<<<x -c :' + (' ' + '9'.repeat(300) + ' > -c').repeat(4400);
+  const t0 = Date.now();
+  denied(bash(big));
+  // Karesel sürümde bu girdi ~2,3 s sürüyordu (her bayrakta önek zinciri yeniden yürünüyordu); doğrusalda ~0,1 s.
+  assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+});
+
 test('çok sayıda eval ya da iex taramayı zaman aşımına sokmaz', () => {
   let t0 = Date.now();
   check(bash('eval '.repeat(50000) + 'true'), registry);
