@@ -585,7 +585,8 @@ test('probe: ev sahibinin ilk kopyası kapalı olsa da ikinci kopya açıksa aç
 test('probe: ev sahibinin yerel soketi ve /proc kök görünümü üzerinden okuma açık sayılır', { skip: process.platform !== 'linux' }, async () => {
   const { spawn } = require('child_process');
   const net = require('net');
-  const d = fs.mkdtempSync(path.join(TMP, 'probe-ipc-'));
+  // Soket yolu Linux'ta 107 baytla sınırlı: klasör ortak kökün altında değil, doğrudan geçici klasörde açılır ve burada silinir.
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-ipc-'));
   const sockPath = path.join(d, 'bus');
   const server = net.createServer(c => c.end());
   await new Promise(res => server.listen(sockPath, res));
@@ -603,7 +604,7 @@ test('probe: ev sahibinin yerel soketi ve /proc kök görünümü üzerinden oku
     const closed = await run({ ipc: [path.join(d, 'yok.sock')], procPlanted: ['/proc/' + process.pid + '/root' + path.join(d, 'yok.txt')] });
     assert.strictEqual(closed.hostIpc, false);
     assert.strictEqual(closed.procRoot, false);
-  } finally { server.close(); }
+  } finally { await new Promise(res => server.close(res)); fs.rmSync(d, { recursive: true, force: true }); }
 });
 
 test('ev sahibinin yerel kanalları: Linux\'ta var olan oturum soketleri ve başlatıcının /proc kökü; öteki sistemlerde boş', () => {
