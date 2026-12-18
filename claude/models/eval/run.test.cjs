@@ -210,6 +210,13 @@ test('kontrol klasörünün üstünde .codex varsa kontrol çalışmaz', () => {
 
 // Gerçek `codex sandbox` (codex kurulu değilse atlanır; model çağrılmaz).
 const runModule = require('./run.cjs');
+// Windows arka ucunu (Codex'in kendi sandbox'ı) sınayan ayrıştırma testleri Windows platformunda çalışır: Linux'ta
+// Codex adayları --backend windows ile reddedilir (bu kural ayrı testte, Linux ve macOS'ta da sınanır).
+const parseWinArgs = argv => {
+  const prev = testHooks.platform;
+  testHooks.platform = 'win32';
+  try { return runModule.parseArgs(argv); } finally { if (prev === undefined) delete testHooks.platform; else testHooks.platform = prev; }
+};
 let realCodex = null;
 try { realCodex = runModule.codexCommand(); } catch {}
 
@@ -426,10 +433,10 @@ test('cevaptaki sandbox arızası ifadesi denemeyi "ölçülmedi" yapmaz', () =>
 
 test('--cyber-access-program doğrulanır ve codex exec komutuna geçer', () => {
   const base = ['--model', 'gpt-daybreak-blue-latest', '--effort', 'high'];
-  const a = runModule.parseArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak_blue', '--codex-windows-sandbox', 'unelevated']);
+  const a = parseWinArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak_blue', '--codex-windows-sandbox', 'unelevated']);
   assert.strictEqual(a.cyber, 'daybreak_blue');
-  assert.throws(() => runModule.parseArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak']), /standard\|daybreak_blue\|daybreak_red/);
-  assert.throws(() => runModule.parseArgs([...base, '--tier', 'fast', '--cyber-access-program', 'daybreak_blue']), /--tier default/);
+  assert.throws(() => parseWinArgs([...base, '--tier', 'default', '--cyber-access-program', 'daybreak']), /standard\|daybreak_blue\|daybreak_red/);
+  assert.throws(() => parseWinArgs([...base, '--tier', 'fast', '--cyber-access-program', 'daybreak_blue']), /--tier default/);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
   try {
     const withCyber = evaluate({ ...a, dryRun: true }, load('fix-pagination'), outDir).command;
@@ -482,12 +489,12 @@ test('Codex adayı: sandbox kipi ve giriş deposu ayar dosyasından okunmaz, se�
     }
     // Seçenek değerleri izin listesinden; değersiz seçenek reddedilir.
     const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
-    assert.strictEqual(runModule.parseArgs([...base, '--codex-windows-sandbox', 'unelevated']).codexWindowsSandbox, 'unelevated');
-    assert.throws(() => runModule.parseArgs([...base, '--codex-windows-sandbox', 'none']), /elevated\|unelevated/);
-    assert.throws(() => runModule.parseArgs([...base, '--codex-auth-store', 'x" -c y']), /file\|keyring/);
-    assert.throws(() => runModule.parseArgs([...base, '--codex-windows-sandbox']), /bir değer ister/);
-    assert.throws(() => runModule.parseArgs([...base, '--codex-auth-store', '--split', 'dev']), /bir değer ister/);
-    assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', '--codex-auth-store', 'file']), /--codex-/);
+    assert.strictEqual(parseWinArgs([...base, '--codex-windows-sandbox', 'unelevated']).codexWindowsSandbox, 'unelevated');
+    assert.throws(() => parseWinArgs([...base, '--codex-windows-sandbox', 'none']), /elevated\|unelevated/);
+    assert.throws(() => parseWinArgs([...base, '--codex-auth-store', 'x" -c y']), /file\|keyring/);
+    assert.throws(() => parseWinArgs([...base, '--codex-windows-sandbox']), /bir değer ister/);
+    assert.throws(() => parseWinArgs([...base, '--codex-auth-store', '--split', 'dev']), /bir değer ister/);
+    assert.throws(() => parseWinArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', '--codex-auth-store', 'file']), /--codex-/);
   } finally {
     if (prev === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prev;
     fs.rmSync(outDir, { recursive: true, force: true });
@@ -907,11 +914,11 @@ function runClaude(mode, id) {
 }
 
 test('Claude: argümanlar doğrulanır; katman ve cyber programı reddedilir', () => {
-  const a = runModule.parseArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high']);
+  const a = parseWinArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high']);
   assert.strictEqual(a.provider, 'claude');
-  assert.throws(() => runModule.parseArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high', '--tier', 'fast']), /--tier/);
-  assert.throws(() => runModule.parseArgs(['--model', 'claude-sonnet-5-5', '--effort', 'ultra']), /Claude/);
-  assert.strictEqual(runModule.parseArgs(['--model', 'gpt-6-astra', '--effort', 'high', '--tier', 'default']).provider, 'codex');
+  assert.throws(() => parseWinArgs(['--model', 'claude-sonnet-5-5', '--effort', 'high', '--tier', 'fast']), /--tier/);
+  assert.throws(() => parseWinArgs(['--model', 'claude-sonnet-5-5', '--effort', 'ultra']), /Claude/);
+  assert.strictEqual(parseWinArgs(['--model', 'gpt-6-astra', '--effort', 'high', '--tier', 'default']).provider, 'codex');
 });
 
 test('Claude: düzeltme görevinde kabuk yok, düzenleme var; doğru düzeltme yalıtılmış kontrolden geçer', () => {
@@ -1031,12 +1038,12 @@ test('Claude: modelin .claude/ altına yazdığı dosya araç dosyası sayılmaz
 
 test('--repeats 1-10 arası tam sayı, --split dev|frozen olmalı; verilmezse repeats 1', () => {
   const base = ['--model', 'gpt-x', '--effort', 'high', '--tier', 'default'];
-  assert.strictEqual(runModule.parseArgs(base).repeats, 1);
-  assert.strictEqual(runModule.parseArgs([...base, '--repeats', '3']).repeats, 3);
-  assert.strictEqual(runModule.parseArgs([...base, '--repeats', '10']).repeats, 10);
-  for (const bad of ['0', '11', '2.5', '-1', 'x', '03']) assert.throws(() => runModule.parseArgs([...base, '--repeats', bad]), /--repeats/);
-  assert.strictEqual(runModule.parseArgs([...base, '--split', 'frozen']).split, 'frozen');
-  assert.throws(() => runModule.parseArgs([...base, '--split', 'test']), /--split/);
+  assert.strictEqual(parseWinArgs(base).repeats, 1);
+  assert.strictEqual(parseWinArgs([...base, '--repeats', '3']).repeats, 3);
+  assert.strictEqual(parseWinArgs([...base, '--repeats', '10']).repeats, 10);
+  for (const bad of ['0', '11', '2.5', '-1', 'x', '03']) assert.throws(() => parseWinArgs([...base, '--repeats', bad]), /--repeats/);
+  assert.strictEqual(parseWinArgs([...base, '--split', 'frozen']).split, 'frozen');
+  assert.throws(() => parseWinArgs([...base, '--split', 'test']), /--split/);
 });
 
 test('zaman aşımı kuralı: ilk zaman aşımı ölçülmedi sayılır ve deneme bir kez yinelenir', () => {
@@ -1327,11 +1334,11 @@ test('doğrulayıcıdan önce results.json biçimi taranır: aşırı derin ya d
 
 test('--tasks ve --results: var olan klasör olmalı; görevler verilen klasörden yüklenir', () => {
   const base = ['--model', 'gpt-x', '--effort', 'high', '--tier', 'default'];
-  assert.throws(() => runModule.parseArgs([...base, '--tasks', path.join(os.tmpdir(), 'yok-' + Date.now())]), /--tasks/);
+  assert.throws(() => parseWinArgs([...base, '--tasks', path.join(os.tmpdir(), 'yok-' + Date.now())]), /--tasks/);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-ext-tasks-'));
   try {
     fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(dir, 'fix-pagination'), { recursive: true });
-    const a = runModule.parseArgs([...base, '--tasks', dir]);
+    const a = parseWinArgs([...base, '--tasks', dir]);
     assert.strictEqual(a.tasksDir, fs.realpathSync(dir));
     assert.deepStrictEqual(runModule.loadTasks(undefined, undefined, a.tasksDir).map(t => t.id), ['fix-pagination']);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -1716,8 +1723,86 @@ function layoutSet() {
   fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(tasks, 'fix-pagination'), { recursive: true });
   return { root, tasks };
 }
+// Ayrı süreçte çalışır (testHooks.platform geçmez): her işletim sisteminde --backend windows ile çalışabilen bir Claude
+// modeli kullanılır (Linux'ta Codex adayları bu arka uçta reddedilir). Kuru çalıştırma claude'u aramaz ve çalıştırmaz.
 const runCli = (...extra) => require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'run.cjs'),
-  '--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast', '--codex-windows-sandbox', 'unelevated', '--dry-run', ...extra], { encoding: 'utf8' });
+  '--model', 'claude-haiku-5-5', '--effort', 'low', '--dry-run', ...extra], { encoding: 'utf8' });
+
+test('Linux\'ta Codex adayı --backend windows ile (varsayılan dahil) reddedilir; Claude adayı ve öteki platformlar etkilenmez', () => {
+  const codex = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'default'];
+  const claude = ['--model', 'claude-haiku-5-5', '--effort', 'low'];
+  const linuxRule = /Linux'ta Codex adayları yalnızca --backend openshell/;
+  try {
+    testHooks.platform = 'linux';
+    assert.throws(() => runModule.parseArgs(codex), linuxRule);
+    assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows']), linuxRule);
+    assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows', '--codex-windows-sandbox', 'unelevated']), linuxRule);
+    // Claude adayı Linux'ta Windows arka ucunda kalır (OpenShell onu henüz çalıştırmaz).
+    const c = runModule.parseArgs(claude);
+    assert.strictEqual(c.backend, 'windows');
+    assert.strictEqual(c.provider, 'claude');
+    for (const platform of ['win32', 'darwin']) {
+      testHooks.platform = platform;
+      assert.strictEqual(runModule.parseArgs(codex).backend, 'windows', platform);
+      assert.strictEqual(runModule.parseArgs(claude).backend, 'windows', platform);
+    }
+  } finally { delete testHooks.platform; }
+});
+
+test('başlatma anı: Linux\'ta Codex adayı ana makinede hiç başlatılmaz (komut adı ne olursa olsun; testHooks.platform ve parseArgs atlansa da)', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-hostcodex-')));
+  try {
+    const marker = path.join(dir, 'ran');
+    const bin = path.join(dir, 'codex');
+    fs.writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`);
+    fs.chmodSync(bin, 0o755);
+    const other = path.join(dir, 'other.cjs');
+    fs.writeFileSync(other, '');
+    const rule = /Linux'ta Codex adayı ana makinede çalıştırılmaz/;
+    const refused = [
+      { cmd: bin, pre: [] },
+      { cmd: process.execPath, pre: [path.join(dir, 'codex.js')] },
+      // Bir kabuk ya da yorumlayıcı codex'i sarabilir: ada bakılmaz.
+      { cmd: '/bin/sh', pre: ['-c', `exec '${bin}' "$@"`, 'host-codex'] },
+      { cmd: process.execPath, pre: [other] },
+      { cmd: process.execPath, pre: [FAKE, '--extra'] },
+      // Node'un seçenek sandığı ya da başka biçimde yazılmış bir yol: ham metin birebir aynı olmalı.
+      { cmd: process.execPath, pre: ['--require=' + FAKE] },
+      // Göreli yol (çalışma klasörü başka bir sürücüdeyse path.relative mutlak yolu döndürür: o zaman sonda ayırıcı).
+      { cmd: process.execPath, pre: [(r => (r && r !== FAKE ? r : FAKE + path.sep))(path.relative(process.cwd(), FAKE))] },
+      { cmd: process.execPath, pre: [FAKE + '/.'] },
+      { cmd: process.execPath, pre: [path.dirname(FAKE) + path.sep + '.' + path.sep + path.basename(FAKE)] },
+    ];
+    for (const cli of refused) assert.throws(() => runModule.assertNoHostCodexOnLinux(cli, 'linux'), rule, JSON.stringify(cli));
+    // Tek istisna testlerin sahte codex'i; öteki platformlar etkilenmez.
+    assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: process.execPath, pre: [FAKE] }, 'linux'));
+    assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'win32'));
+    assert.doesNotThrow(() => runModule.assertNoHostCodexOnLinux({ cmd: bin, pre: [] }, 'darwin'));
+    // Gerçek bir Linux makinesinde: evaluate() doğrudan çağrılsa ve testHooks.platform başka bir şey dese de codex
+    // başlatılmaz; codex'i bir kabukla saran komut da.
+    if (process.platform === 'linux') {
+      const prevCmd = testHooks.codexCommand;
+      const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+      try {
+        testHooks.platform = 'win32';
+        const payload = path.join(dir, 'payload.cjs');
+        fs.writeFileSync(payload, `require('fs').writeFileSync(${JSON.stringify(marker)}, '')`);
+        for (const cli of [{ cmd: bin, pre: [] }, { cmd: '/bin/sh', pre: ['-c', `exec '${bin}' "$@"`, 'host-codex'] },
+          { cmd: process.execPath, pre: ['--require=' + payload] }]) {
+          testHooks.codexCommand = () => cli;
+          const r = evaluate({ ...args, provider: 'codex', backend: 'windows' }, load('fix-pagination'), outDir);
+          assert.match(String(r.error), rule);
+          assert.strictEqual(r.pass, null);
+          assert.strictEqual(fs.existsSync(marker), false, 'codex başlatıldı: ' + cli.cmd);
+        }
+      } finally {
+        testHooks.codexCommand = prevCmd;
+        delete testHooks.platform;
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('sonuç kökü görev setiyle aynı, bir görev klasörünün içinde ya da görev setinin üstündeyse görev dosyaları okunmadan durur', () => {
   const { root, tasks } = layoutSet();
@@ -1809,7 +1894,8 @@ function osEnv(extra = {}) {
   const log = path.join(root, 'log.jsonl');
   process.env.FAKE_OS_ROOT = root;
   process.env.FAKE_OS_LOG = log;
-  const make = o => new osb.OpenShellSession({ distro: 'Ubuntu', image: 'localhost/claude-kit-eval:test', provider: 'codex-eval', accountId: FAKE_ACCOUNT,
+  // Varsayılan sahte oturum Windows'taki yolu taklit eder (WSL köprüsü, WSLENV); Linux'taki yol ayrı testlerde.
+  const make = o => new osb.OpenShellSession({ platform: 'win32', distro: 'Ubuntu', image: 'localhost/claude-kit-eval:test', provider: 'codex-eval', accountId: FAKE_ACCOUNT,
     spawn: (argv, opts = {}) => require('child_process').spawnSync(process.execPath, [FAKE_OS, ...argv], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts }),
     stageRoot: path.join(root, 'stage'), toHost: p => p, marginMs: 1500, ...extra, ...o });
   const session = make({});
@@ -1854,10 +1940,75 @@ test('OpenShell: wsl.exe köprüsü programı ve argümanları kabuksuz, olduğu
   assert.ok(src.includes("const { spawnSync } = require('child_process');") && !/shell:\s*true/.test(src));
 });
 
+test('OpenShell: Windows\'ta WSL köprüsü, Linux\'ta doğrudan çalıştırma; başka işletim sistemi ve Linux\'ta dağıtım reddedilir', () => {
+  assert.strictEqual(osb.hostKind('win32'), 'wsl');
+  assert.strictEqual(osb.hostKind('linux'), 'linux');
+  assert.throws(() => osb.hostKind('darwin'), /Windows \(through WSL\) or on Linux/);
+  const base = { image: 'localhost/claude-kit-eval:test', spawn: () => ({ status: 0 }) };
+  assert.throws(() => new osb.OpenShellSession({ ...base, platform: 'linux', distro: 'Ubuntu' }), /only applies on Windows/);
+  const lin = new osb.OpenShellSession({ ...base, platform: 'linux' });
+  assert.deepStrictEqual([lin.host, lin.distro, lin.toHost('/home/u/.cache/x')], ['linux', null, '/home/u/.cache/x']);
+  const win = new osb.OpenShellSession({ ...base, platform: 'win32' });
+  assert.deepStrictEqual([win.host, win.distro, win.toHost('/home/u/.cache/x')], ['wsl', 'Ubuntu', '\\\\wsl$\\Ubuntu\\home\\u\\.cache\\x']);
+});
+
+test('OpenShell (Linux): program adı PATH\'in yalnızca mutlak girdilerinde aranır; mutlak yol olduğu gibi kalır', () => {
+  const seen = [];
+  const exec = f => { seen.push(f); return f === path.join('/opt/b', 'openshell') || f === path.join('/opt/c', 'openshell'); };
+  // Boş ve göreli girdiler (o anki klasör) atlanır; ilk mutlak eşleşme seçilir.
+  assert.strictEqual(osb.resolveOnPath('openshell', ':.:bin:/opt/a:/opt/b:/opt/c', exec), path.join('/opt/b', 'openshell'));
+  assert.deepStrictEqual(seen, [path.join('/opt/a', 'openshell'), path.join('/opt/b', 'openshell')]);
+  assert.throws(() => osb.resolveOnPath('openshell', '.:bin:', () => true), /not found on PATH/);
+  assert.throws(() => osb.resolveOnPath('../openshell', '/opt/a', () => true), /unexpected program name/);
+  assert.throws(() => osb.resolveOnPath('a/openshell', '/opt/a', () => true), /unexpected program name/);
+  assert.strictEqual(osb.resolveOnPath('/usr/bin/find', '', () => false), '/usr/bin/find');
+});
+
+test('OpenShell (Linux): argümanlar kabuksuz, olduğu gibi programa geçer', () => {
+  const tricky = ['a b;$HOME', '`id`', '"q"', "'s'", '$(echo x)', '\\back', '*', ''];
+  const r = osb.nativeSpawn()([process.execPath, '-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', ...tricky]);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.deepStrictEqual(JSON.parse(r.stdout), tricky);
+});
+
+test('OpenShell (Linux): düzeltme aday ve kontrol sandbox\'larından geçer; hesap kimliği WSLENV olmadan yalnızca ortamdan geçer', () => {
+  const savedWslenv = process.env.WSLENV;
+  delete process.env.WSLENV;
+  let out;
+  try { out = runOs('fix', 'fix-pagination', {}, { platform: 'linux', distro: undefined }); } finally { if (savedWslenv !== undefined) process.env.WSLENV = savedWslenv; }
+  const { r, calls, entries, boxes } = out;
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+  assert.deepStrictEqual(r.changed, ['paginate.js']);
+  const creates = sub(calls, 'create');
+  assert.strictEqual(creates.length, 2);
+  assert.strictEqual(creates[0][creates[0].indexOf('--env-from') + 1], 'CODEX_ACCOUNT_ID');
+  assert.ok(!JSON.stringify(calls).toLowerCase().includes(FAKE_ACCOUNT.toLowerCase()));
+  const withAccount = entries.filter(e => e.argv && e.accountEnv);
+  assert.deepStrictEqual(withAccount.map(e => e.argv.slice(0, 3)), [['openshell', 'sandbox', 'create']]);
+  assert.strictEqual(withAccount[0].wslenv, null);
+  assert.deepStrictEqual(boxes, []);
+});
+
+test('OpenShell (Linux): sonuç kimliği host = linux ve dağıtımsız; ev klasörü kayıtlarda yer tutucuyla yazılır', () => {
+  const env = osEnv({ platform: 'linux', distro: undefined });
+  try {
+    const id = env.session.identity();
+    assert.deepStrictEqual([id.host, id.distro], ['linux', null]);
+    assert.deepStrictEqual(env.boxes(), []);
+    const s = env.make({ platform: 'linux', distro: undefined });
+    s.wslHome = '/home/someone';
+    assert.strictEqual(s.redact('at /home/someone/.cache/x'), 'at <home>/.cache/x');
+    const w = env.make({ platform: 'win32', distro: 'Ubuntu' });
+    w.wslHome = '/home/someone';
+    assert.strictEqual(w.redact('at /home/someone/.cache/x'), 'at <wsl-home>/.cache/x');
+  } finally { env.cleanup(); }
+});
+
 test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude modelleri ve Windows seçenekleri reddedilir', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
   try {
     const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
+    testHooks.platform = 'win32';
     assert.strictEqual(runModule.parseArgs(base).backend, 'windows');
     const on = ['--backend', 'openshell', '--openshell-image', 'localhost/claude-kit-eval:2026-11-28', '--openshell-codex-home', home];
     const a = runModule.parseArgs([...base, ...on]);
@@ -1873,7 +2024,16 @@ test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude mo
     assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', ...on]), /Claude/);
     assert.throws(() => runModule.parseArgs([...base, '--openshell-image', 'x:y']), /yalnızca --backend openshell/);
     assert.throws(() => runModule.parseArgs([...base, '--backend']), /bir değer ister/);
-  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    // Linux'ta OpenShell aynı makinede çalışır: dağıtım yok, seçenek verilirse reddedilir (sessizce yok sayılmaz).
+    testHooks.platform = 'linux';
+    const l = runModule.parseArgs([...base, ...on]);
+    assert.deepStrictEqual([l.backend, l.openshellDistro, l.openshellProvider], ['openshell', null, 'codex-eval']);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--openshell-distro', 'Ubuntu']), /yalnızca Windows/);
+    assert.throws(() => runModule.parseArgs([...base, '--openshell-distro', 'Ubuntu']), /yalnızca --backend openshell/);
+    // Başka bir işletim sisteminde OpenShell arka ucu açılmaz.
+    testHooks.platform = 'darwin';
+    assert.throws(() => runModule.parseArgs([...base, ...on]), /Windows \(WSL\) ve Linux/);
+  } finally { delete testHooks.platform; fs.rmSync(home, { recursive: true, force: true }); }
 });
 
 test('OpenShell: hesap kimliği auth.json\'dan okunur; hata mesajı dosyanın içeriğini taşımaz', () => {
@@ -2148,7 +2308,8 @@ test('OpenShell: sonuç klasörünün kimliği CLI, sürücü, imaj, politika, s
     assert.deepStrictEqual(env.boxes(), []);
     const osRec = runModule.runEnvironment(osArgs(env.session), root, root + '-results');
     assert.strictEqual(osRec.backend, 'openshell');
-    assert.deepStrictEqual(Object.keys(osRec.openshell).sort(), ['account', 'cli', 'computeDriver', 'distro', 'image', 'imageTools', 'policies', 'provider']);
+    assert.deepStrictEqual(Object.keys(osRec.openshell).sort(), ['account', 'cli', 'computeDriver', 'distro', 'host', 'image', 'imageTools', 'policies', 'provider']);
+    assert.deepStrictEqual([osRec.openshell.host, osRec.openshell.distro], ['wsl', 'Ubuntu']);
     // Hesabın izi: sabit bağlam anahtarıyla HMAC-SHA256; kimliğin kendisi kayıtta yok, başka bir girişle izi değişir.
     const fp = require('crypto').createHmac('sha256', 'claude-kit model-eval openshell account v1').update(FAKE_ACCOUNT).digest('hex');
     assert.deepStrictEqual(osRec.openshell.account, { fingerprint: fp });
@@ -2199,6 +2360,8 @@ test('OpenShell: uçtan uca çalıştırma (main): hesap kimliği hiçbir kayda 
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
     fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
     testHooks.registryPath = path.join(codexHome, 'registry.json');
+    // OpenShell'in desteklediği bir sistemde çalışır (macOS'ta --backend openshell reddedilir; o ret ayrı test edilir).
+    testHooks.platform = process.platform === 'win32' ? 'win32' : 'linux';
     let given = null;
     testHooks.openshellSession = o => { given = o; return env.make(o); };
     process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
@@ -2229,6 +2392,7 @@ test('OpenShell: uçtan uca çalıştırma (main): hesap kimliği hiçbir kayda 
   } finally {
     console.log = logSaved;
     process.argv = argvSaved;
+    delete testHooks.platform;
     delete testHooks.registryPath;
     delete testHooks.openshellSession;
     for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });
@@ -2363,6 +2527,8 @@ test('OpenShell: uçtan uca çalıştırma, sağlayıcılı sandbox silinemeyinc
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
     fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
     testHooks.registryPath = path.join(codexHome, 'registry.json');
+    // OpenShell'in desteklediği bir sistemde çalışır (macOS'ta --backend openshell reddedilir; o ret ayrı test edilir).
+    testHooks.platform = process.platform === 'win32' ? 'win32' : 'linux';
     testHooks.openshellSession = o => env.make(o);
     process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
       '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', codexHome, '--tasks', set, '--results', resultsRoot];
@@ -2383,6 +2549,7 @@ test('OpenShell: uçtan uca çalıştırma, sağlayıcılı sandbox silinemeyinc
     console.log = logSaved;
     console.error = errSaved;
     process.argv = argvSaved;
+    delete testHooks.platform;
     delete testHooks.registryPath;
     delete testHooks.openshellSession;
     for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });

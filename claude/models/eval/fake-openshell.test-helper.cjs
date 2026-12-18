@@ -1,6 +1,7 @@
 'use strict';
-// run.test.cjs için sahte WSL + OpenShell. wsl.exe -d <dağıtım> --exec <argv…> çağrısının --exec sonrasını alır:
-// openshell alt komutları ve çalıştırıcının WSL'de kullandığı araçlar (find, sha256sum, rm, chmod, printenv, podman).
+// run.test.cjs için sahte WSL + OpenShell. wsl.exe -d <dağıtım> --exec <argv…> çağrısının --exec sonrasını (Linux'ta
+// doğrudan çalıştırılan argüman dizisini) alır: openshell alt komutları ve çalıştırıcının WSL'de ya da Linux'ta kullandığı
+// araçlar (find, sha256sum, rm, chmod, printenv, podman).
 // Sandbox'lar FAKE_OS_ROOT/boxes/<ad>/ altında klasördür (/sandbox -> <kutu>/sandbox). Gerçek yalıtım taklit edilmez;
 // salt okunur Landlock katmanı Node izin modeliyle (yalnızca izinli yollara yazma) taklit edilir. Her çağrının argv'si
 // FAKE_OS_LOG'a eklenir (hesap kimliğinin değeri değil, yalnızca ortamda olup olmadığı).

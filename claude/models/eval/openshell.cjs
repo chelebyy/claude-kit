@@ -1,7 +1,7 @@
 'use strict';
-// OpenShell arka ucu (run.cjs --backend openshell). Çalıştırıcı Windows'ta kalır; OpenShell'e ve WSL'e her çağrı tek
-// yardımcıdan geçer: wsl.exe -d <dağıtım> --exec <program> <argümanlar…>, argüman dizisiyle (hiçbir yerde kabuk metni
-// yok). Aday ve kontrol ayrı OpenShell sandbox'larında (mikro VM) çalışır: aday sağlayıcıyla (codex-eval) ve görevin
+// OpenShell arka ucu (run.cjs --backend openshell). Çalıştırıcı Windows'ta ya da Linux'ta çalışır. Windows'ta OpenShell'e
+// ve WSL'e her çağrı tek yardımcıdan geçer: wsl.exe -d <dağıtım> --exec <program> <argümanlar…>; Linux'ta aynı argüman
+// dizisi doğrudan çalıştırılır. İkisinde de hiçbir yerde kabuk metni yok. Aday ve kontrol ayrı OpenShell sandbox'larında (mikro VM) çalışır: aday sağlayıcıyla (codex-eval) ve görevin
 // fixture'ıyla, kontrol sağlayıcısız ve ağsız ayrı bir sandbox'ta. Gizli dosyalar aday sandbox'ına hiç girmez.
 // Ayrıntılar ve bilinen sınırlar: claude/models/README.md "OpenShell arka ucu".
 const fs = require('fs');
@@ -138,6 +138,14 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (x && ty
   ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x));
 const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// Çalıştırıcının nerede olduğu: Windows'ta OpenShell'e WSL'deki dağıtımdan (wsl.exe köprüsü), Linux'ta doğrudan
+// ulaşılır. Başka bir işletim sistemi desteklenmez (döküm GNU find -printf'e dayanır).
+function hostKind(platform) {
+  if (platform === 'win32') return 'wsl';
+  if (platform === 'linux') return 'linux';
+  throw new Error('the OpenShell backend runs on Windows (through WSL) or on Linux, not on ' + platform);
+}
+
 // wsl.exe argümanları: dağıtım ve --exec; programın argümanları olduğu gibi (kabuk yok).
 const bridgeArgv = (distro, argv) => ['-d', distro, '--exec', ...argv];
 
@@ -148,6 +156,28 @@ function resolveWsl() {
   const hit = String(r.stdout || '').split(/\r?\n/).map(l => l.trim()).find(l => path.isAbsolute(l) && /\.exe$/i.test(l));
   if (!hit) throw new Error('wsl.exe not found');
   return hit;
+}
+
+// Linux'ta yalın bir program adı (yalnızca openshell) PATH'in mutlak girdilerinde aranır: göreli ya da boş bir girdi
+// (o anki klasör) atlanır, bulunan yol çalıştırılabilir bir normal dosya olmalıdır. Mutlak yollar (BIN) olduğu gibi kalır.
+function resolveOnPath(name, envPath, isExec = f => { try { fs.accessSync(f, fs.constants.X_OK); return fs.statSync(f).isFile(); } catch { return false; } }) {
+  if (path.isAbsolute(name)) return name;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) throw new Error('unexpected program name: ' + name);
+  for (const dir of String(envPath || '').split(':')) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const f = path.join(dir, name);
+    if (isExec(f)) return f;
+  }
+  throw new Error(name + ' not found on PATH');
+}
+
+// Linux'ta argüman dizisi doğrudan çalıştırılır (kabuk yok); program adı bir kez mutlak yola çözülür.
+function nativeSpawn() {
+  const cache = new Map();
+  return (argv, opts = {}) => {
+    if (!cache.has(argv[0])) cache.set(argv[0], resolveOnPath(argv[0], process.env.PATH));
+    return spawnSync(cache.get(argv[0]), argv.slice(1), { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, ...opts });
+  };
 }
 
 function realSpawn(distro) {
@@ -299,17 +329,21 @@ const tailLine = t => String(t || '').trim().split(/\r?\n/).filter(Boolean).pop(
 class OpenShellSession {
   #accountId;
 
-  // o: { distro, image, provider, accountId (yalnızca aday için), spawn (testler), stageRoot (testler: yerel klasör),
-  //      toHost (testler), marginMs, deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki start.cjs) }
-  // Hesap kimliği aday sandbox'ına birebir verilir (komut satırında değil: --env-from ve WSLENV), kayıtlardan gizlenir ve
-  // sonuç kimliğine yalnızca izi (HMAC) yazılır.
+  // o: { distro (yalnızca Windows/WSL), image, provider, accountId (yalnızca aday için), platform (testler; varsayılan
+  //      process.platform), spawn (testler), stageRoot (testler: yerel klasör), toHost (testler), marginMs,
+  //      deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki start.cjs) }
+  // Hesap kimliği aday sandbox'ına birebir verilir (komut satırında değil: --env-from ile CLI'nin ortamından; WSL'de
+  // WSLENV ile), kayıtlardan gizlenir ve sonuç kimliğine yalnızca izi (HMAC) yazılır.
   constructor(o) {
-    this.distro = o.distro || 'Ubuntu';
+    this.host = hostKind(o.platform || process.platform);
+    if (this.host === 'linux' && o.distro) throw new Error('the OpenShell distro option only applies on Windows (WSL)');
+    this.distro = this.host === 'wsl' ? o.distro || 'Ubuntu' : null;
     this.image = o.image;
     this.provider = o.provider || null;
     this.#accountId = o.accountId || null;
-    this.spawn = o.spawn || realSpawn(this.distro);
-    this.toHost = o.toHost || (lin => '\\\\wsl$\\' + this.distro + lin.split('/').join('\\'));
+    this.spawn = o.spawn || (this.host === 'wsl' ? realSpawn(this.distro) : nativeSpawn());
+    // Hazırlık klasörünün çalıştırıcıdan görünen yolu: WSL'de \\wsl$ üzerinden, Linux'ta aynı yol.
+    this.toHost = o.toHost || (this.host === 'wsl' ? (lin => '\\\\wsl$\\' + this.distro + lin.split('/').join('\\')) : (lin => lin));
     this.stageBase = o.stageRoot || null;
     this.marginMs = o.marginMs === undefined ? 60000 : o.marginMs;
     this.deleteWaitMs = o.deleteWaitMs === undefined ? DELETE_WAIT_MS : o.deleteWaitMs;
@@ -336,7 +370,7 @@ class OpenShellSession {
     let out = String(text);
     if (this.#accountId) out = out.replace(new RegExp(escRe(this.#accountId), 'gi'), '<account-id>');
     if (this.root) for (const v of [this.root, this.toHost(this.root)]) out = out.split(v).join('<stage>');
-    if (this.wslHome) out = out.split(this.wslHome).join('<wsl-home>');
+    if (this.wslHome) out = out.split(this.wslHome).join(this.host === 'wsl' ? '<wsl-home>' : '<home>');
     return out;
   }
   // Cevaplarda ve değişiklik kaydında sandbox'ın çalışma klasörü de yer tutucuyla yazılır (Windows'taki <workdir> gibi).
@@ -353,12 +387,12 @@ class OpenShellSession {
     if (!base) {
       const h = this.call([BIN.printenv, 'HOME']);
       const home = String(h.stdout).trim();
-      if (h.error || h.status !== 0 || !/^\/[A-Za-z0-9._/-]+$/.test(home)) throw new Error('the WSL home directory could not be read');
+      if (h.error || h.status !== 0 || !/^\/[A-Za-z0-9._/-]+$/.test(home)) throw new Error('the ' + (this.host === 'wsl' ? 'WSL ' : '') + 'home directory could not be read');
       this.wslHome = home;
       base = home + '/.cache/model-eval-os';
     }
     const root = base + '/' + this.runId;
-    fs.mkdirSync(this.toHost(root), { recursive: true });
+    fs.mkdirSync(this.toHost(root), { recursive: true, mode: 0o700 });
     const c = this.call([BIN.chmod, '700', base, root]);
     if (c.error || c.status !== 0) throw new Error('the staging directory could not be made private (' + this.why(c) + ')');
     this.root = root;
@@ -380,12 +414,13 @@ class OpenShellSession {
 
   accountEnv() {
     if (!this.#accountId) throw new Error('the OpenShell candidate sandbox needs the account id (--openshell-codex-home)');
+    if (this.host !== 'wsl') return { ...process.env, CODEX_ACCOUNT_ID: this.#accountId };
     const wslenv = process.env.WSLENV ? process.env.WSLENV + ':' : '';
     return { ...process.env, CODEX_ACCOUNT_ID: this.#accountId, WSLENV: wslenv + 'CODEX_ACCOUNT_ID' };
   }
 
   // Sandbox oluşturur ve Ready olduğunu, istenen politikayla (gateway-global bir politika olmadan) açıldığını doğrular.
-  // Hesap kimliği komut satırına girmez: --env-from ile CLI sürecinin ortamından (WSLENV) okunur.
+  // Hesap kimliği komut satırına girmez: --env-from ile CLI sürecinin ortamından (WSL'de WSLENV ile) okunur.
   // Silindiği doğrulanamayan bir aday sandbox'ından sonra (halted) yeni sandbox açılmaz.
   create(policyKey, withProvider, sleepSec) {
     if (this.halted) throw new Error('OpenShell: ' + this.halted + '; no further sandboxes are started');
@@ -690,7 +725,9 @@ class OpenShellSession {
     if (gi.error || gi.status !== 0 || !dn || !dv) fail('gateway info (' + this.why(gi) + ')');
     let id;
     try { id = this.resolveImage(); } catch (e) { fail(e.message); }
-    const out = { cli, computeDriver: { name: dn[1], version: dv[1] }, distro: this.distro,
+    // host: wsl (Windows'ta çalıştırıcı, OpenShell WSL'de) ya da linux (ikisi aynı makinede). İki ortamın sonuçları
+    // birbiriyle karşılaştırılmaz (README "OpenShell arka ucu").
+    const out = { cli, computeDriver: { name: dn[1], version: dv[1] }, host: this.host, distro: this.distro,
       image: { ref: this.image, id },
       // Hangi değerlendirme girişiyle ölçüldü: kimliğin kendisi değil, geri çevrilemez izi.
       account: this.#accountId ? { fingerprint: crypto.createHmac('sha256', ACCOUNT_FP_KEY).update(this.#accountId).digest('hex') } : null,
@@ -744,6 +781,6 @@ class OpenShellSession {
   }
 }
 
-module.exports = { OpenShellSession, bridgeArgv, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, WRITE_LAYER_PY, LAYER_WRITABLE_BASE,
+module.exports = { OpenShellSession, bridgeArgv, hostKind, resolveOnPath, nativeSpawn, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, WRITE_LAYER_PY, LAYER_WRITABLE_BASE,
   layerWritable, layerArgv, layerProbe, WRITE_LAYER_DIGEST_INPUT, XFER_SCRIPT, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
   IMAGE_CODEX, IMAGE_START, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES };
