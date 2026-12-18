@@ -89,29 +89,45 @@ function workspaceProblem(ws, home) {
   return null;
 }
 
-// Ayar ya da talimat dosyası ve bağlantı taraması. Bulunanların göreli yollarını döndürür.
-function configScan(ws) {
+// Ayar ya da talimat dosyası ve bağlantı taraması. Her bulgu { rel, kind }: rel çalışma klasörüne göreli yol, kind sabit bir
+// tür ('bağlantı', 'hardlink', 'junction', 'çok derin', 'çok fazla girdi') ya da CONFIG_NAMES'teki ad (küçük harfle).
+function configScanEntries(ws) {
   const found = [];
   let n = 0;
   const walk = (dir, depth) => {
     for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (++n > SCAN_MAX) { found.push('(çok fazla girdi: ' + SCAN_MAX + ')'); return; }
+      if (++n > SCAN_MAX) { found.push({ rel: null, kind: 'çok fazla girdi' }); return; }
       const p = path.join(dir, d.name);
       const rel = path.relative(ws, p);
       const st = fs.lstatSync(p);
-      if (st.isSymbolicLink()) { found.push(rel + ' (bağlantı)'); continue; }
+      if (st.isSymbolicLink()) { found.push({ rel, kind: 'bağlantı' }); continue; }
       // Hardlink: aynı diskteki başka bir dosyayla (ör. ~/.codex altındaki bir dosya) aynı içerik; realpath bunu göstermez.
-      if (st.isFile() && st.nlink > 1) { found.push(rel + ' (hardlink)'); continue; }
-      if (d.isDirectory() && same(fs.realpathSync.native(p), p) === false) { found.push(rel + ' (junction)'); continue; }
-      if (CONFIG_NAMES.has(d.name.toLowerCase())) found.push(rel);
+      if (st.isFile() && st.nlink > 1) { found.push({ rel, kind: 'hardlink' }); continue; }
+      if (d.isDirectory() && same(fs.realpathSync.native(p), p) === false) { found.push({ rel, kind: 'junction' }); continue; }
+      if (CONFIG_NAMES.has(d.name.toLowerCase())) found.push({ rel, kind: d.name.toLowerCase() });
       if (d.isDirectory()) {
-        if (depth >= 30) { found.push(rel + ' (çok derin)'); continue; }
+        if (depth >= 30) { found.push({ rel, kind: 'çok derin' }); continue; }
         walk(p, depth + 1);
       }
     }
   };
   walk(ws, 0);
   return found;
+}
+
+// Bulunanların göreli yolları (ön kontrolün kendi klasörü ve testler için).
+function configScan(ws) {
+  return configScanEntries(ws).map(e => e.rel === null ? '(çok fazla girdi: ' + SCAN_MAX + ')' :
+    CONFIG_NAMES.has(e.kind) ? e.rel : e.rel + ' (' + e.kind + ')');
+}
+
+// Çalışma klasöründeki bulguların içeriksiz özeti: yalnızca sabit türler ve CONFIG_NAMES'teki adlar, sayılarıyla. Yollar
+// basılmaz: önceki bir yazım oturumu çalışma klasöründe klasör ve dosya adlarını seçmiş olabilir ve Claude çalışma klasörünü
+// okumaz (adlar metin taşıyabilir).
+function scanSummary(entries) {
+  const counts = new Map();
+  for (const e of entries) counts.set(e.kind, (counts.get(e.kind) || 0) + 1);
+  return [...counts].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([k, c]) => k + ' ×' + c).join(', ');
 }
 
 // Çalışma klasörünün üst klasörleri. Antigravity çalışma klasöründen depo köküne (.git taşıyan klasör) kadar her üst
@@ -506,8 +522,11 @@ function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, find
   const drives = drivesFn();
   if (drives.length) throw new Error('sistem sürücüsü dışında bağlı sürücü var (' + drives.join(', ') + '): sandbox bunları okunabilir bırakır; görev yazımından önce ayır');
   const ws = fs.realpathSync.native(a.workspace);
-  const found = [...configScan(ws), ...ancestorScan(ws, home)];
-  if (found.length) throw new Error('çalışma klasöründe ya da üst klasörlerinde ayar/talimat dosyası ya da bağlantı var: ' + found.slice(0, 10).join(', '));
+  const inWs = configScanEntries(ws);
+  const above = ancestorScan(ws, home);
+  if (inWs.length) throw new Error('çalışma klasöründe ayar/talimat dosyası ya da bağlantı var: ' + scanSummary(inWs) +
+    ' (yollar gösterilmez: adları önceki bir oturum seçmiş olabilir; kendin bak ya da yeni bir çalışma klasörü kullan)');
+  if (above.length) throw new Error('çalışma klasörünün üst klasörlerinde ayar/talimat dosyası var: ' + above.slice(0, 10).join(', '));
   const logAbs = path.resolve(a.log);
   const lp = logProblem(logAbs, ws, home);
   if (lp) throw new Error(lp);
@@ -544,6 +563,6 @@ if (require.main === module) {
     process.exit(2);
   }
 } else {
-  module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, hostBin, hostLocal, parseArgs, workspaceProblem, configScan, ancestorScan, logProblem, resolveAgy,
+  module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, hostBin, hostLocal, parseArgs, workspaceProblem, configScan, configScanEntries, scanSummary, ancestorScan, logProblem, resolveAgy,
     minimalEnv, holdsAgentBin, winExts, probeVerdict, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
 }

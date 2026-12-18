@@ -177,8 +177,22 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
     fs.rmSync(p, { recursive: true });
   }
   fs.writeFileSync(path.join(ws, 'CLAUDE.md'), 'x');
-  assert.throws(() => run({}), /CLAUDE\.md/);
+  assert.throws(() => run({}), /çalışma klasöründe .*claude\.md ×1/);
   fs.rmSync(path.join(ws, 'CLAUDE.md'));
+  // Önceki bir oturumun seçtiği klasör ve dosya adları hata metnine girmez; yalnızca sabit türler ve sayıları.
+  const chosen = path.join(ws, 'CEVAP-gizli-ad', 'ikinci-ad');
+  fs.mkdirSync(path.join(chosen, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(chosen, 'AGENTS.md'), 'x');
+  fs.writeFileSync(path.join(ws, 'CEVAP-dosya.txt'), 'x');
+  fs.linkSync(path.join(ws, 'CEVAP-dosya.txt'), path.join(ws, 'CEVAP-ikiz.txt'));
+  let msg = '';
+  try { run({}); } catch (e) { msg = e.message; }
+  assert.match(msg, /\.agents ×1/);
+  assert.match(msg, /agents\.md ×1/);
+  assert.match(msg, /hardlink ×2/);
+  assert.doesNotMatch(msg, /CEVAP|gizli|ikinci|ikiz/, 'model seçimi adlar basılmamalı: ' + msg);
+  fs.rmSync(path.join(ws, 'CEVAP-gizli-ad'), { recursive: true });
+  fs.rmSync(path.join(ws, 'CEVAP-dosya.txt')); fs.rmSync(path.join(ws, 'CEVAP-ikiz.txt'));
   const target = fs.mkdtempSync(path.join(os.tmpdir(), 'author-out-'));
   try { fs.symlinkSync(target, path.join(root, 'jlogs'), 'junction'); } catch (e) { t.diagnostic('junction kurulamadı: ' + e.code); return; }
   assert.throws(() => run({ log: path.join(root, 'jlogs', 'a.jsonl') }), /bağlantı/);
