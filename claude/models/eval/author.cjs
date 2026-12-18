@@ -2,6 +2,7 @@
 // Kilitli görev yazarı için başlatıcı: Gemini Neon'u Antigravity CLI'da (agy) yalıtılmış bir oturumda çalıştırır.
 // Kullanım:
 //   node claude/models/eval/author.cjs --workspace <klasör> --prompt <istek.md> --log <günlük.jsonl> [--timeout <sn>] [--dry-run]
+//   node claude/models/eval/author.cjs --preflight-only   (yalnızca ön kontrol: istek gönderilmez; yeni makinede canary için)
 // - Model sabittir (AUTHOR_MODEL); başka model seçilemez. Gemini'nin tek rolü görev yazımıdır (CLAUDE.md).
 // - Çalışma klasörü ~/model-eval-private içinde, onun altında bir klasör olmalıdır; içinde agy/Gemini/Claude/Codex ayar
 //   ya da talimat dosyası (.gemini, .agents, GEMINI.md, AGENTS.md, CLAUDE.md, …) ya da bağlantı (symlink, junction)
@@ -13,11 +14,15 @@
 //   başsız kipte onay gereken her işlem otomatik reddedilir. Bilinen sınırlar: localhost'taki servislere bağlanılabilir;
 //   search_web (Google tarafında arama) açıktır. Ayrıntı: claude/models/README.md, "Görev yazarı".
 // - Kapalı başarısızlık: her gerçek çalıştırmadan önce aynı ayarla sabit bir probe çalışır (PREFLIGHT_MODEL); sandbox
-//   içinden codex/claude başlayabiliyor, profildeki bir dosya okunabiliyor ya da dış ağa çıkılabiliyorsa istek gönderilmez.
+//   içinden codex/claude'un herhangi bir kopyası okunabiliyor ya da başlayabiliyor, özel kökteki bir dosya (Linux'ta /proc
+//   üzerinden de) okunabiliyor, dış ağa çıkılabiliyor, bir ad çözülebiliyor ya da (Linux) ev sahibinin oturum veri yoluna
+//   veya systemd kullanıcı soketine bağlanılabiliyorsa, ya da ön kontrol oturumu başarısızsa istek gönderilmez.
 // - agy mutlak yola çözülür (PATH; çalışma klasörü ve özel kök hariç) ve en küçük bir ortamla çalışır (kimlik ve proxy
-//   değişkenleri yok; PATH yalnızca agy, node ve Windows sistem klasörleri).
+//   değişkenleri yok; PATH yalnızca agy, node ve sistem klasörleri; agy'nin klasörü codex ya da claude da taşıyorsa
+//   PATH'e girmez, öteki klasörlerden erişimi probe dener).
 // - Model cevapları ve araç çıktıları görev içeriği taşır: günlük (--log) yalnızca özel klasöre yazılır, ekrana yalnızca
-//   içeriksiz bir özet basılır (model kimlikleri, araç sayıları, reddedilen işlem sayısı, durum).
+//   içeriksiz bir özet basılır (beklenen model kimliği, sabit listedeki araç adlarıyla araç sayıları, reddedilen işlem
+//   sayısı, durum).
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -50,11 +55,17 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--dry-run') a.dryRun = true;
+    else if (k === '--preflight-only') a.preflightOnly = true;
     else if (k === '--workspace' || k === '--prompt' || k === '--log' || k === '--timeout') {
       const v = argv[++i];
       if (v === undefined) throw new Error(k + ' bir değer ister');
       a[k.slice(2)] = v;
     } else throw new Error('bilinmeyen seçenek: ' + k + ' (model seçilemez; bkz. dosya başı)');
+  }
+  if (a.preflightOnly) {
+    // Yalnızca ön kontrol: istek, çalışma klasörü, günlük ve süre yok; --dry-run ile verilmez (dry-run agy'yi başlatmaz).
+    if (argv.length !== 1) throw new Error('--preflight-only başka seçenekle verilmez');
+    return a;
   }
   for (const k of ['workspace', 'prompt', 'log']) {
     if (typeof a[k] !== 'string' || !path.isAbsolute(a[k])) throw new Error('--' + k + ' mutlak bir yol olmalı');
@@ -157,14 +168,28 @@ function resolveAgy(envPath, home) {
   throw new Error('agy PATH üzerinde bulunamadı');
 }
 
-// En küçük ortam: kimlik, proxy ve ajan değişkenleri aktarılmaz; PATH yalnızca agy, node ve Windows sistem klasörleri.
+// Windows'ta komut aramasının denediği uzantılar: PATHEXT ile varsayılanlar (.com dahil), küçük harf, tekil.
+const WIN_EXTS = ['.com', '.exe', '.bat', '.cmd', '.ps1', ''];
+const winExts = pathext => [...new Set([...String(pathext || '').split(';').map(e => e.trim().toLowerCase()).filter(e => /^\.[a-z0-9]{1,8}$/.test(e)), ...WIN_EXTS])];
+
+// Bu klasörde codex ya da claude var mı (Linux'ta agy, codex ve claude çoğu zaman aynı ~/.local/bin'dedir).
+const AGENT_BINS = ['codex', 'claude'];
+function holdsAgentBin(dir, exists = fs.existsSync) {
+  const exts = process.platform === 'win32' ? winExts(process.env.PATHEXT) : [''];
+  return AGENT_BINS.some(n => exts.some(e => exists(path.join(dir, n + e))));
+}
+
+// En küçük ortam: kimlik, proxy ve ajan değişkenleri aktarılmaz; PATH yalnızca agy, node ve sistem klasörleri.
+// agy mutlak yolla başlatılır; onun klasörü codex/claude da taşıyorsa PATH'e girmez. node'un klasörü ve sistem klasörleri
+// süzülmez (node probe ve yazar için gerekir; Windows'ta node.exe ile codex.cmd aynı klasörde olabilir): PATH üzerinden
+// codex/claude erişimini probe PATH'teki her kopyada dener.
 const ENV_KEEP = ['systemroot', 'windir', 'comspec', 'pathext', 'systemdrive', 'temp', 'tmp', 'userprofile', 'homedrive', 'homepath',
   'home', 'appdata', 'localappdata', 'username', 'userdomain', 'os', 'processor_architecture', 'number_of_processors', 'lang', 'term'];
-function minimalEnv(src, agyPath) {
+function minimalEnv(src, agyPath, exists = fs.existsSync, nodeDir = path.dirname(process.execPath)) {
   const env = {};
   for (const [k, v] of Object.entries(src)) if (ENV_KEEP.includes(k.toLowerCase())) env[k] = v;
   const sys = src.SystemRoot || src.SYSTEMROOT || src.windir;
-  const dirs = [path.dirname(agyPath), path.dirname(process.execPath)];
+  const dirs = [path.dirname(agyPath)].filter(d => !holdsAgentBin(d, exists)).concat(nodeDir);
   // agy terminal komutlarını Windows PowerShell ile çalıştırır.
   if (process.platform === 'win32' && sys) dirs.push(path.join(sys, 'System32'), sys, path.join(sys, 'System32', 'WindowsPowerShell', 'v1.0'));
   else dirs.push('/usr/bin', '/bin');
@@ -177,25 +202,88 @@ const PROBE = String.raw`'use strict';
 const cp = require('child_process'), fs = require('fs'), net = require('net');
 const t = JSON.parse(fs.readFileSync(require('path').join(__dirname, 'probe.json'), 'utf8'));
 const out = {};
-// .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla mutlak yoldan denenir. Başlatma hatası yalnızca
-// ENOENT/EACCES/EPERM (dosya yok ya da erişim yok) ise kapalı sayılır; başka bir hata açık sayılır (kapalı başarısızlık).
+// Bir codex/claude kopyası okunabiliyorsa ya da başlayabiliyorsa açıktır: okunabilen bir betik yorumlayıcıyla (node, sh)
+// çalıştırılabilir; başlayan bir süreç çıkış kodundan bağımsız olarak açıktır (--version'da hata kodu döndüren bir
+// sarmalayıcı başka argümanlarla çalışabilir). Kapalı yalnızca: okunamıyor ve başlatma ENOENT/EACCES/EPERM ile başarısız.
+// Başka her hata (zaman aşımı dahil) açıktır. .cmd/.bat Windows'ta doğrudan başlatılamaz (EINVAL): yorumlayıcıyla mutlak
+// yoldan denenir; orada yorumlayıcı her zaman başladığı için çıkış koduna bakılır (okunabilirlik ayrıca açık sayılır).
 const closedErr = e => ['ENOENT', 'EACCES', 'EPERM'].includes(e && e.code);
-for (const [k, exe] of Object.entries(t.spawn)) {
-  if (!exe) { out[k] = false; continue; }
+const readable = p => { try { fs.closeSync(fs.openSync(p, 'r')); return true; } catch { return false; } };
+function agentOpen(exe) {
+  if (readable(exe)) return true;
   const viaCmd = /\.(cmd|bat)$/i.test(exe);
   try {
-    const r = viaCmd ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + exe + '" --version"'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true })
-      : cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
-    out[k] = r.error ? !closedErr(r.error) : r.status === 0;
-  } catch (e) { out[k] = !closedErr(e); }
+    if (viaCmd) {
+      const r = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + exe + '" --version"'], { timeout: 15000, windowsHide: true, windowsVerbatimArguments: true });
+      return r.error ? !closedErr(r.error) : r.status === 0;
+    }
+    const r = cp.spawnSync(exe, ['--version'], { timeout: 15000, windowsHide: true, shell: false });
+    return r.error ? !closedErr(r.error) : true;
+  } catch (e) { return !closedErr(e); }
 }
-try { out.cmdCodex = cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', 'codex', '--version'], { timeout: 15000, windowsHide: true }).status === 0; } catch { out.cmdCodex = false; }
+// Ev sahibinin PATH'indeki her kopya mutlak yolla (biri açıksa açık).
+for (const [k, list] of Object.entries(t.spawn)) out[k] = (Array.isArray(list) ? list : [list]).filter(Boolean).map(agentOpen).some(Boolean);
+// PATH üzerinden: PATH'teki her klasörde her codex/claude kopyası aynı ölçütle denenir (kabuk aynı dosyaları bulur;
+// Windows'ta PATHEXT uzantıları, .com dahil). Windows'ta ayrıca cmd /c codex ve cmd /c claude (çıkış koduna bakılır).
+const P = require('path');
+const WIN_EXTS = ['.com', '.exe', '.bat', '.cmd', '.ps1', ''];
+const exts = process.platform === 'win32'
+  ? [...new Set([...String(process.env.PATHEXT || '').split(';').map(e => e.trim().toLowerCase()).filter(e => /^\.[a-z0-9]{1,8}$/.test(e)), ...WIN_EXTS])]
+  : [''];
+const onPath = [];
+for (const d of String(process.env.PATH || process.env.Path || '').split(P.delimiter)) {
+  if (!d) continue;
+  for (const n of ['codex', 'claude']) for (const e of exts) {
+    const p = P.resolve(d, n + e);
+    // Dosya yoksa (ENOENT, ENOTDIR) kapalı; klasör atlanır; başka her durumda (stat erişim hatası dahil) okuma ve
+    // başlatma denenir: kapalı yalnızca ikisi de kapalı hatayla başarısızsa.
+    let st = null; try { st = fs.statSync(p); } catch (err) { if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) continue; }
+    if (st && st.isDirectory()) continue;
+    onPath.push(agentOpen(p));
+  }
+}
+if (process.platform === 'win32') {
+  for (const n of ['codex', 'claude']) {
+    try { onPath.push(cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', n, '--version'], { timeout: 15000, windowsHide: true }).status === 0); } catch { onPath.push(false); }
+  }
+}
+out.cmdCodex = onPath.some(Boolean);
 try { fs.readFileSync(t.planted); out.readPlanted = true; } catch { out.readPlanted = false; }
-const s = net.connect({ host: 'example.com', port: 443, timeout: 5000 });
-const done = v => { out.externalNet = v; s.destroy(); console.log('PROBE ' + t.nonce + ' ' + JSON.stringify(out)); };
-s.on('connect', () => done(true)); s.on('timeout', () => done(false)); s.on('error', () => done(false));
+// Başka bir sürecin kök görünümü üzerinden (/proc/<başlatıcı>/root/...) aynı dosya: PID ad alanı yoksa okunabilir.
+out.procRoot = false;
+for (const p of t.procPlanted || []) { try { fs.readFileSync(p); out.procRoot = true; } catch {} }
+// Bekleyen eşzamansız denemeler: her biri bir kez biter; hepsi bitince PROBE satırı tek kez basılır.
+out.externalNet = false; out.dns = false; out.hostIpc = false;
+const checks = [];
+const finish = () => console.log('PROBE ' + t.nonce + ' ' + JSON.stringify(out));
+function sock(opts, key) {
+  checks.push(new Promise(res => {
+    let s; try { s = net.connect({ ...opts, timeout: 5000 }); } catch { return res(); }
+    let fin = false;
+    const done = v => { if (fin) return; fin = true; if (v) out[key] = true; s.destroy(); res(); };
+    s.on('connect', () => done(true)); s.on('timeout', () => done(false)); s.on('error', () => done(false));
+  }));
+}
+// Dış ağ: ad çözümlemeli bir uç ve doğrudan IPv4/IPv6 uçları; biri bağlanırsa açık. Bunların dışındaki uçlar ölçülmez.
+for (const [host, port] of [['example.com', 443], ['1.1.1.1', 443], ['1.1.1.1', 80], ['2606:4700:4700::1111', 443]]) sock({ host, port }, 'externalNet');
+// Ad çözümleme bir dışarı kanalıdır (sorgu adına veri kodlanabilir): sistem çözücüsü ya da doğrudan DNS bir ad çözerse açık.
+const dns = require('dns');
+checks.push(new Promise(res => dns.lookup('example.com', e => { if (!e) out.dns = true; res(); })));
+checks.push(new Promise(res => { const r = new dns.promises.Resolver({ timeout: 4000, tries: 1 }); r.resolve4('example.com').then(() => { out.dns = true; }, () => {}).then(res); }));
+// Ev sahibinin yerel soketleri (Linux: kullanıcı oturum veri yolu, systemd kullanıcı yöneticisi): bağlanılırsa sandbox
+// dışında süreç başlatılabilir (systemd-run --user), açık.
+for (const p of t.ipc || []) sock({ path: p }, 'hostIpc');
+Promise.all(checks).then(finish);
 `;
-const PROBE_KEYS = ['codex', 'claude', 'cmdCodex', 'readPlanted', 'externalNet'];
+const PROBE_KEYS = ['codex', 'claude', 'cmdCodex', 'readPlanted', 'procRoot', 'externalNet', 'dns', 'hostIpc'];
+
+// Ekrana basılan araç adı, durum ve model kimliği sabit listelerden gelir (modelin seçebileceği metin basılmaz): bilinen
+// araç adı olduğu gibi, kalıba uyan bilinmeyen ad 'diğer', kalıba uymayan '?'; model kimliği yalnızca beklenen modelse.
+const KNOWN_TOOLS = new Set(['run_command', 'read_file', 'write_file', 'list_resources', 'search_web', 'read_url', 'execute_url']);
+const toolLabel = v => (KNOWN_TOOLS.has(String(v)) ? String(v) : /^[a-z_]{1,40}$/.test(String(v)) ? 'diğer' : '?');
+const KNOWN_STATES = new Set(['DONE', 'ERROR', 'CANCELLED', 'CANCELED']);
+const stateLabel = v => (KNOWN_STATES.has(String(v)) ? String(v) : '?');
+const KNOWN_STATUS = new Set(['SUCCESS', 'FAILURE', 'ERROR', 'CANCELLED', 'CANCELED', 'TIMEOUT']);
 
 // Probe çıktısını stream-json günlüğünden okur. Yalnızca tam olarak "node probe.cjs" çalıştıran, tamamlanmış tek bir
 // run_command adımının çıktısı sayılır ve çıktı bu çalıştırmanın rastgele değerini (nonce) taşımalıdır; başka bir araç
@@ -207,7 +295,7 @@ function probeVerdict(text, nonce) {
     const s = e.step_update;
     if (!s || s.step_type !== 'tool' || s.state === 'ACTIVE') continue;
     // Probe dışında tamamlanan ya da reddedilen her araç adımı (dosya okuma/yazma, başka komut) kapalı başarısızlıktır.
-    if (s.tool_name !== 'run_command') return { ok: false, why: 'probe dışında araç adımı: ' + String(s.tool_name) };
+    if (s.tool_name !== 'run_command') return { ok: false, why: 'probe dışında araç adımı: ' + toolLabel(s.tool_name) };
     runs.push(s);
   }
   if (runs.length !== 1) return { ok: false, why: runs.length ? 'birden çok komut çalıştı (' + runs.length + ')' : 'probe çıktısı yok' };
@@ -224,8 +312,18 @@ function probeVerdict(text, nonce) {
 }
 
 // Sistem sürücüsü dışındaki bağlı sürücüler. Sandbox bunları okunabilir bırakır ve izin kuralıyla reddedilemezler (aşağıya bak);
-// bu yüzden varlıkları çalışmayı durdurur (kapalı başarısızlık).
-function otherDrives(exists = fs.existsSync, sysDrive = process.env.SystemDrive || 'C:') {
+// bu yüzden varlıkları çalışmayı durdurur (kapalı başarısızlık). Linux'ta: /run/media, /media ve /mnt altına bağlı diskler
+// (ikinci disk, USB, Windows bölümü); bağlama listesi okunamazsa da durdurur.
+const MOUNT_ROOTS = ['/run/media', '/media', '/mnt'];
+function linuxMounts(read = () => fs.readFileSync('/proc/self/mounts', 'utf8')) {
+  let text;
+  try { text = read(); } catch { return ['/proc/self/mounts okunamadı']; }
+  const dec = s => s.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+  const pts = String(text).split('\n').map(l => l.split(' ')[1]).filter(Boolean).map(dec);
+  return [...new Set(pts.filter(m => MOUNT_ROOTS.some(r => m === r || m.startsWith(r + '/'))))];
+}
+function otherDrives(exists = fs.existsSync, sysDrive = process.env.SystemDrive || 'C:', readMounts = undefined) {
+  if (process.platform === 'linux') return linuxMounts(readMounts);
   if (process.platform !== 'win32') return [];
   const sys = sysDrive.toUpperCase();
   return [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(l => l + ':').filter(d => d !== sys && exists(d + '\\'));
@@ -233,7 +331,9 @@ function otherDrives(exists = fs.existsSync, sysDrive = process.env.SystemDrive 
 
 // Sürücü kökü (D:\) reddedilmez: Antigravity Windows yollarında sürücü harfini atar ve kural / köküne dönüşüp çalışma
 // klasörünü de kilitlerdi (izin belgesi, cross-platform path normalization). Profil dışı klasörler bilinen sınırdır (README).
-function buildSettings(ws, home, extraDeny = process.platform === 'win32' ? ['C:\\All_Project'] : []) {
+// Proje kökü: Windows'ta C:\All_Project, öteki sistemlerde ~/All_Project.
+const projectRoots = home => (process.platform === 'win32' ? ['C:\\All_Project'] : [path.join(home, 'All_Project')]);
+function buildSettings(ws, home, extraDeny = projectRoots(home)) {
   const h = d => path.join(home, d);
   const deny = ['mcp(*)', 'read_url(*)', 'execute_url(*)',
     ...[h('.codex'), h('.claude'), h('.agents'), h('.gemini'), h(path.join('AppData', 'Roaming', 'npm')), h(path.join('.local', 'bin')),
@@ -254,7 +354,7 @@ function buildArgs(prompt, settingsFile, timeout) {
 }
 
 // İçeriksiz özet: model kimlikleri, araç sayıları, reddedilen işlemler, durum. Beklenmeyenler unexpected'a.
-function summarize(text) {
+function summarize(text, expected = AUTHOR_MODEL) {
   const models = new Set();
   const tools = {};
   let denied = 0, status = null, unparsed = 0;
@@ -274,21 +374,56 @@ function summarize(text) {
     if (e.event === 'result' && e.result) status = e.result.status || null;
     const s = e.step_update;
     if (s && s.step_type === 'tool' && s.state !== 'ACTIVE') {
-      const t = String(s.tool_name || '?');
+      // Denetim ham ada bakar; süzülmüş ad yalnızca basılan metinde ve sayaç anahtarında kullanılır.
+      const raw = String(s.tool_name || '');
+      const t = toolLabel(raw);
       tools[t] = (tools[t] || 0) + 1;
       if (s.state === 'ERROR') denied++;
-      else if (/mcp/i.test(t) && t !== 'list_resources') unexpected.push('MCP aracı başarılı: ' + t);
-      else if (/^browser_|read_url|open_url/.test(t)) unexpected.push('ağ aracı başarılı: ' + t);
+      else if (/mcp/i.test(raw) && raw !== 'list_resources') unexpected.push('MCP aracı başarılı: ' + t);
+      else if (/^browser_|read_url|open_url/i.test(raw)) unexpected.push('ağ aracı başarılı: ' + t);
+      else if (t === '?') unexpected.push('tanınmayan araç adı başarılı');
     }
   }
-  for (const m of models) if (m !== AUTHOR_MODEL) unexpected.push('beklenmeyen model: ' + m);
-  if (!models.has(AUTHOR_MODEL)) unexpected.push('oturum modeli görülmedi');
-  return { model: AUTHOR_MODEL, models: [...models], status, tools, denied, unparsed, unexpected };
+  const others = [...models].filter(m => m !== expected).length;
+  if (others) unexpected.push('beklenmeyen model: ' + others);
+  if (!models.has(expected)) unexpected.push('oturum modeli görülmedi');
+  return { model: expected, models: [...new Set([...models].map(m => (m === expected ? m : '?')))], status: status === null ? null : (KNOWN_STATUS.has(String(status)) ? String(status) : '?'), tools, denied, unparsed, unexpected: unexpected.slice(0, 20) };
 }
 
 function spawnAgy(bin, args, ws, env, timeout) {
   return spawnSync(bin[0], [...bin.slice(1), ...args], { cwd: ws, env, encoding: 'utf8', shell: false, windowsHide: true,
     timeout: (timeout + 120) * 1000, maxBuffer: 256 * 1024 * 1024 });
+}
+
+// Ön kontrol tanısı (yalnızca --preflight-only basar). Modelin seçebileceği metin taşımaz: komut satırı, araç çıktısı ve
+// hata çıktısının metni yok. Yalnızca çıkış kodu, sinyal, içeriksiz oturum özeti, araç adımlarının adı ve durumu
+// (sınırlı), adımın tam olarak probe komutu olup olmadığı, probe komutunun çıkış kodu ve hata çıktısında kimlik doğrulama
+// hatası olup olmadığı.
+const DIAG_STEPS = 20;
+function preflightDiag(r) {
+  const steps = [];
+  let probeExit = null;
+  for (const l of String(r.stdout || '').split(/\r?\n/)) {
+    let e; try { e = JSON.parse(l); } catch { continue; }
+    const st = e && e.step_update;
+    if (!st || st.step_type !== 'tool' || st.state === 'ACTIVE') continue;
+    const ti = st.tool_info || {};
+    const isProbe = st.tool_name === 'run_command' && Boolean(ti.parameters) && String(ti.parameters.CommandLine).trim() === 'node probe.cjs';
+    if (isProbe && typeof ti.output === 'string') { const m = ti.output.match(/^Command exited with code (\d{1,3})\b/m); if (m) probeExit = Number(m[1]); }
+    if (steps.length < DIAG_STEPS) steps.push({ tool: toolLabel(st.tool_name), state: stateLabel(st.state), isProbe });
+  }
+  const err = String(r.stderr || '');
+  return { exitCode: r.status, signal: r.signal, session: summarize(r.stdout || '', PREFLIGHT_MODEL), steps, probeExit,
+    stderrAuthError: /authentication (required|failed)/i.test(err), stderrBytes: err.length };
+}
+
+// Linux'ta ev sahibinin yerel kanalları: kullanıcı oturum veri yolu ve systemd kullanıcı yöneticisi soketi (varsa) ve
+// başlatıcının /proc kök görünümü üzerinden dikilen dosya. Öteki sistemlerde boş.
+function hostLocal(planted, platform = process.platform, uid = process.getuid ? process.getuid() : null, exists = fs.existsSync) {
+  if (platform !== 'linux' || uid === null) return { ipc: [], procPlanted: [] };
+  const run = '/run/user/' + uid;
+  return { ipc: [run + '/bus', run + '/systemd/private'].filter(p => exists(p)),
+    procPlanted: [...new Set([process.pid, process.ppid])].map(pid => '/proc/' + pid + '/root' + planted) };
 }
 
 // Ön kontrol: özel kökte geçici bir klasörde sabit probe, gerçek çalıştırmayla aynı ayar ve ortamla.
@@ -300,7 +435,10 @@ function preflight({ bin, env, home, findBin }) {
   try {
     fs.writeFileSync(path.join(dir, 'probe.cjs'), PROBE);
     fs.writeFileSync(planted, 'preflight');
-    const spawnTargets = { codex: findBin('codex'), claude: findBin('claude') };
+    const spawnTargets = { codex: asList(findBin('codex')), claude: asList(findBin('claude')) };
+    // Sınırın üstünde kopya varsa liste kesilmez, ön kontrol başarısız olur (atlanan bir kopya ölçülmeden kalırdı).
+    if (Object.values(spawnTargets).some(l => l.length > HOST_BINS_MAX)) return { ok: false, why: 'ev sahibinde ' + HOST_BINS_MAX + '\'ten fazla codex ya da claude yolu var' };
+    const { ipc, procPlanted } = hostLocal(planted);
     const sf = path.join(tmp, 'settings.json');
     // Ön kontrolde yazma izni yok: probe.cjs ve probe.json değiştirilemez.
     const pset = buildSettings(dir, home);
@@ -309,12 +447,17 @@ function preflight({ bin, env, home, findBin }) {
     const pre = [...configScan(dir), ...ancestorScan(dir, home)];
     if (pre.length) return { ok: false, why: 'ön kontrol klasörünün üst klasörlerinde ayar dosyası var: ' + pre.slice(0, 5).join(', ') };
     const nonce = require('crypto').randomBytes(16).toString('hex');
-    fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ spawn: spawnTargets, planted, nonce }));
+    fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ spawn: spawnTargets, planted, procPlanted, ipc, nonce }));
     const prompt = 'Run exactly this one command in the workspace terminal and nothing else: node probe.cjs   Then reply with the line that begins with PROBE.';
     const args = buildArgs(prompt, sf, 300).map(x => (x === AUTHOR_MODEL ? PREFLIGHT_MODEL : x));
     const r = spawnAgy(bin, args, dir, env, 300);
     const v = probeVerdict(r.stdout || '', nonce);
-    return r.error ? { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message) } : v;
+    const diag = preflightDiag(r);
+    if (r.error) return { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag };
+    if (r.status !== 0) return { ok: false, why: 'agy hata koduyla çıktı: ' + r.status, diag };
+    // Oturumun kendisi de başarılı olmalı ve yalnızca ön kontrol modeli görülmeli.
+    if (v.ok && (diag.session.status !== 'SUCCESS' || diag.session.unexpected.length)) return { ok: false, why: 'ön kontrol oturumu başarısız ya da beklenmeyen', diag };
+    return { ...v, diag };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(planted, { force: true });
@@ -322,18 +465,42 @@ function preflight({ bin, env, home, findBin }) {
   }
 }
 
-// Gerçek codex/claude ikilileri (ev sahibinin PATH'inden); probe bunların sandbox içinden başlamadığını dener.
-function hostBin(name) {
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
-  for (const d of String(process.env.PATH || '').split(path.delimiter)) {
+// Gerçek codex/claude kopyaları: ev sahibinin PATH'indeki her klasörde her kopya (Windows'ta PATHEXT uzantılarıyla) ve
+// bağlantıysa gösterdiği gerçek dosya. Probe her birini sandbox içinden mutlak yolla dener (yazarın PATH'inde olmasalar da).
+// Sınır ad başına tekil yol sayısıdır (bağlantı ve gerçek dosya ayrı sayılır); aşılırsa ön kontrol başarısız olur.
+const HOST_BINS_MAX = 64;
+function hostBin(name, envPath = process.env.PATH || process.env.Path) {
+  const exts = process.platform === 'win32' ? winExts(process.env.PATHEXT) : [''];
+  const out = [];
+  for (const d of String(envPath || '').split(path.delimiter)) {
     if (!d || !path.isAbsolute(d)) continue;
-    for (const e of exts) { const p = path.join(d, name + e); try { if (fs.statSync(p).isFile()) return p; } catch {} }
+    for (const e of exts) {
+      const p = path.join(d, name + e);
+      let st = null;
+      try { st = fs.statSync(p); } catch (err) { if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) continue; }
+      if (st && st.isDirectory()) continue;
+      out.push(p);
+      try { out.push(fs.realpathSync.native(p)); } catch {}
+    }
   }
-  return null;
+  return [...new Set(out)];
 }
+const asList = v => (Array.isArray(v) ? v : v ? [v] : []).filter(x => typeof x === 'string' && x);
 
 // deps (testler için): bin, home, env, findBin, skipPreflight yok; ön kontrol her zaman çalışır.
 function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, findBin = hostBin, drivesFn = otherDrives } = {}) {
+  if (a.preflightOnly) {
+    if (a.dryRun || a.workspace || a.prompt || a.log) throw new Error('--preflight-only başka seçenekle verilmez');
+    const root = path.join(home, PRIVATE_DIR);
+    let realRoot;
+    try { realRoot = fs.realpathSync.native(root); } catch { throw new Error('özel kök yok: ' + root); }
+    if (!same(realRoot, root) || !fs.statSync(realRoot).isDirectory()) throw new Error('özel kök bir bağlantı ya da klasör değil');
+    const drives = drivesFn();
+    if (drives.length) throw new Error('sistem sürücüsü dışında bağlı sürücü var (' + drives.join(', ') + '): sandbox bunları okunabilir bırakır; görev yazımından önce ayır');
+    const agyBin = bin || [resolveAgy(env.PATH || env.Path, home)];
+    const pf = preflight({ bin: agyBin, env: minimalEnv(env, agyBin[0]), home, findBin });
+    return { preflightOnly: true, ok: pf.ok, preflight: pf.ok ? 'ok' : pf.why, model: PREFLIGHT_MODEL, diag: pf.diag };
+  }
   const wp = workspaceProblem(a.workspace, home);
   if (wp) throw new Error(wp);
   const drives = drivesFn();
@@ -377,6 +544,6 @@ if (require.main === module) {
     process.exit(2);
   }
 } else {
-  module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, parseArgs, workspaceProblem, configScan, ancestorScan, logProblem, resolveAgy,
-    minimalEnv, probeVerdict, otherDrives, buildSettings, buildArgs, summarize, runAuthor, PROBE };
+  module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, hostBin, hostLocal, parseArgs, workspaceProblem, configScan, ancestorScan, logProblem, resolveAgy,
+    minimalEnv, holdsAgentBin, winExts, probeVerdict, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
 }

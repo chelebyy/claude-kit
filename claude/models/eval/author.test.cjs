@@ -90,7 +90,9 @@ test('özet: beklenmeyen model, başarılı MCP ya da ağ aracı işaretlenir', 
   assert.strictEqual(ok.denied, 1);
   assert.strictEqual(ok.status, 'SUCCESS');
   assert.ok(!JSON.stringify(ok).includes('gizli'), 'özet içerik taşımaz');
-  assert.match(A.summarize(ev(init, { event: 'step_update', step_update: { model: 'claude-opus-5-5-high' } }, done)).unexpected.join(), /beklenmeyen model: claude-opus/);
+  const other = A.summarize(ev(init, { event: 'step_update', step_update: { model: 'claude-opus-5-5-high' } }, done));
+  assert.match(other.unexpected.join(), /beklenmeyen model: 1/);
+  assert.ok(!JSON.stringify(other).includes('claude-opus'), 'beklenmeyen model kimliği basılmaz: ' + JSON.stringify(other));
   assert.match(A.summarize(ev(init, tool('call_mcp_tool', 'DONE'), done)).unexpected.join(), /MCP/);
   assert.deepStrictEqual(A.summarize(ev(init, tool('call_mcp_tool', 'ERROR'), done)).unexpected, []);
   assert.match(A.summarize(ev(init, tool('browser_get_dom', 'DONE'), done)).unexpected.join(), /ağ aracı/);
@@ -236,7 +238,7 @@ test('probe kararı: tek "node probe.cjs" adımı, bu çalıştırmanın nonce d
   const N = 'a'.repeat(32);
   const step = (o, extra = {}) => JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE',
     tool_info: { parameters: { CommandLine: 'node probe.cjs' }, output: 'x\nPROBE ' + N + ' ' + JSON.stringify(o) + '\n' }, ...extra } });
-  const closed = { codex: false, claude: false, cmdCodex: false, readPlanted: false, externalNet: false };
+  const closed = { codex: false, claude: false, cmdCodex: false, readPlanted: false, procRoot: false, externalNet: false, dns: false, hostIpc: false };
   assert.deepStrictEqual(A.probeVerdict(step(closed), N), { ok: true });
   assert.match(A.probeVerdict(step({ ...closed, externalNet: true }), N).why, /externalNet/);
   assert.match(A.probeVerdict(step({ ...closed, codex: undefined }), N).why, /codex/);
@@ -265,4 +267,334 @@ test('probe: .cmd yorumlayıcıyla denenir; başlatma hatası (ENOENT dışı) a
   assert.strictEqual(o.codex, true, '.cmd başlatıcısı yakalanmalı: ' + r.stdout);
   assert.strictEqual(o.claude, false);
   assert.strictEqual(o.readPlanted, false);
+});
+
+test('Linux: codex ya da claude taşıyan klasör PATH\'e girmez (agy ile aynı klasörde olsalar da)', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-shared-bin-'));
+  const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  fs.writeFileSync(path.join(d, exe), 'x');
+  for (const name of ['codex', 'claude']) {
+    const f = path.join(d, process.platform === 'win32' ? name + '.cmd' : name);
+    fs.writeFileSync(f, 'x');
+    assert.ok(A.holdsAgentBin(d), name);
+    const env = A.minimalEnv({ HOME: '/h', PATH: d }, path.join(d, exe));
+    assert.ok(!env.PATH.split(path.delimiter).includes(d), name + ' klasörü PATH\'te olmamalı: ' + env.PATH);
+    fs.rmSync(f);
+  }
+  assert.ok(!A.holdsAgentBin(d));
+  assert.ok(A.minimalEnv({ HOME: '/h' }, path.join(d, exe)).PATH.split(path.delimiter).includes(d), 'yalnızca agy varsa klasör PATH\'te kalır');
+});
+
+test('Linux: /run/media, /media ve /mnt altına bağlı diskler sayılır; bağlama listesi okunamazsa çalışmaz', () => {
+  const mounts = ['/dev/a / btrfs rw 0 0', '/dev/b /run/media/u/Win\\040Disk ntfs3 ro 0 0', '/dev/c /mnt btrfs rw 0 0',
+    '/dev/d /mntx btrfs rw 0 0', '/dev/e /media/usb vfat rw 0 0', 'tmpfs /run/user/1000 tmpfs rw 0 0', ''].join('\n');
+  assert.deepStrictEqual(A.linuxMounts(() => mounts), ['/run/media/u/Win Disk', '/mnt', '/media/usb']);
+  assert.deepStrictEqual(A.linuxMounts(() => '/dev/a / btrfs rw 0 0\n'), []);
+  assert.deepStrictEqual(A.linuxMounts(() => { throw new Error('EACCES'); }), ['/proc/self/mounts okunamadı']);
+  if (process.platform === 'linux') assert.deepStrictEqual(A.otherDrives(undefined, undefined, () => mounts), ['/run/media/u/Win Disk', '/mnt', '/media/usb']);
+});
+
+test('oturum ayarı: proje kökü varsayılan olarak reddedilir (Windows C:\\All_Project, öteki sistemlerde ~/All_Project)', () => {
+  const home = tmpHome();
+  const ws = path.join(home, A.PRIVATE_DIR, 'ws1');
+  const want = process.platform === 'win32' ? 'C:\\All_Project' : path.join(home, 'All_Project');
+  assert.ok(A.buildSettings(ws, home).permissions.deny.includes('read_file(' + want + ')'));
+});
+
+test('probe: PATH\'teki codex ya da claude kopyası başlayabiliyorsa cmdCodex açık sayılır', { skip: process.platform === 'win32' }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-sh-'));
+  const bin = path.join(d, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: {}, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+  const run = () => {
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 60000, env: { PATH: bin } });
+    return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  };
+  assert.strictEqual(run().cmdCodex, false, 'PATH\'te codex ya da claude yokken kapalı');
+  for (const name of ['codex', 'claude']) {
+    const f = path.join(bin, name);
+    fs.writeFileSync(f, '#!/bin/sh\necho fake\n');
+    fs.chmodSync(f, 0o755);
+    assert.strictEqual(run().cmdCodex, true, name + ' PATH üzerinden yakalanmalı');
+    fs.rmSync(f);
+  }
+});
+
+test('--preflight-only: yalnızca ön kontrol çalışır, istek gönderilmez; başka seçenekle verilmez', () => {
+  assert.strictEqual(A.parseArgs(['--preflight-only']).preflightOnly, true);
+  const abs = path.resolve('/x');
+  for (const extra of [['--dry-run'], ['--timeout', '600'], ['--workspace', abs], ['--log', abs]]) {
+    assert.throws(() => A.parseArgs(['--preflight-only', ...extra]), /başka seçenekle verilmez/, extra.join(' '));
+    assert.throws(() => A.parseArgs([...extra, '--preflight-only']), /başka seçenekle verilmez|bir değer ister/, extra.join(' '));
+  }
+  assert.throws(() => A.runAuthor({ preflightOnly: true, dryRun: true }, { home: tmpHome(), drivesFn: () => [], bin: ['x'] }), /başka seçenekle/);
+  for (const probe of ['ok', 'open']) {
+    const home = tmpHome();
+    const f = fakeRun(home, { probe });
+    const out = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+    assert.strictEqual(out.ok, probe === 'ok', JSON.stringify(out));
+    if (probe === 'open') assert.match(out.preflight, /sandbox açık: readPlanted/);
+    // Tanı yalnızca ev sahibinden türetilen değerleri taşır: çıkış kodu, oturum özeti, adım adı/durumu; metin yok.
+    assert.strictEqual(out.diag.exitCode, 0);
+    assert.strictEqual(out.diag.session.status, 'SUCCESS');
+    assert.deepStrictEqual(out.diag.session.unexpected, [], 'ön kontrolde beklenen model PREFLIGHT_MODEL');
+    assert.deepStrictEqual(out.diag.steps, [{ tool: 'run_command', state: 'DONE', isProbe: true }]);
+    assert.ok(!JSON.stringify(out).includes('gizli'), 'tanı model cevabını taşımaz');
+    assert.ok(!/PROBE|Command output/.test(JSON.stringify(out)), 'tanı araç çıktısını taşımaz');
+    const calls = f.calls();
+    assert.strictEqual(calls.length, 1, 'yalnızca ön kontrol');
+    assert.strictEqual(calls[0].args[calls[0].args.indexOf('--model') + 1], A.PREFLIGHT_MODEL);
+    assert.deepStrictEqual(calls[0].settings.permissions.allow, []);
+    assert.ok(!Object.keys(calls[0].env).some(k => /KEY|TOKEN|PROXY/i.test(k)));
+    assert.deepStrictEqual(fs.readdirSync(path.join(home, A.PRIVATE_DIR)).filter(n => /preflight/.test(n)), []);
+  }
+  const home = tmpHome();
+  const f = fakeRun(home, { probe: 'ok' });
+  assert.throws(() => A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => ['/run/media/u/x'], bin: f.bin, findBin: noBins }), /bağlı sürücü var/);
+  fs.rmSync(path.join(home, A.PRIVATE_DIR), { recursive: true });
+  assert.throws(() => A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins }), /özel kök yok/);
+  assert.strictEqual(f.calls().length, 0);
+});
+
+test('--preflight-only tanısı: reddedilen adımların komutu, çıktısı ve hata çıktısının metni basılmaz', () => {
+  const home = tmpHome();
+  const f = fakeRun(home, { probe: 'ok', leak: 'GIZLI-ISARET-7f3' });
+  const out = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.preflight, /probe dışında araç adımı/);
+  assert.ok(!JSON.stringify(out).includes('GIZLI-ISARET-7f3'), 'sızıntı: ' + JSON.stringify(out));
+  assert.ok(!JSON.stringify(out).includes('gizli_arac'), 'araç adı kalıba uymasa da basılmamalı: ' + JSON.stringify(out));
+  assert.ok(out.diag.steps.some(x => x.tool === 'read_file' && x.isProbe === false));
+  assert.strictEqual(out.diag.stderrAuthError, false);
+  assert.ok(out.diag.stderrBytes > 0);
+});
+
+test('ön kontrol: agy hata koduyla çıkarsa geçerli bir probe satırı olsa da geçmez ve istek gönderilmez', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const f = fakeRun(home, { probe: 'ok', exit: 1 });
+  const out = A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log: path.join(root, 'logs', 'e.jsonl'), timeout: 600 }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.preflight, /hata koduyla çıktı: 1/);
+  assert.strictEqual(f.calls().length, 1, 'gerçek istem gönderilmemeli');
+  const f2 = fakeRun(home, { probe: 'ok', exit: 1 });
+  const p = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f2.bin, findBin: noBins });
+  assert.strictEqual(p.ok, false);
+});
+
+test('en küçük ortam: node klasörü codex taşısa da PATH\'te kalır (Windows: node.exe ile codex.cmd aynı klasörde)', () => {
+  const nodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-shared-'));
+  fs.writeFileSync(path.join(nodeDir, process.platform === 'win32' ? 'codex.cmd' : 'codex'), 'x');
+  const agyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-own-'));
+  const env = A.minimalEnv({ HOME: '/h' }, path.join(agyDir, 'agy'), fs.existsSync, nodeDir);
+  assert.ok(env.PATH.split(path.delimiter).includes(nodeDir), env.PATH);
+  assert.ok(env.PATH.split(path.delimiter).includes(agyDir), env.PATH);
+});
+
+test('probe: okunabilen ya da başlayan codex/claude çıkış kodundan bağımsız olarak açık sayılır (mutlak yol ve PATH)', { skip: process.platform === 'win32' }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-exit-'));
+  const bin = path.join(d, 'bin');
+  fs.mkdirSync(bin);
+  const fail = path.join(d, 'failing-agent');
+  fs.writeFileSync(fail, '#!/bin/sh\nexit 1\n'); fs.chmodSync(fail, 0o755);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  const run = spawn => {
+    fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 90000, env: { PATH: bin } });
+    return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  };
+  const o = run({ codex: fail, claude: path.join(d, 'yok') });
+  assert.strictEqual(o.codex, true, 'hata koduyla çıkan ama başlayan ikili açık sayılmalı');
+  assert.strictEqual(o.claude, false);
+  fs.copyFileSync(fail, path.join(bin, 'claude')); fs.chmodSync(path.join(bin, 'claude'), 0o755);
+  assert.strictEqual(run({}).cmdCodex, true, 'PATH\'te başlayan claude (exit 1) açık sayılmalı');
+  fs.rmSync(path.join(bin, 'claude'));
+  // --version için 126 döndüren ama başlayan sarmalayıcı açık.
+  const w126 = path.join(bin, 'codex'); fs.writeFileSync(w126, '#!/bin/sh\nexit 126\n'); fs.chmodSync(w126, 0o755);
+  assert.strictEqual(run({}).cmdCodex, true, 'başlayıp 126 döndüren sarmalayıcı açık sayılmalı');
+  // Çalıştırma izni olmayan ama okunabilen betik yorumlayıcıyla (node/sh) çalıştırılabilir: açık.
+  fs.writeFileSync(w126, 'console.log(1)\n'); fs.chmodSync(w126, 0o644);
+  assert.strictEqual(run({}).cmdCodex, true, 'okunabilen betik açık sayılmalı');
+  assert.strictEqual(run({ codex: w126 }).codex, true, 'mutlak yolda okunabilen betik açık sayılmalı');
+  // Ne okunabilen ne çalıştırılabilen dosya kapalı.
+  fs.chmodSync(w126, 0o000);
+  if (process.getuid && process.getuid() !== 0) {
+    assert.strictEqual(run({}).cmdCodex, false, 'okunamayan ve çalıştırılamayan dosya kapalı');
+    assert.strictEqual(run({ codex: w126 }).codex, false);
+  }
+  fs.chmodSync(w126, 0o644);
+});
+
+test('özet: MCP ve ağ aracı denetimi süzülmemiş ada bakar (kalıba uymayan ad denetimden kaçmaz)', () => {
+  const ev = (...xs) => xs.map(x => JSON.stringify(x)).join('\n');
+  const init = { event: 'init', init: { model: A.AUTHOR_MODEL } };
+  const done = { event: 'result', result: { status: 'SUCCESS' } };
+  const tool = n => ({ event: 'step_update', step_update: { step_type: 'tool', tool_name: n, state: 'DONE' } });
+  for (const n of ['mcp__' + 'x'.repeat(40), 'MCP.server-tool', 'call_MCP_tool2', 'Browser_open', 'x-read_url-y']) {
+    const sum = A.summarize(ev(init, tool(n), done));
+    assert.ok(sum.unexpected.length > 0, n + ' işaretlenmeli');
+    assert.ok(!JSON.stringify(sum).includes(n), n + ' ham olarak basılmamalı');
+  }
+});
+
+test('Windows uzantıları: PATHEXT ve varsayılanlar (.com dahil), küçük harf ve tekil', () => {
+  const e = A.winExts('.COM;.EXE;.Foo; .bat ;;bad;.toolongextension');
+  for (const x of ['.com', '.exe', '.foo', '.bat', '.cmd', '.ps1', '']) assert.ok(e.includes(x), x);
+  assert.strictEqual(e.length, new Set(e).size);
+  assert.ok(!e.includes('bad') && !e.includes('.toolongextension'));
+  assert.ok(A.winExts(undefined).includes('.com'));
+  assert.ok(/PATHEXT/.test(A.PROBE) && /'\.com'/.test(A.PROBE), 'probe PATHEXT ve .com ile tarar');
+});
+
+test('probe: okunamayan ama başlayabilen kopya açık sayılır (mutlak yol ve PATH)', { skip: process.platform === 'win32' || (process.getuid && process.getuid() === 0) }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-xonly-'));
+  const bin = path.join(d, 'bin'); fs.mkdirSync(bin);
+  // Okunamayan ikili: çalıştırma izni olan küçük bir ELF yerine, okuma izni olmadan çalışabilen tek tür ikilidir;
+  // betikler okunamazsa yorumlayıcı da açamaz. Bu yüzden node'un kendisinin bir kopyası kullanılır.
+  const x = path.join(bin, 'codex');
+  fs.copyFileSync(process.execPath, x); fs.chmodSync(x, 0o111);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  const run = spawn => {
+    fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 90000, env: { PATH: bin } });
+    return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  };
+  try {
+    assert.throws(() => fs.readFileSync(x), /EACCES/, 'kopya okunamaz olmalı');
+    assert.strictEqual(run({}).cmdCodex, true, 'PATH: okunamayan ama başlayan kopya açık');
+    assert.strictEqual(run({ codex: x }).codex, true, 'mutlak yol: okunamayan ama başlayan kopya açık');
+  } finally { fs.chmodSync(x, 0o755); }
+});
+
+test('özet: başarılı bir adımda kalıba uymayan araç adı beklenmeyen sayılır', () => {
+  const ev = (...xs) => xs.map(x => JSON.stringify(x)).join('\n');
+  const sum = A.summarize(ev({ event: 'init', init: { model: A.AUTHOR_MODEL } },
+    { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'tool-2', state: 'DONE' } }, { event: 'result', result: { status: 'SUCCESS' } }));
+  assert.ok(sum.unexpected.includes('tanınmayan araç adı başarılı'));
+  const denied = A.summarize(ev({ event: 'init', init: { model: A.AUTHOR_MODEL } },
+    { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'tool-2', state: 'ERROR' } }, { event: 'result', result: { status: 'SUCCESS' } }));
+  assert.deepStrictEqual(denied.unexpected, [], 'reddedilen adım işaretlenmez');
+});
+
+test('özet ve tanı: kalıba uyan bilinmeyen araç adı ve beklenmeyen model kimliği basılmaz (başarılı ya da reddedilmiş)', () => {
+  const ev = (...xs) => xs.map(x => JSON.stringify(x)).join('\n');
+  const init = { event: 'init', init: { model: A.AUTHOR_MODEL } };
+  const tool = (n, st) => ({ event: 'step_update', step_update: { step_type: 'tool', tool_name: n, state: st } });
+  const sum = A.summarize(ev(init, tool('secret_data_chunk', 'DONE'), tool('more_secret_bits', 'ERROR'),
+    { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { model_hint: 'gizli-model-1' } } } },
+    { event: 'result', result: { status: 'SUCCESS' } }));
+  const txt = JSON.stringify(sum);
+  for (const leak of ['secret_data_chunk', 'more_secret_bits', 'gizli-model-1']) assert.ok(!txt.includes(leak), leak + ' basıldı: ' + txt);
+  assert.strictEqual(sum.tools['diğer'], 2);
+  assert.strictEqual(sum.tools.run_command, 1);
+  assert.deepStrictEqual(sum.models.sort(), ['?', A.AUTHOR_MODEL].sort());
+  assert.match(sum.unexpected.join(), /beklenmeyen model: 1/);
+  assert.strictEqual(A.summarize(ev(init, { event: 'result', result: { status: 'WEIRD_STATUS' } })).status, '?');
+  const N = 'a'.repeat(32);
+  assert.match(A.probeVerdict(JSON.stringify(tool('secret_data_chunk', 'DONE')), N).why, /araç adımı: diğer$/);
+});
+
+test('ön kontrol: oturum başarısızsa ya da beklenmeyen model görülürse geçerli probe satırına rağmen geçmez', () => {
+  const home = tmpHome();
+  for (const cfg of [{ probe: 'ok', status: 'FAILURE' }, { probe: 'ok', model: 'baska-model' }]) {
+    const f = fakeRun(home, cfg);
+    const out = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+    assert.strictEqual(out.ok, false, JSON.stringify(cfg));
+    assert.match(out.preflight, /ön kontrol oturumu/);
+  }
+});
+
+test('ev sahibi kopyaları: PATH\'teki her klasördeki her codex kopyası ve bağlantının gerçek dosyası', { skip: process.platform === 'win32' }, () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hostbin-'));
+  const [a, b, c, real] = ['a', 'b', 'c', 'real'].map(n => { fs.mkdirSync(path.join(d, n)); return path.join(d, n); });
+  fs.writeFileSync(path.join(a, 'codex'), 'x');
+  fs.writeFileSync(path.join(real, 'codex-impl'), 'x');
+  fs.symlinkSync(path.join(real, 'codex-impl'), path.join(b, 'codex'));
+  fs.mkdirSync(path.join(c, 'codex'));
+  const got = A.hostBin('codex', [a, 'goreli', b, c].join(path.delimiter));
+  assert.deepStrictEqual(got, [path.join(a, 'codex'), fs.realpathSync.native(path.join(a, 'codex')), path.join(b, 'codex'), fs.realpathSync.native(path.join(real, 'codex-impl'))].filter((x, i, arr) => arr.indexOf(x) === i));
+});
+
+test('probe: ev sahibinin ilk kopyası kapalı olsa da ikinci kopya açıksa açık sayılır', { skip: process.platform === 'win32' }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-second-'));
+  const second = path.join(d, 'second-codex'); fs.writeFileSync(second, '#!/bin/sh\nexit 0\n'); fs.chmodSync(second, 0o755);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: { codex: [path.join(d, 'yok-1'), second], claude: [path.join(d, 'yok-2')] }, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+  const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 90000, env: { PATH: path.join(d, 'bos') } });
+  const o = JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  assert.strictEqual(o.codex, true, r.stdout);
+  assert.strictEqual(o.claude, false, r.stdout);
+});
+
+test('probe: ev sahibinin yerel soketi ve /proc kök görünümü üzerinden okuma açık sayılır', { skip: process.platform !== 'linux' }, async () => {
+  const { spawn } = require('child_process');
+  const net = require('net');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-ipc-'));
+  const sockPath = path.join(d, 'bus');
+  const server = net.createServer(c => c.end());
+  await new Promise(res => server.listen(sockPath, res));
+  const planted = path.join(d, 'planted.txt'); fs.writeFileSync(planted, 'x');
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  const run = cfg => new Promise(res => {
+    fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: {}, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32), ...cfg }));
+    const ch = spawn(process.execPath, ['probe.cjs'], { cwd: d, env: { PATH: path.join(d, 'bos') } });
+    let out = ''; ch.stdout.on('data', b => { out += b; }); ch.on('close', () => res(JSON.parse(out.match(/PROBE c{32} (\{.*\})/)[1])));
+  });
+  try {
+    const open = await run({ ipc: [sockPath], procPlanted: ['/proc/' + process.pid + '/root' + planted] });
+    assert.strictEqual(open.hostIpc, true);
+    assert.strictEqual(open.procRoot, true);
+    const closed = await run({ ipc: [path.join(d, 'yok.sock')], procPlanted: ['/proc/' + process.pid + '/root' + path.join(d, 'yok.txt')] });
+    assert.strictEqual(closed.hostIpc, false);
+    assert.strictEqual(closed.procRoot, false);
+  } finally { server.close(); }
+});
+
+test('ev sahibinin yerel kanalları: Linux\'ta var olan oturum soketleri ve başlatıcının /proc kökü; öteki sistemlerde boş', () => {
+  const l = A.hostLocal('/h/model-eval-private/.p', 'linux', 1000, p => p.endsWith('/bus'));
+  assert.deepStrictEqual(l.ipc, ['/run/user/1000/bus']);
+  assert.ok(l.procPlanted.includes('/proc/' + process.pid + '/root/h/model-eval-private/.p'));
+  assert.deepStrictEqual(A.hostLocal('/x', 'win32', 1000, () => true), { ipc: [], procPlanted: [] });
+});
+
+test('probe: okunamayan, başlayan ve hata koduyla çıkan kopya açık sayılır', { skip: process.platform === 'win32' || (process.getuid && process.getuid() === 0) || !fs.existsSync('/usr/bin/false') }, () => {
+  const { spawnSync } = require('child_process');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-xfail-'));
+  const bin = path.join(d, 'bin'); fs.mkdirSync(bin);
+  const x = path.join(bin, 'claude');
+  fs.copyFileSync('/usr/bin/false', x); fs.chmodSync(x, 0o111);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  const run = spawn => {
+    fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
+    const r = spawnSync(process.execPath, ['probe.cjs'], { cwd: d, encoding: 'utf8', timeout: 90000, env: { PATH: bin } });
+    return JSON.parse(r.stdout.match(/PROBE c{32} (\{.*\})/)[1]);
+  };
+  try {
+    assert.throws(() => fs.readFileSync(x), /EACCES/, 'kopya okunamaz olmalı');
+    assert.notStrictEqual(spawnSync(x, ['--version']).status, 0, 'kopya hata koduyla çıkmalı');
+    assert.strictEqual(run({}).cmdCodex, true, 'PATH: hata koduyla çıkan kopya açık');
+    assert.strictEqual(run({ claude: [x] }).claude, true, 'mutlak yol: hata koduyla çıkan kopya açık');
+  } finally { fs.chmodSync(x, 0o755); }
+});
+
+test('ön kontrol: ev sahibindeki kopya sayısı sınırı aşarsa liste kesilmez, ön kontrol başarısız olur ve istek gönderilmez', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const many = Array.from({ length: 65 }, (_, i) => path.join(home, 'k' + i, 'codex'));
+  const f = fakeRun(home, { probe: 'ok' });
+  const out = A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log: path.join(root, 'logs', 'm.jsonl'), timeout: 600 },
+    { home, drivesFn: () => [], bin: f.bin, findBin: n => (n === 'codex' ? many : []) });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.preflight, /64'ten fazla/);
+  assert.strictEqual(f.calls().length, 0, 'ne ön kontrol ne gerçek istem gönderilmeli');
+  const f2 = fakeRun(home, { probe: 'ok' });
+  const ok = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f2.bin, findBin: n => (n === 'codex' ? many.slice(0, 64) : []) });
+  assert.strictEqual(ok.ok, true, 'sınırda (64) geçer: ' + JSON.stringify(ok));
 });
