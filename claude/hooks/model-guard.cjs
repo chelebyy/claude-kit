@@ -338,7 +338,8 @@ const PS_DASH = String.raw`(?:[-–—―]{1,2}|\/)`;
 const SCRIPT_FLAG = {
   // -c, -lc, -ec, -xc … İlk c'den önceki harfler c içermez: tek ayrıştırma yolu kalır, geri izleme
   // doğrusaldır (eski /^-[a-zA-Z]*c[a-zA-Z]*$/ uzun -ccc…=1 sözcüğünde karesel sürüp hook'u zaman aşımına sokuyordu).
-  bash: /^-[abd-zA-Z]*c[a-zA-Z]*$/,
+  // + kümesindeki c de betik bayrağıdır (bash +c '…', +ec, sh +c; bash'te ölçüldü).
+  bash: /^[-+][abd-zA-Z]*c[a-zA-Z]*$/,
   // -c, -com, -Command, -CommandWithArgs, -cwa (kısaltmalar dahil)
   ps: new RegExp(String.raw`^${PS_DASH}(?:c(o(m(m(a(n(d(withargs)?)?)?)?)?)?)?|cwa)$`, 'i'),
   cmd: /^[-/]{1,2}[ck]$/i, // /c, /k, Git Bash'te //c
@@ -544,7 +545,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
             if (j + 1 < words.length && FD_PREFIX.test(w) && words[j + 1].includes(REDIR)) {
               ambiguous = true; j = nextArg(j + 1) - 1; continue;
             }
-            const values = w === '--rcfile' || w === '--init-file' ? 1 : /^[-+][a-zA-Z]+$/.test(w) ? valueCount(w) : 0;
+            const values = /^--?(?:rcfile|init-file)$/.test(w) ? 1 : /^[-+][a-zA-Z]+$/.test(w) ? valueCount(w) : 0;
             if (values > 0) {
               // Değer konumundaki sayı ya da {ad} yönlendirmenin öneki olabilir (-o 0<<<x pipefail: değer
               // pipefail) ya da değerin kendisi (--rcfile 0 <<<x -o pipefail: değer 0). Önekten sonraki

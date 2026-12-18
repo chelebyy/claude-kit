@@ -1262,6 +1262,9 @@ test('bash betik bayrağından sonra seçenekleri ayrıştırır; betik ilk seç
     `bash -login -c ${S}`, `bash -noprofile -c ${S}`, `bash -posix -c ${S}`, `bash -norc -login -c ${S}`, `bash -norc --rcfile f -c ${S}`, `bash -restricted --rcfile f -c ${S}`, `bash -restricted --rcfile -- -c ${S}`,
     // Tek başına - seçenekleri bitirir, + boş kümedir (bash, sh, zsh'te ölçüldü).
     `bash -c - ${S}`, `bash -c + ${S}`, `bash -ce - ${S}`, `bash -c -e - ${S}`, `bash -c -o pipefail - ${S}`, `bash -c + -- ${S}`, `sh -c - ${S}`,
+    // + kümesindeki c ve tek tireli -init-file / -rcfile (bash'te ölçüldü).
+    `bash +c ${S}`, `bash +ec ${S}`, `bash -e +c ${S}`, `sh +c ${S}`, `bash -init-file /dev/null -c ${S}`,
+    `bash -norc -init-file f -c ${S}`, `bash -rcfile f -c ${S}`,
   ]) denied(bash(c), /unapproved/);
   allowed(bash("bash -c -e 'echo ok'"));
 });
