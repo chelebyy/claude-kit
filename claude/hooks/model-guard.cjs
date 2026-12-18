@@ -76,10 +76,13 @@ const redirTargetIsNext = w => {
 
 // Komut adı: baştaki yönlendirmeler ve hedefleri atlandıktan sonraki ilk sözcük (>/tmp/cat eval "…" içinde
 // komut eval'dir, hedefin adı cat olsa da). Metin aracı denetimi buna bakar.
-function commandWord(ws) {
+// Baştaki heredoc'ta durulur ve '' döner (metin aracı sayılmaz; yalnızca fazladan tarama). bash'te baştaki atama
+// sözcükleri (a=/cat eval "…") komut adı değildir, atlanır.
+function commandWord(ws, shell) {
   for (let j = 0; j < ws.length; j++) {
     const w = ws[j];
-    if (w === HEREDOC) continue;
+    if (w === HEREDOC) return '';
+    if (shell === 'bash' && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(w)) continue;
     if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
     return w;
   }
@@ -202,10 +205,27 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       }
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
       if (shell === 'bash' && c === '<' && src[i + 1] === '<') {
-        const m = /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|([A-Za-z_][\w.-]*))/.exec(src.slice(i, i + 200));
-        if (m) {
-          pending.push({ strip: m[1] === '-', delim: m[2] ?? m[3] ?? m[4], quoted: m[4] === undefined });
-          flushWord(); words.push(HEREDOC); i += m[0].length; continue;
+        // bash ayırıcı olarak sözcüğün tamamını alır (boşluğa ya da ; & | < > ( ) karakterine kadar); tırnaklar ve
+        // ters bölüler kaldırılır, biri varsa gövde genişletilmez: <<x/cat → x/cat, <<EOF"x" → EOFx, <<x\cat → xcat.
+        // Kısa okunan ayırıcı gövdeyi bash'in bitirdiği satırdan sonra da sürdürüp sonraki komutları gizliyordu.
+        let j = i + 2;
+        const strip = src[j] === '-';
+        if (strip) j++;
+        while (src[j] === ' ' || src[j] === '\t') j++;
+        let delim = '', quoted = false;
+        while (j < src.length && !/[\s;&|<>()]/.test(src[j])) { // her adımda j ilerler: doğrusal
+          const d = src[j];
+          if (d === "'" || d === '"') {
+            const e = src.indexOf(d, j + 1);
+            const stop = e < 0 ? src.length : e;
+            delim += src.slice(j + 1, stop); quoted = true; j = stop + 1; continue;
+          }
+          if (d === '\\') { quoted = true; delim += src[j + 1] ?? ''; j += 2; continue; }
+          delim += d; j++;
+        }
+        if (delim !== '' || quoted) {
+          pending.push({ strip, delim, quoted });
+          flushWord(); words.push(HEREDOC); i = j; continue;
         }
       }
       if (shell === 'ps' && c === '@' && (src[i + 1] === "'" || src[i + 1] === '"') && /^[ \t]*\r?\n/.test(src.slice(i + 2, i + 40))) {
@@ -416,7 +436,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   // sonra boşluk ya da yorum taşıyan çalıştırıcı (]:: Create, . InvokeScript) ham metinde aranır; orada metin
   // aracı ayrımı yapılmaz (yalnızca yanlış alarm üretir). Her sözcük ve gövde
   // bir kez taranır; ortak bütçe ve derinlik sınırı geçerlidir.
-  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(commandWord(ws))) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
+  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(commandWord(ws, shell))) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
     || PS_RUNNER_SPACED.test(src) || PS_RUNNER_SPACED.test(stripPsComments(src)))) {
     if (depth >= MAX_DEPTH) tooDeep();
     for (const ws of lists) {
@@ -486,7 +506,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     const seen = {};
     let evalScanned = false;
     let ambScanned = false;
-    const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(commandWord(words)));
+    const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(commandWord(words, shell)));
     for (let i = 0; i < words.length; i++) {
       // bash eval argümanlarını boşlukla birleştirip komut olarak çalıştırır (eval "codex …", builtin eval,
       // command eval, then eval …). Yalnızca tam "eval" sözcüğü sayılır (claude/models/eval gibi yollar

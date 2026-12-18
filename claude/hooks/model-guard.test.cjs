@@ -1307,6 +1307,18 @@ test('PowerShell akıllı tırnakları ASCII tırnak gibi okunur', () => {
   allowed(ps(`Write-Output \u201C${U}\u201D`));
 });
 
+test('heredoc ayırıcısı bash gibi tam sözcüktür; baştaki heredoc ve atama komut adı sayılmaz', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    // bash'te ölçüldü: gövde x/cat (EOFx, xcat) satırında biter, sonraki satır çalışır.
+    `cat <<x/cat\nx/cat\n${U}`, `cat <<EOF"x"\nEOFx\n${U}`, `cat <<x\\cat\nxcat\n${U}`, `cat <<x.y/z\nx.y/z\n${U}`,
+    `<<x/cat eval "${U}"`, `<<x"cat" eval "${U}"`, `<< x/cat bash -c "${U}"`, `<<-x'/cat' sh -c "${U}"`,
+    `a=/cat eval "${U}"`, `a=/cat sh -c "${U}"`, `>/dev/null a=/cat eval "${U}"`, `2>&1 a=/cat sh -c "${U}"`, `<<<x a=/cat eval "${U}"`,
+  ]) denied(bash(c), /unapproved/);
+  allowed(bash(`cat <<'EOF'\n${U}\nEOF`));
+  allowed(bash(`a=1 cat "${U}"`));
+});
+
 test('süreç ikamesi zinciri doğrusal taranır', () => {
   const c = 'cat x' + '>(y)'.repeat(40000) + '; codex exec -m gpt-0-unapproved -';
   const t0 = Date.now();
