@@ -318,6 +318,8 @@ const PS_ENCODED = new RegExp(String.raw`^${PS_DASH}e(c|n(c(o(d(e(d(c(o(m(m(a(n(
 // pwsh -File: sonrası betik dosyası ve onun argümanlarıdır, pwsh bayrağı değildir.
 const PS_FILE = new RegExp(String.raw`^${PS_DASH}f(i(le?)?)?$`, 'i');
 const PS_OPTION = new RegExp(`^${PS_DASH}`);
+// İki nokta üst üsteli PowerShell parametre öneki: -Command:"…" değeri önekten sonraki metindir.
+const PS_PARAM_PREFIX = new RegExp(String.raw`^${PS_DASH}[A-Za-z]+:`);
 // Değer alan powershell.exe bayrakları: -File'ın konumsal argümandan önce olup olmadığına
 // bakarken değerleri (örn. -ExecutionPolicy Bypass) konumsal argüman sayılmasın.
 const PS_VALUE_FLAGS = new Set(['executionpolicy', 'ep', 'ex', 'exec', 'windowstyle', 'w', 'win', 'version', 'v',
@@ -341,7 +343,40 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   visited.keys.add(key);
   visited.chars += src.length;
   if (visited.chars > SCAN_BUDGET) tooComplex();
-  for (const words of lex(src, shell)) {
+  const lists = lex(src, shell);
+  // PowerShell ifade çalıştırıcıları (iex, Invoke-Expression, [scriptblock]::Create) tek bir dizgiyi komut
+  // olarak çalıştırır; dizgi çoğu zaman başka bir sözcük listesinden gelir ("…" | iex, iex ("…"),
+  // $s = "…"; iex $s) ve lexer o bağı tutmaz. Komutta bir metin aracının argümanı olmayan bir çalıştırıcı
+  // varsa komuttaki boşluk içeren her sözcük ayrıca PowerShell betiği olarak taranır (fazla tarama yalnızca
+  // yanlış alarm üretir). -Command:"…" gibi iki nokta üst üsteli parametre öneki atılır. Her sözcük bir kez
+  // taranır; ortak bütçe ve derinlik sınırı geçerlidir.
+  if (shell === 'ps' && lists.some(ws => !TEXT_TOOLS.has(baseName(ws[0])) && ws.some(w => {
+    const n = unmark(w).toLowerCase();
+    return n === 'iex' || n === 'invoke-expression' || n.includes('[scriptblock]::create');
+  }))) {
+    for (const ws of lists) {
+      for (const w of ws) {
+        step();
+        const t = unmark(w).replace(PS_PARAM_PREFIX, '');
+        if (!/\s/.test(t)) continue;
+        if (depth >= MAX_DEPTH) tooDeep();
+        invocations(t, 'ps', depth + 1, out, visited);
+      }
+    }
+  }
+  for (const words of lists) {
+    // Yönlendirme sözcüklerini (ve ayrı yazılmış hedeflerini) atlayıp j'den sonraki ilk argümanın yerini
+    // verir. Kabuk yönlendirmeleri komutun argümanlarına girmez: bash -c > /dev/null '…' içinde betik
+    // '…'dur. Heredoc işareti tek sözcüktür (gövdeyi lexer zaten okudu); <<< işleneni atlanır.
+    const nextArg = j => {
+      while (j < words.length) {
+        step();
+        const w = words[j];
+        if (!w.includes(REDIR)) break;
+        j += w !== HEREDOC && redirTargetIsNext(w) ? 2 : 1;
+      }
+      return j;
+    };
     // Bulunca tarama biter: sonraki bir ayrıştırma hatası bu engeli kaybettirmesin.
     if (words.some(w => AGY_RE.test(unmark(w)))) { const e = new Error('agy'); e.agy = true; throw e; }
     // Kabuk adı komutun neresinde geçerse geçsin aranır (sudo -u root sh -c, if …; then sh -c,
@@ -353,6 +388,17 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     const seen = {};
     const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(words[0]));
     for (let i = 0; i < words.length; i++) {
+      // bash eval argümanlarını boşlukla birleştirip komut olarak çalıştırır (eval "codex …", builtin eval,
+      // command eval, then eval …). Yalnızca tam "eval" sözcüğü sayılır (claude/models/eval gibi yollar
+      // değil); metin aracının argümanı sayılmaz. Kalan sözcükler betiğin içinde tarandığı için liste biter.
+      if (shell === 'bash' && !textTool && words[i] === 'eval') {
+        const parts = [];
+        for (let j = nextArg(i + 1); j < words.length; j = nextArg(j + 1)) parts.push(unmark(words[j]));
+        if (parts[0] === '--') parts.shift();
+        if (depth >= MAX_DEPTH) tooDeep();
+        invocations(parts.join(' '), 'bash', depth + 1, out, visited);
+        break;
+      }
       const name = baseName(words[i]);
       const nested = textTool || !Object.prototype.hasOwnProperty.call(NESTED_SHELLS, name) ? undefined : NESTED_SHELLS[name];
       if (nested) {
@@ -385,7 +431,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
           if (SCRIPT_FLAG[nested].test(w)) { k = j; break; }
           if (nested === 'bash') {
-            if (/^[-+][a-zA-Z]*[oO]$/.test(w) || w === '--rcfile' || w === '--init-file') { j++; continue; }
+            if (/^[-+][a-zA-Z]*[oO]$/.test(w) || w === '--rcfile' || w === '--init-file') { j = nextArg(j + 1); continue; }
             if (!/^[-+]/.test(w)) break;
           }
         }
@@ -396,9 +442,16 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           // bash: betik -c'den sonraki ilk sözcüktür ("-c --" ise ondan sonraki). Kalan sözcükler
           // $0, $1 … olur ama taranmaya devam edilir: "find … -exec sh -c : \; -exec codex …" ve
           // sh -c 'exec "$@"' _ codex … gibi biçimler orada gerçek çağrı taşır.
-          const s = words[k + 1] === '--' ? k + 2 : k + 1;
+          // Betik bayrağından (ve --'den) sonraki yönlendirmeler betik değildir (bash -c > /dev/null '…').
+          let s = nextArg(k + 1);
+          if (words[s] === '--') s = nextArg(s + 1);
           if (depth >= MAX_DEPTH) tooDeep();
           invocations(words[s] ?? '', nested, depth + 1, out, visited);
+          // Lexer sayıyı ya da {ad}'ı yönlendirmeden ayrı sözcük verir: bash -c 0<<<x '…' içinde betik '…',
+          // bash -c 0 <<<x '…' içinde 0'dır; ayırt edilemediği için yönlendirmeden sonraki argüman da taranır.
+          if (s + 1 < words.length && words[s + 1].includes(REDIR) && /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(words[s])) {
+            invocations(words[nextArg(s + 1)] ?? '', nested, depth + 1, out, visited);
+          }
           seen.bash = false; // sonraki "sh -c" de işlensin; i her seferinde ileri gittiği için doğrusal
           i = s - 1; // betik sözcüğü de dış taramada komut adı olarak denensin (yalnızca yanlış alarm üretir)
           continue;

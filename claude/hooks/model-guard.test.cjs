@@ -1126,3 +1126,67 @@ test('advisor rolündeki model yalnızca salt okunur danışmada kullanılır', 
   ];
   for (const input of bad) assert.match(check(input, reg).join(' '), /advisor role/, JSON.stringify(input).slice(0, 120));
 });
+
+// README "Bilinen açık boşluklar", 2026-12-19'da kapatıldı: iç içe kabukta betik bayrağından (ve değer alan
+// seçenekten) sonraki yönlendirme betik sanılıyordu.
+test('iç içe kabukta betik bayrağından sonraki yönlendirme betik sayılmaz', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash -c > /dev/null ${S}`, `sh -c 2>&1 ${S}`, `bash -c >log -- 2>&1 ${S}`, `bash -c <<< input ${S}`,
+    `bash -c <<'EOF' ${S}\ndata\nEOF`, `bash -o > /dev/null pipefail -c ${S}`, `bash --rcfile > x f -c ${S}`,
+    `bash -c 2>x ${S}`,
+    // Önündeki sayı ya da {ad} yönlendirmenin parçası mı (0<<<x) ayrı argüman mı (0 <<<x) ayırt edilemez:
+    // ikisi de taranır.
+    `bash -c 0<<<x ${S}`, `bash -c 0 <<<x ${S}`, `bash -c {fd}>x ${S}`,
+  ]) denied(bash(c), /unapproved/);
+  // Here-string işleneni betiğin standart girdisidir, betik değil.
+  allowed(bash(`bash -c <<< ${S} 'echo ok'`));
+  allowed(bash("bash -c > /dev/null 'echo ok'"));
+  allowed(bash("bash -c > /dev/null 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'"));
+});
+
+// README "Bilinen açık boşluklar", 2026-12-19'da kapatıldı: düz yazılmış betik çalıştırıcıları.
+test('bash eval betiği denetlenir', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `eval "${U}"`, `builtin eval "${U}"`, `command eval "${U}"`, `\\eval '${U}'`, `eval -- "${U}"`,
+    `eval 2>/dev/null "${U}"`, 'command eval "codex exec" "-m gpt-0-unapproved -"', `if true; then eval "${U}"; fi`,
+    `! eval "${U}"`, `time eval "${U}"`, `eval "eval '${U}'"`, "eval 'claude -p --model gpt-0-unapproved hi'",
+  ]) denied(bash(c), /unapproved/);
+  allowed(bash('eval "printf marker"'));
+  allowed(bash("eval 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'"));
+  // Yalnızca tam "eval" sözcüğü: bu depodaki eval klasörü ve metin araçlarının argümanı çalıştırıcı değildir.
+  allowed(bash(`git add claude/models/eval && git commit -m "${U}"`));
+  allowed(bash(`echo eval "${U}"`));
+  allowed(bash(`grep -rn eval "${U}" claude/`));
+});
+
+test('PowerShell ifade çalıştırıcılarındaki dizgiler denetlenir', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `iex "${U}"`, `iEx '${U}'`, `Invoke-Expression "${U}"`, `Invoke-Expression -Command "${U}"`,
+    `Invoke-Expression -Command:"${U}"`, `"${U}" | iex`, `Write-Output "${U}" | Invoke-Expression`,
+    `iex ("${U}")`, `$s = "${U}"; iex $s`, `[scriptblock]::Create("${U}").Invoke()`,
+    `iex "claude -p --model gpt-0-unapproved hi"`,
+  ]) denied(ps(c), /unapproved/);
+  allowed(ps('Invoke-Expression -Command:"Write-Output marker"'));
+  allowed(ps("iex 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'"));
+  // Çalıştırıcı yoksa ya da yalnızca bir metin aracının argümanıysa dizgi komut sayılmaz.
+  allowed(ps(`Write-Output "${U}"`));
+  allowed(ps(`Write-Output iex '${U}'`));
+});
+
+test('çok sayıda eval ya da iex taramayı zaman aşımına sokmaz', () => {
+  let t0 = Date.now();
+  check(bash('eval '.repeat(50000) + 'true'), registry);
+  assert.ok(Date.now() - t0 < 3000, `eval x50000 ${Date.now() - t0} ms sürdü`);
+  t0 = Date.now();
+  check(bash('eval ' + Array.from({ length: 20000 }, (_, i) => `"a b${i}"`).join(' ')), registry);
+  assert.ok(Date.now() - t0 < 3000, `eval 20000 argüman ${Date.now() - t0} ms sürdü`);
+  t0 = Date.now();
+  check(ps('iex ' + Array.from({ length: 20000 }, (_, i) => `"a b${i}"`).join(' ')), registry);
+  assert.ok(Date.now() - t0 < 3000, `iex 20000 dizgi ${Date.now() - t0} ms sürdü`);
+  t0 = Date.now();
+  check(ps(Array.from({ length: 5000 }, (_, i) => `"a b${i}" | iex`).join('; ')), registry);
+  assert.ok(Date.now() - t0 < 3000, `5000 boru ${Date.now() - t0} ms sürdü`);
+});
