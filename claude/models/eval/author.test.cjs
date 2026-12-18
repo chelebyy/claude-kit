@@ -173,26 +173,41 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
   for (const name of ['AGENTS.md', '.agent', '_agents', 'GEMINI.md']) {
     const p = path.join(root, name);
     if (name.startsWith('.') || name.startsWith('_')) fs.mkdirSync(p); else fs.writeFileSync(p, 'x');
-    assert.throws(() => run({}), new RegExp(name.replace('.', '\\.')), name + ' üst klasörde bulunmalı');
+    assert.throws(() => run({}), new RegExp(name.toLowerCase().replace('.', '\\.')), name + ' üst klasörde bulunmalı (küçük harfle)');
     fs.rmSync(p, { recursive: true });
   }
+  // Üst klasördeki adın harf düzeni (önceki bir oturumun seçimi olabilir) basılmaz.
+  fs.writeFileSync(path.join(root, 'aGeNtS.md'), 'x');
+  assert.throws(() => run({}), (e) => /agents\.md/.test(e.message) && !/aGeNtS/.test(e.message));
+  fs.rmSync(path.join(root, 'aGeNtS.md'));
+  // Çalışma klasöründeki bulgular sabit bir metinle reddedilir: önceki bir oturumun seçtiği adlar, türler ve sayılar hata
+  // metnine girmez. Farklı içerikli iki klasör bayt bayt aynı mesajı verir.
+  const msgOf = () => { try { run({}); } catch (e) { return e.message; } return ''; };
   fs.writeFileSync(path.join(ws, 'CLAUDE.md'), 'x');
-  assert.throws(() => run({}), /çalışma klasöründe .*claude\.md ×1/);
+  const fixedMsg = msgOf();
+  assert.match(fixedMsg, /çalışma klasöründe ayar\/talimat dosyası ya da bağlantı var; ayrıntı gösterilmez/);
   fs.rmSync(path.join(ws, 'CLAUDE.md'));
-  // Önceki bir oturumun seçtiği klasör ve dosya adları hata metnine girmez; yalnızca sabit türler ve sayıları.
   const chosen = path.join(ws, 'CEVAP-gizli-ad', 'ikinci-ad');
   fs.mkdirSync(path.join(chosen, '.agents'), { recursive: true });
+  for (let i = 0; i < 9; i++) fs.mkdirSync(path.join(chosen, 'k' + i, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(chosen, 'AGENTS.md'), 'x');
   fs.writeFileSync(path.join(ws, 'CEVAP-dosya.txt'), 'x');
   fs.linkSync(path.join(ws, 'CEVAP-dosya.txt'), path.join(ws, 'CEVAP-ikiz.txt'));
-  let msg = '';
-  try { run({}); } catch (e) { msg = e.message; }
-  assert.match(msg, /\.agents ×1/);
-  assert.match(msg, /agents\.md ×1/);
-  assert.match(msg, /hardlink ×2/);
-  assert.doesNotMatch(msg, /CEVAP|gizli|ikinci|ikiz/, 'model seçimi adlar basılmamalı: ' + msg);
+  const msg = msgOf();
+  assert.strictEqual(msg, fixedMsg, 'mesaj klasörün içeriğine göre değişmemeli');
+  assert.doesNotMatch(msg, /CEVAP|gizli|ikinci|ikiz|×|\d/, 'model seçimi ad ya da sayı basılmamalı: ' + msg);
   fs.rmSync(path.join(ws, 'CEVAP-gizli-ad'), { recursive: true });
   fs.rmSync(path.join(ws, 'CEVAP-dosya.txt')); fs.rmSync(path.join(ws, 'CEVAP-ikiz.txt'));
+  // Tarama hatası (okunamayan klasör) yolu değil yalnızca hata kodunu taşır.
+  if (process.platform !== 'win32' && process.getuid && process.getuid() !== 0) {
+    const locked = path.join(ws, 'CEVAP-kilitli');
+    fs.mkdirSync(path.join(locked, 'ic'), { recursive: true });
+    fs.chmodSync(locked, 0o000);
+    let em = '';
+    try { em = msgOf(); } finally { fs.chmodSync(locked, 0o700); fs.rmSync(locked, { recursive: true }); }
+    assert.match(em, /taranamadı \(EACCES\); yol gösterilmez/);
+    assert.doesNotMatch(em, /CEVAP|kilitli/, 'tarama hatası yolu basmamalı: ' + em);
+  }
   const target = fs.mkdtempSync(path.join(os.tmpdir(), 'author-out-'));
   try { fs.symlinkSync(target, path.join(root, 'jlogs'), 'junction'); } catch (e) { t.diagnostic('junction kurulamadı: ' + e.code); return; }
   assert.throws(() => run({ log: path.join(root, 'jlogs', 'a.jsonl') }), /bağlantı/);

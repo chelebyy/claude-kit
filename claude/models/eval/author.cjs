@@ -121,13 +121,10 @@ function configScan(ws) {
     CONFIG_NAMES.has(e.kind) ? e.rel : e.rel + ' (' + e.kind + ')');
 }
 
-// Çalışma klasöründeki bulguların içeriksiz özeti: yalnızca sabit türler ve CONFIG_NAMES'teki adlar, sayılarıyla. Yollar
-// basılmaz: önceki bir yazım oturumu çalışma klasöründe klasör ve dosya adlarını seçmiş olabilir ve Claude çalışma klasörünü
-// okumaz (adlar metin taşıyabilir).
-function scanSummary(entries) {
-  const counts = new Map();
-  for (const e of entries) counts.set(e.kind, (counts.get(e.kind) || 0) + 1);
-  return [...counts].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([k, c]) => k + ' ×' + c).join(', ');
+// Tarama hatası: Node'un dosya sistemi hataları tam yolu taşır (modelin seçtiği adlar dahil); yalnızca hata kodu basılır.
+function scanFailed(e) {
+  const code = e && typeof e.code === 'string' && /^[A-Z0-9_]{1,40}$/.test(e.code) ? e.code : '?';
+  return new Error('çalışma klasörü ya da üst klasörleri taranamadı (' + code + '); yol gösterilmez');
 }
 
 // Çalışma klasörünün üst klasörleri. Antigravity çalışma klasöründen depo köküne (.git taşıyan klasör) kadar her üst
@@ -147,7 +144,8 @@ function ancestorScan(ws, home) {
   const found = [];
   for (const dir of chain.slice(1)) {
     const inPrivate = same(dir, root) || inside(root, dir);
-    for (const n of fs.readdirSync(dir)) if (inPrivate ? CONFIG_NAMES.has(n.toLowerCase()) : ANCESTOR_NAMES.includes(n.toLowerCase())) found.push(path.join(dir, n));
+    // Ad küçük harfle basılır: önceki bir oturumun çalışma klasörü şimdi üst klasör olabilir ve harf düzenini o seçmiş olabilir.
+    for (const n of fs.readdirSync(dir)) if (inPrivate ? CONFIG_NAMES.has(n.toLowerCase()) : ANCESTOR_NAMES.includes(n.toLowerCase())) found.push(path.join(dir, n.toLowerCase()));
     if (same(dir, repo) && fs.existsSync(path.join(dir, '.gemini', 'config.json'))) found.push(path.join(dir, '.gemini', 'config.json'));
   }
   return found;
@@ -522,10 +520,12 @@ function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, find
   const drives = drivesFn();
   if (drives.length) throw new Error('sistem sürücüsü dışında bağlı sürücü var (' + drives.join(', ') + '): sandbox bunları okunabilir bırakır; görev yazımından önce ayır');
   const ws = fs.realpathSync.native(a.workspace);
-  const inWs = configScanEntries(ws);
-  const above = ancestorScan(ws, home);
-  if (inWs.length) throw new Error('çalışma klasöründe ayar/talimat dosyası ya da bağlantı var: ' + scanSummary(inWs) +
-    ' (yollar gösterilmez: adları önceki bir oturum seçmiş olabilir; kendin bak ya da yeni bir çalışma klasörü kullan)');
+  let inWs, above;
+  try { inWs = configScanEntries(ws); above = ancestorScan(ws, home); } catch (e) { throw scanFailed(e); }
+  // Sabit metin: tür, ad ya da sayı basılmaz. Önceki bir yazım oturumu çalışma klasöründe adları ve sayıları seçmiş olabilir;
+  // Claude çalışma klasörünü okumaz.
+  if (inWs.length) throw new Error('çalışma klasöründe ayar/talimat dosyası ya da bağlantı var; ayrıntı gösterilmez. ' +
+    'Yeni ve boş bir çalışma klasörü kullan; Claude bu klasörü okumaz, incelemek gerekirse kullanıcı kendisi bakar.');
   if (above.length) throw new Error('çalışma klasörünün üst klasörlerinde ayar/talimat dosyası var: ' + above.slice(0, 10).join(', '));
   const logAbs = path.resolve(a.log);
   const lp = logProblem(logAbs, ws, home);
@@ -563,6 +563,6 @@ if (require.main === module) {
     process.exit(2);
   }
 } else {
-  module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, hostBin, hostLocal, parseArgs, workspaceProblem, configScan, configScanEntries, scanSummary, ancestorScan, logProblem, resolveAgy,
+  module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, hostBin, hostLocal, parseArgs, workspaceProblem, configScan, configScanEntries, ancestorScan, logProblem, resolveAgy,
     minimalEnv, holdsAgentBin, winExts, probeVerdict, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
 }
