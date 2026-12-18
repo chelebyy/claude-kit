@@ -1176,6 +1176,47 @@ test('PowerShell ifade çalıştırıcılarındaki dizgiler denetlenir', () => {
   allowed(ps(`Write-Output iex '${U}'`));
 });
 
+// 2026-12-19 inceleme bulguları (Codex genel ve güvenlik, Claude güvenlik, otomatik inceleme).
+test('eval betiği ek olarak taranır; listenin kalanı yine taranır (gerileme yok)', () => {
+  denied(bash(`find . -name eval -o -name "'" -exec codex exec -m gpt-0-unapproved - \\;`), /unapproved/);
+  denied(bash(`eval "echo \\$'a\\\\'b' ;" codex exec -m gpt-0-unapproved -`), /unapproved/);
+  // Lexer'ın ayırt edemediği önek (0<<<x) eval'den sonra da opaque kalır.
+  denied(bash('eval codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 0<<<x'), /cannot be told apart/);
+});
+
+test('ardışık belirsiz önekler, önekten sonraki -- ve seçenek değerindeki önek', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash -c 0<<<x 1<<<y ${S}`, `bash -c {a}<<<x {b}<<<y ${S}`, `bash -c 0<<<x 1<<<y 2<<<z ${S}`, `bash -c 0<<<x -- ${S}`,
+    `bash -c {a}<<<x -- ${S}`, `bash -c 0<<A 3<<B ${S}\na\nA\nb\nB`, `bash -o 0<<<x pipefail -c ${S}`,
+    `bash --rcfile {a}<<<x f -c ${S}`, `bash -o 0 <<<x -c ${S}`, `bash -o 0<<<x 1<<<y pipefail -c ${S}`,
+  ]) denied(bash(c), /unapproved/);
+});
+
+test('ifade çalıştırıcılarının nitelikli ve bitişik yazımları, here-string gövdeleri', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `iex("${U}")`, `Invoke-Expression("${U}")`, `Microsoft.PowerShell.Utility\\Invoke-Expression "${U}"`,
+    `[System.Management.Automation.ScriptBlock]::Create("${U}").Invoke()`, `[ScriptBlock]::Create('${U}').Invoke()`,
+    `$ExecutionContext.InvokeCommand.InvokeScript("${U}")`, `$ExecutionContext.InvokeCommand.NewScriptBlock("${U}").Invoke()`,
+    `'${U}' | %{iex $_}`, `if ($true) {iex '${U}'}`,
+    `iex @'\n${U}\n'@`, `@"\n${U}\n"@ | iex`, `$s = @"\n${U}\n"@\nInvoke-Expression $s`,
+  ]) denied(ps(c), /unapproved/);
+  // Çalıştırıcı yoksa here-string gövdesi düz metindir.
+  allowed(ps(`Write-Output @'\n${U}\n'@`));
+  allowed(ps(`$body = @"\n${U}\n"@\nSet-Content x.txt $body`));
+});
+
+test('bash süreç ikamesi argümandır: içi taranır, çağrıyı bölmez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  denied(bash(`bash -c > >(cat) "${U}"`), /unapproved/);
+  denied(bash(`eval > >(cat) "${U}"`), /unapproved/);
+  denied(bash(`cat <(${U})`), /unapproved/);
+  // README örneği: ) sonrasındaki seçenekler de aynı çağrının argümanıdır (katman fast).
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -o >(cat) -c service_tier=fast -'));
+  allowed(bash('diff <(sort a) <(sort b)'));
+});
+
 test('çok sayıda eval ya da iex taramayı zaman aşımına sokmaz', () => {
   let t0 = Date.now();
   check(bash('eval '.repeat(50000) + 'true'), registry);

@@ -202,6 +202,15 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       }
       // PowerShell argüman kipinde komutun ortasındaki (ifade) değeri argüman olur: genişletilebilir yer
       // tutucu olarak eklenir (güvenlik sözleşmesi reddeder), içi yine komut olarak taranır.
+      // bash süreç ikamesi <(…) / >(…): yönlendirme değil, bir dosya yoluna genişleyen argümandır (cat <(x),
+      // codex exec -o >(cat) -c …). Genişletilebilir yer tutucu olur (codex argümanında reddedilir), içi komut
+      // olarak taranır ve çağrı bölünmez: ) sonrasındaki sözcükler hâlâ aynı komutun argümanıdır.
+      if (c === '(' && shell === 'bash' && (word === REDIR + '<' || word === REDIR + '>')) {
+        word = null; wordRedir = false; tail1 = ''; tail2 = '';
+        i++; add('$(…)');
+        if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
+        continue;
+      }
       if (c === '(' && shell === 'ps' && (words.length || word !== null)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); continue; }
       // bash extglob (+(…), @(…), !(…), ?(…), *(…)): sözcüğün parçasıdır ve çalışırken dosya adlarına
       // genişler (+(-m|x) → -m x). Genişletilebilir yer tutucu eklenir (codex argümanında reddedilir); içi
@@ -320,6 +329,15 @@ const PS_FILE = new RegExp(String.raw`^${PS_DASH}f(i(le?)?)?$`, 'i');
 const PS_OPTION = new RegExp(`^${PS_DASH}`);
 // İki nokta üst üsteli PowerShell parametre öneki: -Command:"…" değeri önekten sonraki metindir.
 const PS_PARAM_PREFIX = new RegExp(String.raw`^${PS_DASH}[A-Za-z]+:`);
+// Lexer'ın yönlendirmeden ayrı verdiği dosya tanımlayıcı öneki (0<<<x, {ad}>x): argüman mı önek mi ayırt edilemez.
+const FD_PREFIX = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
+// PowerShell ifade çalıştırıcıları: sözcüğün içinde sınırlarıyla (iex("…") → iex$(…), {iex, modül nitelikli
+// Microsoft.PowerShell.Utility\Invoke-Expression, tam tür adı [System.Management.Automation.ScriptBlock]::Create,
+// $ExecutionContext.InvokeCommand.InvokeScript/NewScriptBlock). Fazla eşleşme yalnızca yanlış alarm üretir.
+const PS_RUNNER = /(?:^|[^a-z0-9_-])(?:iex|invoke-expression)(?:$|[^a-z0-9_-])|scriptblock\]::create|\.(?:invokescript|newscriptblock)(?:$|[^a-z0-9_])/i;
+// PowerShell here-string açılışı (lexer gövdeyi @HERESTRING ile değiştirir; çalıştırıcıya giden gövde ayrıca
+// taranır). Kullanımda her seferinde yeni bir g nesnesi kurulur: iç içe taramalar lastIndex'i paylaşmasın.
+const PS_HERE_OPEN = String.raw`@(['"])[ \t]*\r?\n`;
 // Değer alan powershell.exe bayrakları: -File'ın konumsal argümandan önce olup olmadığına
 // bakarken değerleri (örn. -ExecutionPolicy Bypass) konumsal argüman sayılmasın.
 const PS_VALUE_FLAGS = new Set(['executionpolicy', 'ep', 'ex', 'exec', 'windowstyle', 'w', 'win', 'version', 'v',
@@ -348,20 +366,27 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   // olarak çalıştırır; dizgi çoğu zaman başka bir sözcük listesinden gelir ("…" | iex, iex ("…"),
   // $s = "…"; iex $s) ve lexer o bağı tutmaz. Komutta bir metin aracının argümanı olmayan bir çalıştırıcı
   // varsa komuttaki boşluk içeren her sözcük ayrıca PowerShell betiği olarak taranır (fazla tarama yalnızca
-  // yanlış alarm üretir). -Command:"…" gibi iki nokta üst üsteli parametre öneki atılır. Her sözcük bir kez
-  // taranır; ortak bütçe ve derinlik sınırı geçerlidir.
-  if (shell === 'ps' && lists.some(ws => !TEXT_TOOLS.has(baseName(ws[0])) && ws.some(w => {
-    const n = unmark(w).toLowerCase();
-    return n === 'iex' || n === 'invoke-expression' || n.includes('[scriptblock]::create');
-  }))) {
+  // yanlış alarm üretir). -Command:"…" gibi iki nokta üst üsteli parametre öneki atılır. Lexer here-string
+  // gövdelerini sözcüğe koymadığı için (@HERESTRING) gövdeler ham metinden ayrıca taranır. Her sözcük ve gövde
+  // bir kez taranır; ortak bütçe ve derinlik sınırı geçerlidir.
+  if (shell === 'ps' && lists.some(ws => !TEXT_TOOLS.has(baseName(ws[0])) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))) {
+    if (depth >= MAX_DEPTH) tooDeep();
     for (const ws of lists) {
       for (const w of ws) {
         step();
         const t = unmark(w).replace(PS_PARAM_PREFIX, '');
         if (!/\s/.test(t)) continue;
-        if (depth >= MAX_DEPTH) tooDeep();
         invocations(t, 'ps', depth + 1, out, visited);
       }
+    }
+    const open = new RegExp(PS_HERE_OPEN, 'g');
+    for (let mm; (mm = open.exec(src));) {
+      step();
+      const close = '\n' + mm[1] + '@';
+      const end = src.indexOf(close, open.lastIndex);
+      const body = src.slice(open.lastIndex, end < 0 ? src.length : end);
+      open.lastIndex = end < 0 ? src.length : end + close.length;
+      invocations(body, 'ps', depth + 1, out, visited);
     }
   }
   for (const words of lists) {
@@ -386,18 +411,23 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     // İlke: bir betik tarandıktan sonra komutun kalanı atlanmaz (fazla tarama yalnızca yanlış alarm
     // üretir, eksik tarama onaysız modeli geçirir).
     const seen = {};
+    let evalScanned = false;
     const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(words[0]));
     for (let i = 0; i < words.length; i++) {
       // bash eval argümanlarını boşlukla birleştirip komut olarak çalıştırır (eval "codex …", builtin eval,
       // command eval, then eval …). Yalnızca tam "eval" sözcüğü sayılır (claude/models/eval gibi yollar
-      // değil); metin aracının argümanı sayılmaz. Kalan sözcükler betiğin içinde tarandığı için liste biter.
-      if (shell === 'bash' && !textTool && words[i] === 'eval') {
+      // değil); metin aracının argümanı sayılmaz. Birleştirilmiş metin ek olarak taranır: lexer'ın bash'ten
+      // farklı okuduğu bir yer (ör. $'…') birleşik metinde sonraki çağrıyı gizleyebilir, bu yüzden listenin
+      // kalanı da her zamanki gibi taranır (find -name eval -exec codex …). Liste başına yalnızca ilk eval
+      // birleştirilir: sonrakiler zaten onun metnindedir; böylece tarama doğrusal kalır.
+      if (shell === 'bash' && !textTool && !evalScanned && words[i] === 'eval') {
+        evalScanned = true;
         const parts = [];
         for (let j = nextArg(i + 1); j < words.length; j = nextArg(j + 1)) parts.push(unmark(words[j]));
         if (parts[0] === '--') parts.shift();
         if (depth >= MAX_DEPTH) tooDeep();
         invocations(parts.join(' '), 'bash', depth + 1, out, visited);
-        break;
+        continue;
       }
       const name = baseName(words[i]);
       const nested = textTool || !Object.prototype.hasOwnProperty.call(NESTED_SHELLS, name) ? undefined : NESTED_SHELLS[name];
@@ -431,7 +461,18 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
           if (SCRIPT_FLAG[nested].test(w)) { k = j; break; }
           if (nested === 'bash') {
-            if (/^[-+][a-zA-Z]*[oO]$/.test(w) || w === '--rcfile' || w === '--init-file') { j = nextArg(j + 1); continue; }
+            if (/^[-+][a-zA-Z]*[oO]$/.test(w) || w === '--rcfile' || w === '--init-file') {
+              // Değer konumundaki sayı ya da {ad} yönlendirmenin öneki olabilir (-o 0<<<x pipefail: değer
+              // pipefail) ya da değerin kendisi (-o 0 <<<x -c …: değer 0). Betik bayrağını bulan okuma
+              // seçilir: önekten sonraki argüman betik bayrağı değilse değer odur, bayraksa değer önektir.
+              j = nextArg(j + 1);
+              while (j + 1 < words.length && FD_PREFIX.test(words[j]) && words[j + 1].includes(REDIR)) {
+                const v = nextArg(j + 1);
+                if (v >= words.length || SCRIPT_FLAG.bash.test(words[v])) break;
+                j = v;
+              }
+              continue;
+            }
             if (!/^[-+]/.test(w)) break;
           }
         }
@@ -448,9 +489,12 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           if (depth >= MAX_DEPTH) tooDeep();
           invocations(words[s] ?? '', nested, depth + 1, out, visited);
           // Lexer sayıyı ya da {ad}'ı yönlendirmeden ayrı sözcük verir: bash -c 0<<<x '…' içinde betik '…',
-          // bash -c 0 <<<x '…' içinde 0'dır; ayırt edilemediği için yönlendirmeden sonraki argüman da taranır.
-          if (s + 1 < words.length && words[s + 1].includes(REDIR) && /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(words[s])) {
-            invocations(words[nextArg(s + 1)] ?? '', nested, depth + 1, out, visited);
+          // bash -c 0 <<<x '…' içinde 0'dır; ayırt edilemediği için yönlendirmeden (ve ardından gelen
+          // --'den) sonraki argüman da taranır, art arda gelen öneklerde her aday. s yalnızca ileri gider.
+          while (s + 1 < words.length && FD_PREFIX.test(words[s]) && words[s + 1].includes(REDIR)) {
+            s = nextArg(s + 1);
+            if (words[s] === '--') s = nextArg(s + 1);
+            invocations(words[s] ?? '', nested, depth + 1, out, visited);
           }
           seen.bash = false; // sonraki "sh -c" de işlensin; i her seferinde ileri gittiği için doğrusal
           i = s - 1; // betik sözcüğü de dış taramada komut adı olarak denensin (yalnızca yanlış alarm üretir)
