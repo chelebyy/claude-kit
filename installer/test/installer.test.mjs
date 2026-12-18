@@ -11,9 +11,20 @@ import {
   hookCommand, FILES, compareVersions, parseAnswer, QUESTIONS, ADVISOR_MODEL,
 } from '../core.mjs';
 import { inspectMachine, buildPlan, applyPlan, resolveExe, runCommand, stableNodePath, rulesInstallSkillsUnasked } from '../system.mjs';
+// Bu dosyanın bütün geçici klasörleri tek bir kökün altında; testler bitince kök silinir (izni kısılmış klasörler dahil).
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'installer-test-')));
+test.after(() => {
+  const open = (d) => {
+    let st; try { st = fs.lstatSync(d); } catch { return; }
+    if (!st.isDirectory()) return;
+    try { fs.chmodSync(d, 0o700); } catch {}
+    for (const n of fs.readdirSync(d)) open(path.join(d, n));
+  };
+  try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { open(TMP); fs.rmSync(TMP, { recursive: true, force: true }); }
+});
 
 const kitRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const tmpHome = () => fs.mkdtempSync(path.join(os.tmpdir(), 'claude-kit-test-'));
+const tmpHome = () => fs.mkdtempSync(path.join(TMP, 'claude-kit-test-'));
 const ctx = { home: '/home/ayse', platform: 'linux', nodePath: '/usr/bin/node' };
 const base = {
   codex: true, daybreak: false, installCodexCli: false, fixCodexTier: false,

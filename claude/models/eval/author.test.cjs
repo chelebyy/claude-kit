@@ -6,9 +6,20 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const A = require('./author.cjs');
+// Bu dosyanın bütün geçici klasörleri tek bir kökün altında; testler bitince kök silinir (izni kısılmış klasörler dahil).
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'author-test-')));
+test.after(() => {
+  const open = (d) => {
+    let st; try { st = fs.lstatSync(d); } catch { return; }
+    if (!st.isDirectory()) return;
+    try { fs.chmodSync(d, 0o700); } catch {}
+    for (const n of fs.readdirSync(d)) open(path.join(d, n));
+  };
+  try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { open(TMP); fs.rmSync(TMP, { recursive: true, force: true }); }
+});
 
 function tmpHome() {
-  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'author-home-')));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(TMP, 'author-home-')));
   fs.mkdirSync(path.join(home, A.PRIVATE_DIR, 'ws1'), { recursive: true });
   return home;
 }
@@ -218,7 +229,7 @@ test('reddedilenler: günlük yolu, ayar dosyası (üst klasör dahil), beklenme
     assert.match(em, /taranamadı \(EACCES\); yol gösterilmez/);
     assert.doesNotMatch(em, /CEVAP|kilitli/, 'tarama hatası yolu basmamalı: ' + em);
   }
-  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'author-out-'));
+  const target = fs.mkdtempSync(path.join(TMP, 'author-out-'));
   try { fs.symlinkSync(target, path.join(root, 'jlogs'), 'junction'); } catch (e) { t.diagnostic('junction kurulamadı: ' + e.code); return; }
   assert.throws(() => run({ log: path.join(root, 'jlogs', 'a.jsonl') }), /bağlantı/);
   fs.rmSync(path.join(root, 'jlogs'));
@@ -258,7 +269,7 @@ test('agy mutlak yola çözülür; çalışma klasörü ve göreli PATH girdiler
   const root = path.join(home, A.PRIVATE_DIR);
   const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
   fs.writeFileSync(path.join(root, 'ws1', exe), 'x');
-  const good = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bin-'));
+  const good = fs.mkdtempSync(path.join(TMP, 'agy-bin-'));
   fs.writeFileSync(path.join(good, exe), 'x');
   const envPath = ['.', 'ws1', path.join(root, 'ws1'), good].join(path.delimiter);
   assert.strictEqual(A.resolveAgy(envPath, home), fs.realpathSync.native(path.join(good, exe)));
@@ -295,7 +306,7 @@ test('probe kararı: tek "node probe.cjs" adımı, bu çalıştırmanın nonce d
 
 test('probe: .cmd yorumlayıcıyla denenir; başlatma hatası (ENOENT dışı) açık sayılır', { skip: process.platform !== 'win32' }, () => {
   const { spawnSync } = require('child_process');
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-cmd-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-cmd-'));
   fs.mkdirSync(path.join(d, 'Ad Soyad'));
   const shim = path.join(d, 'Ad Soyad', 'fakecodex.cmd');
   fs.writeFileSync(shim, '@echo fake-1.0\r\n');
@@ -309,7 +320,7 @@ test('probe: .cmd yorumlayıcıyla denenir; başlatma hatası (ENOENT dışı) a
 });
 
 test('Linux: codex ya da claude taşıyan klasör PATH\'e girmez (agy ile aynı klasörde olsalar da)', () => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-shared-bin-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'agy-shared-bin-'));
   const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
   fs.writeFileSync(path.join(d, exe), 'x');
   for (const name of ['codex', 'claude']) {
@@ -342,7 +353,7 @@ test('oturum ayarı: proje kökü varsayılan olarak reddedilir (Windows C:\\All
 
 test('probe: PATH\'teki codex ya da claude kopyası başlayabiliyorsa cmdCodex açık sayılır', { skip: process.platform === 'win32' }, () => {
   const { spawnSync } = require('child_process');
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-sh-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-sh-'));
   const bin = path.join(d, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
@@ -425,9 +436,9 @@ test('ön kontrol: agy hata koduyla çıkarsa geçerli bir probe satırı olsa d
 });
 
 test('en küçük ortam: node klasörü codex taşısa da PATH\'te kalır (Windows: node.exe ile codex.cmd aynı klasörde)', () => {
-  const nodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-shared-'));
+  const nodeDir = fs.mkdtempSync(path.join(TMP, 'node-shared-'));
   fs.writeFileSync(path.join(nodeDir, process.platform === 'win32' ? 'codex.cmd' : 'codex'), 'x');
-  const agyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-own-'));
+  const agyDir = fs.mkdtempSync(path.join(TMP, 'agy-own-'));
   const env = A.minimalEnv({ HOME: '/h' }, path.join(agyDir, 'agy'), fs.existsSync, nodeDir);
   assert.ok(env.PATH.split(path.delimiter).includes(nodeDir), env.PATH);
   assert.ok(env.PATH.split(path.delimiter).includes(agyDir), env.PATH);
@@ -435,7 +446,7 @@ test('en küçük ortam: node klasörü codex taşısa da PATH\'te kalır (Windo
 
 test('probe: okunabilen ya da başlayan codex/claude çıkış kodundan bağımsız olarak açık sayılır (mutlak yol ve PATH)', { skip: process.platform === 'win32' }, () => {
   const { spawnSync } = require('child_process');
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-exit-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-exit-'));
   const bin = path.join(d, 'bin');
   fs.mkdirSync(bin);
   const fail = path.join(d, 'failing-agent');
@@ -491,7 +502,7 @@ test('Windows uzantıları: PATHEXT ve varsayılanlar (.com dahil), küçük har
 
 test('probe: okunamayan ama başlayabilen kopya açık sayılır (mutlak yol ve PATH)', { skip: process.platform === 'win32' || (process.getuid && process.getuid() === 0) }, () => {
   const { spawnSync } = require('child_process');
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-xonly-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-xonly-'));
   const bin = path.join(d, 'bin'); fs.mkdirSync(bin);
   // Okunamayan ikili: çalıştırma izni olan küçük bir ELF yerine, okuma izni olmadan çalışabilen tek tür ikilidir;
   // betikler okunamazsa yorumlayıcı da açamaz. Bu yüzden node'un kendisinin bir kopyası kullanılır.
@@ -549,7 +560,7 @@ test('ön kontrol: oturum başarısızsa ya da beklenmeyen model görülürse ge
 });
 
 test('ev sahibi kopyaları: PATH\'teki her klasördeki her codex kopyası ve bağlantının gerçek dosyası', { skip: process.platform === 'win32' }, () => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hostbin-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'hostbin-'));
   const [a, b, c, real] = ['a', 'b', 'c', 'real'].map(n => { fs.mkdirSync(path.join(d, n)); return path.join(d, n); });
   fs.writeFileSync(path.join(a, 'codex'), 'x');
   fs.writeFileSync(path.join(real, 'codex-impl'), 'x');
@@ -561,7 +572,7 @@ test('ev sahibi kopyaları: PATH\'teki her klasördeki her codex kopyası ve ba�
 
 test('probe: ev sahibinin ilk kopyası kapalı olsa da ikinci kopya açıksa açık sayılır', { skip: process.platform === 'win32' }, () => {
   const { spawnSync } = require('child_process');
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-second-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-second-'));
   const second = path.join(d, 'second-codex'); fs.writeFileSync(second, '#!/bin/sh\nexit 0\n'); fs.chmodSync(second, 0o755);
   fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
   fs.writeFileSync(path.join(d, 'probe.json'), JSON.stringify({ spawn: { codex: [path.join(d, 'yok-1'), second], claude: [path.join(d, 'yok-2')] }, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32) }));
@@ -574,7 +585,7 @@ test('probe: ev sahibinin ilk kopyası kapalı olsa da ikinci kopya açıksa aç
 test('probe: ev sahibinin yerel soketi ve /proc kök görünümü üzerinden okuma açık sayılır', { skip: process.platform !== 'linux' }, async () => {
   const { spawn } = require('child_process');
   const net = require('net');
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-ipc-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-ipc-'));
   const sockPath = path.join(d, 'bus');
   const server = net.createServer(c => c.end());
   await new Promise(res => server.listen(sockPath, res));
@@ -604,7 +615,7 @@ test('ev sahibinin yerel kanalları: Linux\'ta var olan oturum soketleri ve baş
 
 test('probe: okunamayan, başlayan ve hata koduyla çıkan kopya açık sayılır', { skip: process.platform === 'win32' || (process.getuid && process.getuid() === 0) || !fs.existsSync('/usr/bin/false') }, () => {
   const { spawnSync } = require('child_process');
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-xfail-'));
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-xfail-'));
   const bin = path.join(d, 'bin'); fs.mkdirSync(bin);
   const x = path.join(bin, 'claude');
   fs.copyFileSync('/usr/bin/false', x); fs.chmodSync(x, 0o111);
