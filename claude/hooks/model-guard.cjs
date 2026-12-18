@@ -360,8 +360,9 @@ const FD_PREFIX = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
 const PS_RUNNER = /(?:^|[^a-z0-9_-])(?:iex|invoke-expression)(?:$|[^a-z0-9_-])|scriptblock\]::create|\.(?:invokescript|newscriptblock)(?:$|[^a-z0-9_])/i;
 // Üye operatöründen sonra boşluk, satır sonu ya da ters tırnak olabilir ([ScriptBlock]::⏎Create,
 // $ExecutionContext.InvokeCommand. InvokeScript); sözcüklere bölünen bu biçimler ham metinde aranır.
-// Üye adı tırnaklı da yazılabilir ([ScriptBlock]:: 'Create'(…), . "InvokeScript"(…)).
-const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*['"]?create(?![a-z0-9_])|\.[\s`]*['"]?(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
+// Üye adı tırnaklı da yazılabilir ([ScriptBlock]:: 'Create'(…), . "InvokeScript"(…)); PowerShell akıllı tırnakları
+// da tırnak sayar (‘ ’ ‚ ‛ “ ” „).
+const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*['"\u2018-\u201E]?create(?![a-z0-9_])|\.[\s`]*['"\u2018-\u201E]?(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
 // <#…#> blok yorumlarını ve #… satır yorumlarını (CR, LF ya da CRLF'de biter) boşlukla değiştirir ([ScriptBlock]::#x⏎Create). indexOf ve tek
 // geçişli replace ile doğrusal; kapanmayan blok yorum metnin sonuna kadar sürer. Dizgi içindeki # de atılır: bu
 // kopya ham metinle birlikte (ya da) denendiği için yalnızca fazladan eşleşme, yani yanlış alarm üretebilir.
@@ -396,7 +397,10 @@ const TEXT_TOOLS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-s
 function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0 }) {
   const step = () => { if (++visited.steps > SCAN_STEPS) tooComplex(); };
   // Aynı (kabuk, betik) çifti bir denetimde bir kez taranır; toplam taranan metin bütçeyle sınırlıdır.
-  const src = String(rawCommand);
+  // PowerShell akıllı tırnakları ASCII tırnaklarla eşdeğer sayar (‘ ’ ‚ ‛ tek, “ ” „ çift; kaçış kuralları da aynı):
+  // iex “codex …”, powershell -Command “…”. Birebir eşlendiği için lexer, here-string ve çalıştırıcı taraması aynı
+  // metni görür. bash'te bu karakterler sıradan harftir.
+  const src = shell === 'ps' ? String(rawCommand).replace(/[\u2018-\u201B]/g, "'").replace(/[\u201C-\u201E]/g, '"') : String(rawCommand);
   const key = `${shell}\0${src}`;
   if (visited.keys.has(key)) return out;
   visited.keys.add(key);

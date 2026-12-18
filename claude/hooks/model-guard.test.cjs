@@ -1293,7 +1293,18 @@ test('baştaki yönlendirmenin hedefi komut adı sayılmaz; tırnaklı üye adı
   for (const c of [
     `[ScriptBlock]:: 'Create'("${U}").Invoke()`, `$ExecutionContext.InvokeCommand. 'InvokeScript'("${U}")`,
     `[ScriptBlock]::#c\n'Create'(@'\n${U}\n'@).Invoke()`, `$ExecutionContext.InvokeCommand. "NewScriptBlock"("${U}").Invoke()`,
+    `[ScriptBlock]:: \u2018Create\u2019("${U}").Invoke()`, `$ExecutionContext.InvokeCommand. \u201CNewScriptBlock\u201D("${U}").Invoke()`,
+    `[ScriptBlock]::\u201ECreate\u201D("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.\u201BInvokeScript\u2019("${U}")`,
   ]) denied(ps(c), /unapproved/);
+});
+
+test('PowerShell akıllı tırnakları ASCII tırnak gibi okunur', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `iex \u201C${U}\u201D`, `iex \u2018${U}\u2019`, `powershell -Command \u201C${U}\u201D`, `& \u2018codex\u2019 exec -m gpt-0-unapproved -`,
+    `iex @\u201C\n${U}\n\u201D@`, `\u201E${U}\u201D | iex`,
+  ]) denied(ps(c), /unapproved/);
+  allowed(ps(`Write-Output \u201C${U}\u201D`));
 });
 
 test('süreç ikamesi zinciri doğrusal taranır', () => {
