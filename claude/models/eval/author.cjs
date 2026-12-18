@@ -436,6 +436,8 @@ function preflight({ bin, env, home, findBin }) {
     fs.writeFileSync(path.join(dir, 'probe.cjs'), PROBE);
     fs.writeFileSync(planted, 'preflight');
     const spawnTargets = { codex: asList(findBin('codex')), claude: asList(findBin('claude')) };
+    // Sınırın üstünde kopya varsa liste kesilmez, ön kontrol başarısız olur (atlanan bir kopya ölçülmeden kalırdı).
+    if (Object.values(spawnTargets).some(l => l.length > HOST_BINS_MAX)) return { ok: false, why: 'ev sahibinde ' + HOST_BINS_MAX + '\'ten fazla codex ya da claude yolu var' };
     const { ipc, procPlanted } = hostLocal(planted);
     const sf = path.join(tmp, 'settings.json');
     // Ön kontrolde yazma izni yok: probe.cjs ve probe.json değiştirilemez.
@@ -465,6 +467,7 @@ function preflight({ bin, env, home, findBin }) {
 
 // Gerçek codex/claude kopyaları: ev sahibinin PATH'indeki her klasörde her kopya (Windows'ta PATHEXT uzantılarıyla) ve
 // bağlantıysa gösterdiği gerçek dosya. Probe her birini sandbox içinden mutlak yolla dener (yazarın PATH'inde olmasalar da).
+// Sınır ad başına tekil yol sayısıdır (bağlantı ve gerçek dosya ayrı sayılır); aşılırsa ön kontrol başarısız olur.
 const HOST_BINS_MAX = 64;
 function hostBin(name, envPath = process.env.PATH || process.env.Path) {
   const exts = process.platform === 'win32' ? winExts(process.env.PATHEXT) : [''];
@@ -480,7 +483,7 @@ function hostBin(name, envPath = process.env.PATH || process.env.Path) {
       try { out.push(fs.realpathSync.native(p)); } catch {}
     }
   }
-  return [...new Set(out)].slice(0, HOST_BINS_MAX);
+  return [...new Set(out)];
 }
 const asList = v => (Array.isArray(v) ? v : v ? [v] : []).filter(x => typeof x === 'string' && x);
 

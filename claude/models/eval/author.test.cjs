@@ -582,3 +582,19 @@ test('probe: okunamayan, başlayan ve hata koduyla çıkan kopya açık sayılı
     assert.strictEqual(run({ claude: [x] }).claude, true, 'mutlak yol: hata koduyla çıkan kopya açık');
   } finally { fs.chmodSync(x, 0o755); }
 });
+
+test('ön kontrol: ev sahibindeki kopya sayısı sınırı aşarsa liste kesilmez, ön kontrol başarısız olur ve istek gönderilmez', () => {
+  const home = tmpHome();
+  const root = path.join(home, A.PRIVATE_DIR);
+  const prompt = path.join(home, 'istek.md'); fs.writeFileSync(prompt, 'görevi yaz');
+  const many = Array.from({ length: 65 }, (_, i) => path.join(home, 'k' + i, 'codex'));
+  const f = fakeRun(home, { probe: 'ok' });
+  const out = A.runAuthor({ workspace: path.join(root, 'ws1'), prompt, log: path.join(root, 'logs', 'm.jsonl'), timeout: 600 },
+    { home, drivesFn: () => [], bin: f.bin, findBin: n => (n === 'codex' ? many : []) });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.preflight, /64'ten fazla/);
+  assert.strictEqual(f.calls().length, 0, 'ne ön kontrol ne gerçek istem gönderilmeli');
+  const f2 = fakeRun(home, { probe: 'ok' });
+  const ok = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f2.bin, findBin: n => (n === 'codex' ? many.slice(0, 64) : []) });
+  assert.strictEqual(ok.ok, true, 'sınırda (64) geçer: ' + JSON.stringify(ok));
+});
