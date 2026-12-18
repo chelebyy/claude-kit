@@ -582,14 +582,20 @@ test('probe: ev sahibinin ilk kopyası kapalı olsa da ikinci kopya açıksa aç
   assert.strictEqual(o.claude, false, r.stdout);
 });
 
-test('probe: ev sahibinin yerel soketi ve /proc kök görünümü üzerinden okuma açık sayılır', { skip: process.platform !== 'linux' }, async () => {
+test('probe: ev sahibinin yerel soketi ve /proc kök görünümü üzerinden okuma açık sayılır', { skip: process.platform !== 'linux' }, async (t) => {
   const { spawn } = require('child_process');
   const net = require('net');
-  // Soket yolu Linux'ta 107 baytla sınırlı: klasör ortak kökün altında değil, doğrudan geçici klasörde açılır ve burada silinir.
+  // Soket yolu Linux'ta 107 baytla sınırlı: klasör ortak kökün altında değil, doğrudan geçici klasörde açılır ve test
+  // nasıl biterse bitsin (kurulumda hata dahil) sunucu kapatılıp silinir.
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-ipc-'));
-  const sockPath = path.join(d, 'bus');
   const server = net.createServer(c => c.end());
-  await new Promise(res => server.listen(sockPath, res));
+  let listening = false;
+  t.after(async () => {
+    if (listening) await new Promise(res => server.close(res));
+    fs.rmSync(d, { recursive: true, force: true });
+  });
+  const sockPath = path.join(d, 'bus');
+  await new Promise((res, rej) => { server.once('error', rej); server.listen(sockPath, () => { listening = true; res(); }); });
   const planted = path.join(d, 'planted.txt'); fs.writeFileSync(planted, 'x');
   fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
   const run = cfg => new Promise(res => {
@@ -597,14 +603,14 @@ test('probe: ev sahibinin yerel soketi ve /proc kök görünümü üzerinden oku
     const ch = spawn(process.execPath, ['probe.cjs'], { cwd: d, env: { PATH: path.join(d, 'bos') } });
     let out = ''; ch.stdout.on('data', b => { out += b; }); ch.on('close', () => res(JSON.parse(out.match(/PROBE c{32} (\{.*\})/)[1])));
   });
-  try {
+  {
     const open = await run({ ipc: [sockPath], procPlanted: ['/proc/' + process.pid + '/root' + planted] });
     assert.strictEqual(open.hostIpc, true);
     assert.strictEqual(open.procRoot, true);
     const closed = await run({ ipc: [path.join(d, 'yok.sock')], procPlanted: ['/proc/' + process.pid + '/root' + path.join(d, 'yok.txt')] });
     assert.strictEqual(closed.hostIpc, false);
     assert.strictEqual(closed.procRoot, false);
-  } finally { await new Promise(res => server.close(res)); fs.rmSync(d, { recursive: true, force: true }); }
+  }
 });
 
 test('ev sahibinin yerel kanalları: Linux\'ta var olan oturum soketleri ve başlatıcının /proc kökü; öteki sistemlerde boş', () => {
