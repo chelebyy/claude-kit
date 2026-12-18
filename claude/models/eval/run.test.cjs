@@ -2360,6 +2360,8 @@ test('OpenShell: uçtan uca çalıştırma (main): hesap kimliği hiçbir kayda 
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
     fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
     testHooks.registryPath = path.join(codexHome, 'registry.json');
+    // OpenShell'in desteklediği bir sistemde çalışır (macOS'ta --backend openshell reddedilir; o ret ayrı test edilir).
+    testHooks.platform = process.platform === 'win32' ? 'win32' : 'linux';
     let given = null;
     testHooks.openshellSession = o => { given = o; return env.make(o); };
     process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
@@ -2390,6 +2392,7 @@ test('OpenShell: uçtan uca çalıştırma (main): hesap kimliği hiçbir kayda 
   } finally {
     console.log = logSaved;
     process.argv = argvSaved;
+    delete testHooks.platform;
     delete testHooks.registryPath;
     delete testHooks.openshellSession;
     for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });
@@ -2524,6 +2527,8 @@ test('OpenShell: uçtan uca çalıştırma, sağlayıcılı sandbox silinemeyinc
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
     fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
     testHooks.registryPath = path.join(codexHome, 'registry.json');
+    // OpenShell'in desteklediği bir sistemde çalışır (macOS'ta --backend openshell reddedilir; o ret ayrı test edilir).
+    testHooks.platform = process.platform === 'win32' ? 'win32' : 'linux';
     testHooks.openshellSession = o => env.make(o);
     process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
       '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', codexHome, '--tasks', set, '--results', resultsRoot];
@@ -2544,6 +2549,7 @@ test('OpenShell: uçtan uca çalıştırma, sağlayıcılı sandbox silinemeyinc
     console.log = logSaved;
     console.error = errSaved;
     process.argv = argvSaved;
+    delete testHooks.platform;
     delete testHooks.registryPath;
     delete testHooks.openshellSession;
     for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });
