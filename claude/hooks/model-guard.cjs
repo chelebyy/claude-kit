@@ -425,16 +425,18 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     // -c -- '…'); betik ilk seçenek olmayan sözcüktür. Yol üstündeki her sözcük betik olarak taranır (seçenekler ve
     // değerleri yalnızca yanlış alarm üretebilir); belirsiz sayı ya da {ad} önekinde (0<<<x) yönlendirmeden sonraki
     // sözcük de aday olur. Yürüyüşün bittiği indeksi döndürür.
+    // Bir seçenek kümesindeki her o ya da O sırayla bir değer alır (-co pipefail, -oo a b, -oe pipefail).
+    const valueCount = w => (w.match(/[oO]/g) || []).length;
     const walkScript = (k, nested, depth) => {
-      let s = nextArg(k + 1), opts = true, needValue = false;
+      let s = nextArg(k + 1), opts = true, needValue = valueCount(words[k]);
       while (s < words.length) {
         step();
         const w = words[s];
         invocations(w, nested, depth + 1, out, visited);
         if (s + 1 < words.length && FD_PREFIX.test(w) && words[s + 1].includes(REDIR)) { s = nextArg(s + 1); continue; }
-        if (needValue) { needValue = false; s = nextArg(s + 1); continue; }
+        if (needValue > 0) { needValue--; s = nextArg(s + 1); continue; }
         if (opts && w === '--') { opts = false; s = nextArg(s + 1); continue; }
-        if (opts && /^[-+][a-zA-Z]+$/.test(w)) { needValue = /[oO]$/.test(w); s = nextArg(s + 1); continue; }
+        if (opts && /^[-+][a-zA-Z]+$/.test(w)) { needValue = valueCount(w); s = nextArg(s + 1); continue; }
         break;
       }
       return s;
@@ -515,17 +517,21 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
             if (j + 1 < words.length && FD_PREFIX.test(w) && words[j + 1].includes(REDIR)) {
               ambiguous = true; j = nextArg(j + 1) - 1; continue;
             }
-            if (/^[-+][a-zA-Z]*[oO]$/.test(w) || w === '--rcfile' || w === '--init-file') {
+            const values = w === '--rcfile' || w === '--init-file' ? 1 : /^[-+][a-zA-Z]+$/.test(w) ? valueCount(w) : 0;
+            if (values > 0) {
               // Değer konumundaki sayı ya da {ad} yönlendirmenin öneki olabilir (-o 0<<<x pipefail: değer
               // pipefail) ya da değerin kendisi (--rcfile 0 <<<x -o pipefail: değer 0). Önekten sonraki
               // argüman bir seçenekse değer önektir, değilse o argümandır; öteki okuma aşağıdaki ek
               // taramayla kapsanır.
-              j = nextArg(j + 1);
-              while (j + 1 < words.length && FD_PREFIX.test(words[j]) && words[j + 1].includes(REDIR)) {
-                ambiguous = true;
-                const v = nextArg(j + 1);
-                if (v >= words.length || /^[-+]/.test(words[v])) break;
-                j = v;
+              // Kümedeki her o/O için bir değer atlanır (-oo pipefail errexit -c …).
+              for (let n = 0; n < values && j < words.length; n++) {
+                j = nextArg(j + 1);
+                while (j + 1 < words.length && FD_PREFIX.test(words[j]) && words[j + 1].includes(REDIR)) {
+                  ambiguous = true;
+                  const v = nextArg(j + 1);
+                  if (v >= words.length || /^[-+]/.test(words[v])) break;
+                  j = v;
+                }
               }
               continue;
             }

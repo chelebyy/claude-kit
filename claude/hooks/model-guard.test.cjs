@@ -1255,6 +1255,9 @@ test('bash betik bayrağından sonra seçenekleri ayrıştırır; betik ilk seç
   for (const c of [
     `bash -c -e ${S}`, `bash -c -o pipefail ${S}`, `sh -c +e ${S}`, `bash -c -O extglob ${S}`, `bash -c -c ${S}`,
     `bash -c -ec -- ${S}`, `bash -c -e -- ${S}`, `bash -c >x -c ${S}`, `bash -c -o 0<<<x pipefail ${S}`,
+    // Kümedeki her o/O bir değer alır (bash'te ölçüldü).
+    `bash -co pipefail ${S}`, `bash -oc pipefail ${S}`, `bash -cO extglob ${S}`, `bash -c -oo pipefail errexit ${S}`,
+    `bash -c -oO pipefail extglob ${S}`, `bash -oo pipefail errexit -c ${S}`, `bash -oe pipefail -c ${S}`,
   ]) denied(bash(c), /unapproved/);
   allowed(bash("bash -c -e 'echo ok'"));
 });
