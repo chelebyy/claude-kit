@@ -1562,7 +1562,8 @@ test('süreç: kayıt yolu ortam değişkeninden alınmaz (MODEL_GUARD_REGISTRY,
 // os.userInfo() hesap kaydı olmayan bir kullanıcıda hata fırlatır (Node belgesi). O durumda kayıt okunamamış
 // sayılmalı ve model geçen çağrı reddedilmelidir: hata hook'u engellemeden çıkarmamalıdır.
 test('süreç: hesabın ev klasörü bulunamazsa model çağrısı reddedilir (fail-closed)', () => {
-  const pre = path.join(require('os').tmpdir(), `mg-nouser-${process.pid}.cjs`);
+  const dir = require('fs').mkdtempSync(path.join(require('os').tmpdir(), 'mg-nouser-'));
+  const pre = path.join(dir, 'preload.cjs');
   require('fs').writeFileSync(pre, "require('os').userInfo = () => { const e = new Error('uv_os_get_passwd ENOENT'); e.code = 'ERR_SYSTEM_ERROR'; throw e; };\n");
   try {
     const r = spawnSync(process.execPath, ['--require', pre, path.join(__dirname, 'model-guard.cjs')], {
@@ -1573,6 +1574,6 @@ test('süreç: hesabın ev klasörü bulunamazsa model çağrısı reddedilir (f
     assert.strictEqual(j.hookSpecificOutput.permissionDecision, 'deny');
     assert.match(j.hookSpecificOutput.permissionDecisionReason, /could not be read/);
   } finally {
-    require('fs').rmSync(pre, { force: true });
+    require('fs').rmSync(dir, { recursive: true, force: true });
   }
 });
