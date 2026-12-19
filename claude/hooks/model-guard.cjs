@@ -28,6 +28,15 @@ const SCAN_BUDGET = 4000000;
 // taramayı karesel yapabilir; adımlar da sınırlıdır.
 const SCAN_STEPS = 20000000;
 function tooComplex() { const e = new Error('command too complex'); e.tooComplex = true; throw e; }
+// Bir bash heredoc'u güvenle okunamadığında (ayırıcı okunamaz, bitiş satırı yok ya da yalnızca \r'siz eşleşir, <<
+// bir genişletme ya da aritmetik içinde olabilir) gövdenin nerede bittiği bilinemez: gövdeyi komut gibi okumak da
+// güvenli değildir (gövdedeki bir kesme işareti tırnak açıp sonrasını gizler). Kalan metinde (tırnak ve ters bölüler
+// atılarak) codex, claude ya da agy geçiyorsa komut engellenir.
+const HEREDOC_GUARDED = /codex|claude|agy|antigravity/i;
+function heredocUnclear() { const e = new Error('heredoc unclear'); e.heredocUnclear = true; throw e; }
+// Heredoc bitiş satırı aramasının bir denetimdeki toplam işi (check() başında sıfırlanır; iç içe her betik ve gövde
+// aynı sayacı kullanır).
+let heredocWork = 0;
 
 function registryPath() {
   return process.env.MODEL_GUARD_REGISTRY || path.join(os.homedir(), '.claude', 'models', 'registry.json');
@@ -74,6 +83,23 @@ const redirTargetIsNext = w => {
   return k >= 0 && w.slice(k).replace(/^(?:\u0001[<>&|])+/, '') === '';
 };
 
+// Komut adı: baştaki yönlendirmeler ve hedefleri atlandıktan sonraki ilk sözcük (>/tmp/cat eval "…" içinde
+// komut eval'dir, hedefin adı cat olsa da). Metin aracı denetimi buna bakar.
+// Baştaki heredoc'ta ve bash'te atamaya benzeyen sözcükte durulur ve '' döner: komut metin aracı sayılmaz (yalnızca
+// fazladan tarama). a=/cat eval "…" içinde komut eval'dir; tırnaklı "a=/x/sh" ise atama değil komut adıdır ve lexer
+// tırnağı izlemediği için ikisi ayırt edilmez.
+function commandWord(ws, shell) {
+  for (let j = 0; j < ws.length; j++) {
+    const w = ws[j];
+    if (w === HEREDOC) return '';
+    // a=/cat, a[b[0]]=/cat, a+=x: alt simgeler iç içe olabildiği için = içeren her sözcük atamaya benzer sayılır.
+    if (shell === 'bash' && /^[A-Za-z_]/.test(w) && w.includes('=')) return '';
+    if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
+    return w;
+  }
+  return '';
+}
+
 function lex(src, shell) {
   // İki tarama yorum içermeyen girdide aynı listeleri üretir; tekrarlar atılır ki iç içe kabuklar
   // her seviyede iki kez taranmasın.
@@ -101,6 +127,18 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   // sınırlayıcı satır ham satırlar üzerinden bulunur; tarama her durumda onun ardından sürer. Sınırlayıcı
   // tırnaksızsa (<<EOF) bash gövdedeki $( … ) ve `…` ikamelerini çalıştırır: bunlar yalnızca gövde
   // diliminin içinde taranır (kapanmamış bir ikame gövdenin dışına taşamaz). Tırnaklı gövde düz metindir.
+  // Bitiş satırı aranan toplam metin denetim başına sınırlıdır (her satırda kapanmayan heredoc karesel olurdu):
+  // aşılırsa denetim "çok karmaşık" diye reddedilir.
+  // unclear(p): p'den sonraki metin güvenle okunamaz; korunan bir ad geçiyorsa engellenir. Kalan metin bir sonektir:
+  // p'den sonra temiz bulunduysa daha sonraki her konum da temizdir (doğrusal).
+  let clearFrom = Infinity;
+  const unclear = p => {
+    if (p >= clearFrom) return;
+    heredocWork += src.length - p;
+    if (heredocWork > 2 * SCAN_BUDGET) tooComplex();
+    if (HEREDOC_GUARDED.test(src.slice(p).replace(/\\\r?\n/g, '').replace(/['"\\]/g, ''))) heredocUnclear();
+    clearFrom = p;
+  };
   function skipHeredocs(pending, depth) {
     for (const h of pending) {
       const start = i;
@@ -112,19 +150,32 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // Sondaki \ sayısı geriye doğru sayılır (düzenli ifade uzun \ dizilerinde karesel olurdu).
       let joined = '';
       let logicalStart = i;
+      let found = false;
       for (let p = i; p < src.length;) {
         let end = src.indexOf('\n', p);
         if (end < 0) end = src.length;
-        const raw = src.slice(p, end).replace(/\r$/, '');
-        let k = raw.length;
-        while (k > 0 && raw.charCodeAt(k - 1) === 92) k--;
-        if (!h.quoted && (raw.length - k) % 2 === 1) { joined += raw.slice(0, -1); p = end + 1; continue; }
+        heredocWork += end - p + 1;
+        if (heredocWork > 2 * SCAN_BUDGET) tooComplex();
+        const rawCr = src.slice(p, end);
+        const raw = rawCr.replace(/\r$/, '');
+        // Satır devamı bash'teki gibi ham satıra göre: \ ardından \r gelirse devam değildir.
+        let k = rawCr.length;
+        while (k > 0 && rawCr.charCodeAt(k - 1) === 92) k--;
+        if (!h.quoted && (rawCr.length - k) % 2 === 1) { joined += rawCr.slice(0, -1); p = end + 1; continue; }
+        // bash satırı \r ile birlikte karşılaştırır. Yalnızca \r'siz hali eşleşirse bash gövdeyi orada bitirmez:
+        // belirsiz sayılır.
         const logical = joined + raw;
-        if ((h.strip ? logical.replace(/^\t+/, '') : logical) === h.delim) { bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
+        const logicalCr = joined + rawCr;
+        const cut = t => (h.strip ? t.replace(/^\t+/, '') : t);
+        if (cut(logicalCr) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
+        if (cut(logical) === h.delim) unclear(start);
         joined = '';
         p = end + 1;
         logicalStart = p;
       }
+      // Bitiş satırı yoksa ayırıcı bash'ten farklı okunmuş olabilir: belirsizdir. Kalan metin yine komut olarak
+      // okunur; aynı satırdaki sonraki heredoc'lar aranmaz.
+      if (!found) { unclear(start); i = start; break; }
       if (!h.quoted && bodyEnd > start) {
         for (const w of lexOnce(src.slice(start, bodyEnd), shell, comments, depth, true)) out.push(w);
       }
@@ -134,30 +185,59 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   }
 
   // Bir komut listesi okur; endChar (')' ya da '`') görülünce döner.
-  function list(endChar, depth) {
+  // arith: liste $(( … )) ya da (( … )) içindedir (orada << kaydırma işlecidir, heredoc değildir) ya da açık bir
+  // ${ … } veya $[ … ] içinde ya da böyle bir listenin içinde başlar (bash ( ; | gibi karakterleri genişletmenin
+  // parçası okur): << belirsizdir. inner() iç içe listeye geçecek değerdir.
+  function list(endChar, depth, arith = false) {
     let words = [];
     let word = null;
     // Sözcüğün yönlendirme işareti taşıyıp taşımadığı ve son iki karakteri eklenen parçadan izlenir: her
     // & | < > karakterinde büyüyen sözcüğün tamamını taramak (düzenli ifade, includes) karesel olurdu.
     let wordRedir = false;
+    let redirAdds = 0; // sözcüğe eklenen yönlendirme işaretli parça sayısı (süreç ikamesinde öneki ayırmak için)
+    let beforeRedir = null; // son yönlendirme parçası eklenmeden önceki sözcük (kopyalamadan öneki geri almak için)
     let tail1 = '', tail2 = ''; // sözcüğün sondan ikinci ve son karakteri (metin kurmadan)
     const pending = [];
-    const add = s => {
+    // Bu listede açık kalan ${ ve $[ genişletmelerinin kapanışları (yığın): içlerinde << heredoc değildir (bash
+    // boşluk ve ; dahil hepsini genişletmenin parçası okur, bu yüzden sözcük bitince sıfırlanmaz). Yalnızca en
+    // içtekinin kapanışı yığından düşer (${x/]/…} içindeki ] bir şey kapatmaz); bash $[ … ] içinde düz [ … ]
+    // çiftlerini de sayar ($[a[0] << 1]), ${ … } içinde düz { saymaz. Kaçışlı ve tırnaklı karakterler sayılmaz
+    // (\} kapatmaz, \${ açmaz).
+    const paramStack = [];
+    let lastCh = '';
+    const inner = () => arith || paramStack.length > 0;
+    const add = (s, quotedPiece = false) => {
+      if (quotedPiece) lastCh = '';
+      for (let k = 0; !quotedPiece && k < s.length; k++) {
+        const ch = s[k];
+        if (ch === '{' && lastCh === '$') paramStack.push('}');
+        else if (ch === '[' && (lastCh === '$' || paramStack[paramStack.length - 1] === ']')) paramStack.push(']');
+        else if (paramStack.length && ch === paramStack[paramStack.length - 1]) paramStack.pop();
+        lastCh = ch;
+      }
+      const prev = word;
       word = (word === null ? '' : word) + s;
-      if (!wordRedir && s.includes(REDIR)) wordRedir = true;
+      if (s.includes(REDIR)) { beforeRedir = prev; wordRedir = true; redirAdds++; }
       if (s.length >= 2) { tail1 = s[s.length - 2]; tail2 = s[s.length - 1]; } else if (s.length === 1) { tail1 = tail2; tail2 = s; }
     };
-    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; tail1 = ''; tail2 = ''; };
+    // lastCh sözcük sınırında sıfırlanır: $ ve { ayrı sözcüklerdeyse (true $ {) genişletme açılmaz.
+    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = ''; lastCh = ''; };
     const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
 
     while (i < src.length) {
       const c = src[i];
-      if (endChar && c === endChar) { i++; flushCmd(); return; }
+      // Liste aynı satırda kapanırsa ((cat <<EOF), $(cat <<EOF)) bash gövdeyi sonraki satırdan okur; bu liste onu
+      // okuyamaz ve gövde komut gibi taranırdı (gövdedeki kesme işareti sonrasını gizler): kalan metin belirsizdir.
+      // bash $( … ) ve ( … ) içinde ${ … } ile $[ … ]'yi eşleşen çift olarak okur: açık genişletmedeki ) listeyi
+      // kapatmaz, genişletmenin parçasıdır ($(echo ${x/)/<<EOF} …)).
+      // Yığın kabaca izlendiği için bu okuma da belirsiz sayılır.
+      if (endChar === ')' && c === ')' && paramStack.length) { unclear(i); add(c); i++; continue; }
+      if (endChar && c === endChar) { if (pending.length) unclear(i); i++; flushCmd(); return; }
       if (c === '\n') { i++; flushCmd(); if (pending.length) skipHeredocs(pending, depth); continue; }
       if (c === esc) {
         if (src[i + 1] === '\n') { i += 2; continue; } // satır devamı
         if (src[i + 1] === '\r' && src[i + 2] === '\n') { i += 3; continue; }
-        if (i + 1 < src.length) add(escaped(src[i + 1]));
+        if (i + 1 < src.length) add(escaped(src[i + 1]), true);
         i += 2; continue;
       }
       // Yorumlar (yalnızca comments taramasında; bkz. lex): bash ve PowerShell'de sözcük başındaki #
@@ -172,26 +252,94 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         while (i < src.length && src[i] !== '\n' && !(endChar === '`' && src[i] === '`')) i++;
         continue;
       }
-      if (c === "'") { i++; add(single()); continue; }
-      if (c === '"') { i++; add(double(depth)); continue; }
+      if (c === "'") { i++; add(single(), true); continue; }
+      if (c === '"') { i++; add(double(depth), true); continue; }
       if (c === '$' && src[i + 1] === '(' && shell !== 'cmd') {
+        const ar = inner() || src[i + 2] === '(';
         i += 2; add('$(…)');
         // Sınırda iç içe inmeyi bırak ama metni atlama: içerik bu listede düz komut olarak taranır.
-        if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
+        if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
         continue;
       }
       if (c === '`' && shell === 'bash') {
         i++; add('`…`');
-        if (depth < MAX_DEPTH) list('`', depth + 1); else tooDeep();
+        if (depth < MAX_DEPTH) list('`', depth + 1, inner()); else tooDeep();
         continue;
       }
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
-      if (shell === 'bash' && c === '<' && src[i + 1] === '<') {
-        const m = /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|([A-Za-z_][\w.-]*))/.exec(src.slice(i, i + 200));
-        if (m) {
-          pending.push({ strip: m[1] === '-', delim: m[2] ?? m[3] ?? m[4], quoted: m[4] === undefined });
-          flushWord(); words.push(HEREDOC); i += m[0].length; continue;
+      // ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırma ya da genişletmenin parçasıdır, heredoc değildir; bu
+      // bağlam yalnızca kabaca izlendiği için (kaçışlar, iç içe listeler) belirsiz sayılır.
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && (arith || paramStack.length)) unclear(i);
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && !arith && !paramStack.length) {
+        // bash ayırıcı olarak sözcüğün tamamını alır (boşluğa ya da ; & | < > ( ) karakterine kadar); tırnaklar ve
+        // ters bölüler kaldırılır, biri varsa gövde genişletilmez: <<x/cat → x/cat, <<EOF"x" → EOFx, <<x\cat → xcat.
+        // Kısa okunan ayırıcı gövdeyi bash'in bitirdiği satırdan sonra da sürdürüp sonraki komutları gizliyordu.
+        let j = i + 2;
+        const strip = src[j] === '-';
+        if (strip) j++;
+        while (src[j] === ' ' || src[j] === '\t') j++;
+        // Kurallar bash'inki: ters bölü + satır sonu (tırnaksız ve çift tırnak içinde) silinir; çift tırnak içinde
+        // ters bölü yalnızca " \ $ ` önünde kaçıştır; tek tırnak içi düzdür. Kapanmayan tırnakta heredoc sayılmaz
+        // (bash sözdizimi hatası verir; metin her zamanki gibi taranır). Her adımda j ilerler: doğrusal.
+        // $"…" çift tırnak gibi, $'…' tek tırnak gibi okunur ($ düşer; $'…' içinde \' ve \\ çözülür). Okunamayan
+        // ayırıcıda (başka bir ANSI-C kaçışı, $( ${ $[ ya da ters tırnak, tırnak içinde de; kapanmayan tırnak; boş
+        // sözcük) heredoc sayılmaz ve kalan metin belirsizdir.
+        const dstart = j;
+        let delim = '', quoted = false, ok = true;
+        while (ok && j < src.length) {
+          let d = src[j];
+          if (d === '\\' && src[j + 1] === '\n') { j += 2; continue; }
+          // extglob açıkken @( *( +( ?( !( ayırıcının parçasıdır; kapalıyken ( sözdizimi hatasıdır: ikisinde de okunamaz.
+          if (d === '(') { ok = false; break; }
+          if (/[ \t\n;&|<>)]/.test(d)) break;
+          if (d === '$' && src[j + 1] === "'") {
+            quoted = true; j += 2;
+            let closed = false;
+            while (j < src.length) {
+              const q = src[j];
+              if (q === "'") { closed = true; j++; break; }
+              if (q === '\\') {
+                const n = src[j + 1];
+                if (n === "'" || n === '\\') { delim += n; j += 2; continue; }
+                closed = false; break;
+              }
+              delim += q; j++;
+            }
+            if (!closed) { ok = false; break; }
+            continue;
+          }
+          if (d === '$' && src[j + 1] === '"') { j++; d = '"'; }
+          if (d === '`' || (d === '$' && /['"({[]/.test(src[j + 1] ?? ''))) { ok = false; break; }
+          if (d === "'") {
+            const e = src.indexOf("'", j + 1);
+            if (e < 0) { ok = false; break; }
+            delim += src.slice(j + 1, e); quoted = true; j = e + 1; continue;
+          }
+          if (d === '"') {
+            quoted = true; j++;
+            let closed = false;
+            while (j < src.length) {
+              const q = src[j];
+              if (q === '"') { closed = true; j++; break; }
+              if (q === '`' || (q === '$' && /[({[]/.test(src[j + 1] ?? ''))) break;
+              if (q === '\\' && j + 1 < src.length) {
+                const n = src[j + 1];
+                if (n === '\n') { j += 2; continue; }
+                if (n === '"' || n === '\\' || n === '$' || n === '`') { delim += n; j += 2; continue; }
+              }
+              delim += q; j++;
+            }
+            if (!closed) { ok = false; break; }
+            continue;
+          }
+          if (d === '\\') { quoted = true; delim += src[j + 1] ?? ''; j += 2; continue; }
+          delim += d; j++;
         }
+        if (ok && j > dstart && (delim !== '' || quoted)) {
+          pending.push({ strip, delim, quoted });
+          flushWord(); words.push(HEREDOC); i = j; continue;
+        }
+        unclear(i);
       }
       if (shell === 'ps' && c === '@' && (src[i + 1] === "'" || src[i + 1] === '"') && /^[ \t]*\r?\n/.test(src.slice(i + 2, i + 40))) {
         const close = '\n' + src[i + 1] + '@';
@@ -202,13 +350,28 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       }
       // PowerShell argüman kipinde komutun ortasındaki (ifade) değeri argüman olur: genişletilebilir yer
       // tutucu olarak eklenir (güvenlik sözleşmesi reddeder), içi yine komut olarak taranır.
-      if (c === '(' && shell === 'ps' && (words.length || word !== null)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); continue; }
+      // bash süreç ikamesi <(…) / >(…): yönlendirme değil, bir dosya yoluna genişleyen sözcük parçasıdır
+      // (cat <(x), codex exec -o >(cat) -c …, -o 2>(cat): argüman 2/dev/fd/N, >/>(cat): hedef //dev/fd/N).
+      // Genişletilebilir yer tutucu olur (codex argümanında reddedilir), içi komut olarak taranır ve çağrı
+      // bölünmez: ) sonrasındaki sözcükler hâlâ aynı komutun argümanıdır. Sözcükteki tek yönlendirme bu
+      // işaretse (>(, 2>() işaret atılır ve sözcük argüman olur; sözcük zaten bir yönlendirmenin hedefiyse
+      // (>/>() olduğu gibi kalır. Önek kopyalanmadan geri alınır; tarama doğrusal kalır.
+      if (c === '(' && shell === 'bash' && word !== null && tail1 === REDIR && (tail2 === '<' || tail2 === '>')) {
+        if (redirAdds === 1) {
+          // Önek kopyalanmaz (x>(y)>(y)… zincirinde her kesim büyüyen sözcüğü kopyalayıp karesel oluyordu).
+          word = beforeRedir === '' ? null : beforeRedir; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = '';
+        }
+        i++; add('$(…)');
+        if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep();
+        continue;
+      }
+      if (c === '(' && shell === 'ps' && (words.length || word !== null)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep(); continue; }
       // bash extglob (+(…), @(…), !(…), ?(…), *(…)): sözcüğün parçasıdır ve çalışırken dosya adlarına
       // genişler (+(-m|x) → -m x). Genişletilebilir yer tutucu eklenir (codex argümanında reddedilir); içi
       // yine komut olarak taranır. Gruptan sonra sözcük bölünür: ?(x)codex içindeki codex program adı olarak
       // görünür kalsın (yoksa program adı gizlenir ve çağrı denetlenmez).
-      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); flushWord(); continue; }
-      if (c === '(') { i++; flushCmd(); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); continue; }
+      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep(); flushWord(); continue; }
+      if (c === '(') { i++; flushCmd(); if (depth < MAX_DEPTH) list(')', depth + 1, inner() || src[i] === '('); else tooDeep(); continue; }
       // >&, <&, 2>&1, &>log, &>>log: & yönlendirmenin parçasıdır, komut ayırıcı değil (yoksa sonraki
       // sözcükler çağrının dışında kalır: codex exec 2>&1 -m <onaysız> denetlenmezdi).
       // Yalnızca lexer'ın işaretlediği (tırnaksız) < ya da > sonrası: tırnaklı "x>"& yine ayırıcıdır.
@@ -219,7 +382,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // Gerçek yönlendirme: önündeki sözcük yalnızca dosya tanımlayıcısı (2>, &>, *>) değilse ayrı bir
       // argümandır (-o>x: argüman -o, yönlendirme >x).
       if (c === '>' || c === '<') {
-        if (word !== null && !wordRedir && !/^(?:\d+|&|\*)$/.test(word)) flushWord();
+        // bash'te x<(…), -o2>(…), {a}>(…) tek sözcüktür (süreç ikamesi sözcüğün parçası): sözcük bölünmez.
+        if (word !== null && !wordRedir && !(shell === 'bash' && src[i + 1] === '(') && !/^(?:\d+|&|\*)$/.test(word)) flushWord();
         add(REDIR + c); i++; continue;
       }
       if (c === ';' || c === '&' || c === '|' || c === ')') { i++; flushCmd(); continue; }
@@ -255,9 +419,10 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (shell === 'bash' && c === '\\' && /["\\$`\n]/.test(src[i + 1] || '')) { s += src[i + 1]; i += 2; continue; }
       if (shell === 'ps' && c === '`' && i + 1 < src.length) { s += escaped(src[i + 1]); i += 2; continue; }
       if (shell !== 'cmd' && c === '$' && src[i + 1] === '(') {
+        const ar = src[i + 2] === '(';
         i += 2; s += '$(…)';
         // Sınırda dizgiyi burada bitir: kalan metin komut olarak taranır, atlanmaz.
-        if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
+        if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
         continue;
       }
       if (shell === 'bash' && c === '`') {
@@ -274,7 +439,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     while (i < src.length) {
       const c = src[i];
       if (c === '\\') { i += 2; continue; }
-      if (c === '$' && src[i + 1] === '(') { i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1); else tooDeep(); continue; }
+      if (c === '$' && src[i + 1] === '(') { const ar = src[i + 2] === '('; i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1, ar); else tooDeep(); continue; }
       if (c === '`') { i++; if (depth0 < MAX_DEPTH) list('`', depth0 + 1); else tooDeep(); continue; }
       i++;
     }
@@ -307,7 +472,8 @@ const PS_DASH = String.raw`(?:[-–—―]{1,2}|\/)`;
 const SCRIPT_FLAG = {
   // -c, -lc, -ec, -xc … İlk c'den önceki harfler c içermez: tek ayrıştırma yolu kalır, geri izleme
   // doğrusaldır (eski /^-[a-zA-Z]*c[a-zA-Z]*$/ uzun -ccc…=1 sözcüğünde karesel sürüp hook'u zaman aşımına sokuyordu).
-  bash: /^-[abd-zA-Z]*c[a-zA-Z]*$/,
+  // + kümesindeki c de betik bayrağıdır (bash +c '…', +ec, sh +c; bash'te ölçüldü).
+  bash: /^[-+][abd-zA-Z]*c[a-zA-Z]*$/,
   // -c, -com, -Command, -CommandWithArgs, -cwa (kısaltmalar dahil)
   ps: new RegExp(String.raw`^${PS_DASH}(?:c(o(m(m(a(n(d(withargs)?)?)?)?)?)?)?|cwa)$`, 'i'),
   cmd: /^[-/]{1,2}[ck]$/i, // /c, /k, Git Bash'te //c
@@ -318,6 +484,36 @@ const PS_ENCODED = new RegExp(String.raw`^${PS_DASH}e(c|n(c(o(d(e(d(c(o(m(m(a(n(
 // pwsh -File: sonrası betik dosyası ve onun argümanlarıdır, pwsh bayrağı değildir.
 const PS_FILE = new RegExp(String.raw`^${PS_DASH}f(i(le?)?)?$`, 'i');
 const PS_OPTION = new RegExp(`^${PS_DASH}`);
+// İki nokta üst üsteli PowerShell parametre öneki: -Command:"…" değeri önekten sonraki metindir.
+const PS_PARAM_PREFIX = new RegExp(String.raw`^${PS_DASH}[A-Za-z]+:`);
+// Lexer'ın yönlendirmeden ayrı verdiği dosya tanımlayıcı öneki (0<<<x, {ad}>x): argüman mı önek mi ayırt edilemez.
+const FD_PREFIX = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
+// PowerShell ifade çalıştırıcıları: sözcüğün içinde sınırlarıyla (iex("…") → iex$(…), {iex, modül nitelikli
+// Microsoft.PowerShell.Utility\Invoke-Expression, tam tür adı [System.Management.Automation.ScriptBlock]::Create,
+// $ExecutionContext.InvokeCommand.InvokeScript/NewScriptBlock). Fazla eşleşme yalnızca yanlış alarm üretir.
+const PS_RUNNER = /(?:^|[^a-z0-9_-])(?:iex|invoke-expression)(?:$|[^a-z0-9_-])|scriptblock\]::create|\.(?:invokescript|newscriptblock)(?:$|[^a-z0-9_])/i;
+// Üye operatöründen sonra boşluk, satır sonu ya da ters tırnak olabilir ([ScriptBlock]::⏎Create,
+// $ExecutionContext.InvokeCommand. InvokeScript); sözcüklere bölünen bu biçimler ham metinde aranır.
+// Üye adı tırnaklı da yazılabilir ([ScriptBlock]:: 'Create'(…), . "InvokeScript"(…)); PowerShell akıllı tırnakları
+// da tırnak sayar (‘ ’ ‚ ‛ “ ” „).
+const PS_RUNNER_SPACED = /\][\s`]*::[\s`]*['"\u2018-\u201E]?create(?![a-z0-9_])|\.[\s`]*['"\u2018-\u201E]?(?:invokescript|newscriptblock)(?![a-z0-9_])/i;
+// <#…#> blok yorumlarını ve #… satır yorumlarını (CR, LF ya da CRLF'de biter) boşlukla değiştirir ([ScriptBlock]::#x⏎Create). indexOf ve tek
+// geçişli replace ile doğrusal; kapanmayan blok yorum metnin sonuna kadar sürer. Dizgi içindeki # de atılır: bu
+// kopya ham metinle birlikte (ya da) denendiği için yalnızca fazladan eşleşme, yani yanlış alarm üretebilir.
+function stripPsComments(src) {
+  let out = '';
+  for (let i = 0; ;) {
+    const a = src.indexOf('<#', i);
+    if (a < 0) return (out + src.slice(i)).replace(/#[^\r\n]*/g, ' ');
+    out += src.slice(i, a) + ' ';
+    const b = src.indexOf('#>', a + 2);
+    if (b < 0) return out.replace(/#[^\r\n]*/g, ' ');
+    i = b + 2;
+  }
+}
+// PowerShell here-string açılışı (lexer gövdeyi @HERESTRING ile değiştirir; çalıştırıcıya giden gövde ayrıca
+// taranır). Kullanımda her seferinde yeni bir g nesnesi kurulur: iç içe taramalar lastIndex'i paylaşmasın.
+const PS_HERE_OPEN = String.raw`@(['"])[ \t]*\r?\n`;
 // Değer alan powershell.exe bayrakları: -File'ın konumsal argümandan önce olup olmadığına
 // bakarken değerleri (örn. -ExecutionPolicy Bypass) konumsal argüman sayılmasın.
 const PS_VALUE_FLAGS = new Set(['executionpolicy', 'ep', 'ex', 'exec', 'windowstyle', 'w', 'win', 'version', 'v',
@@ -341,7 +537,85 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   visited.keys.add(key);
   visited.chars += src.length;
   if (visited.chars > SCAN_BUDGET) tooComplex();
-  for (const words of lex(src, shell)) {
+  // PowerShell akıllı tırnakları (‘ ’ ‚ ‛ tek, “ ” „ çift) ASCII tırnak gibi okur. Metin yerinde değiştirilmez:
+  // iç içe bash/cmd betiklerinde bu karakterler sıradan harftir. ASCII'ye çevrilmiş kopya ek olarak taranır.
+  if (shell === 'ps' && /[\u2018-\u201E]/.test(src)) {
+    if (depth >= MAX_DEPTH) tooDeep();
+    invocations(src.replace(/[\u2018-\u201B]/g, "'").replace(/[\u201C-\u201E]/g, '"'), 'ps', depth + 1, out, visited);
+  }
+  const lists = lex(src, shell);
+  // PowerShell ifade çalıştırıcıları (iex, Invoke-Expression, [scriptblock]::Create) tek bir dizgiyi komut
+  // olarak çalıştırır; dizgi çoğu zaman başka bir sözcük listesinden gelir ("…" | iex, iex ("…"),
+  // $s = "…"; iex $s) ve lexer o bağı tutmaz. Komutta bir metin aracının argümanı olmayan bir çalıştırıcı
+  // varsa komuttaki boşluk içeren her sözcük ayrıca PowerShell betiği olarak taranır (fazla tarama yalnızca
+  // yanlış alarm üretir). -Command:"…" gibi iki nokta üst üsteli parametre öneki atılır. Lexer here-string
+  // gövdelerini sözcüğe koymadığı için (@HERESTRING) gövdeler ham metinden ayrıca taranır. Üye operatöründen
+  // sonra boşluk ya da yorum taşıyan çalıştırıcı (]:: Create, . InvokeScript) ham metinde aranır; orada metin
+  // aracı ayrımı yapılmaz (yalnızca yanlış alarm üretir). Her sözcük ve gövde
+  // bir kez taranır; ortak bütçe ve derinlik sınırı geçerlidir.
+  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(commandWord(ws, shell))) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
+    || PS_RUNNER_SPACED.test(src) || PS_RUNNER_SPACED.test(stripPsComments(src)))) {
+    if (depth >= MAX_DEPTH) tooDeep();
+    for (const ws of lists) {
+      for (const w of ws) {
+        step();
+        const t = unmark(w).replace(PS_PARAM_PREFIX, '');
+        if (!/\s/.test(t)) continue;
+        invocations(t, 'ps', depth + 1, out, visited);
+      }
+    }
+    const open = new RegExp(PS_HERE_OPEN, 'g');
+    for (let mm; (mm = open.exec(src));) {
+      step();
+      const close = '\n' + mm[1] + '@';
+      const end = src.indexOf(close, open.lastIndex);
+      const body = src.slice(open.lastIndex, end < 0 ? src.length : end);
+      open.lastIndex = end < 0 ? src.length : end + close.length;
+      invocations(body, 'ps', depth + 1, out, visited);
+    }
+  }
+  for (const words of lists) {
+    // Yönlendirme sözcüklerini (ve ayrı yazılmış hedeflerini) atlayıp j'den sonraki ilk argümanın yerini
+    // verir. Kabuk yönlendirmeleri komutun argümanlarına girmez: bash -c > /dev/null '…' içinde betik
+    // '…'dur. Heredoc işareti tek sözcüktür (gövdeyi lexer zaten okudu); <<< işleneni atlanır.
+    // bash betik bayrağından sonra seçenek ayrıştırmayı sürdürür (bash -c -e '…', -c -o pipefail '…', -c -c '…',
+    // -c -- '…'); betik ilk seçenek olmayan sözcüktür. Yol üstündeki her sözcük betik olarak taranır (seçenekler ve
+    // değerleri yalnızca yanlış alarm üretebilir); belirsiz sayı ya da {ad} önekinde (0<<<x) yönlendirmeden sonraki
+    // sözcük de aday olur. Yürüyüşün bittiği indeksi döndürür.
+    // Bir seçenek kümesindeki her o ya da O sırayla bir değer alır (-co pipefail, -oo a b, -oe pipefail).
+    const valueCount = w => (w.match(/[oO]/g) || []).length;
+    // asOption: seçenek olarak işlenen indeksler. Orada başlayacak bir yürüyüş aynı durumla (bekleyen değer yok,
+    // seçenekler açık) aynı yolu izlerdi; ek tarama bu bayrakları yeniden yürümez.
+    const asOption = new Set();
+    const walkScript = (k, nested, depth) => {
+      asOption.add(k);
+      let s = nextArg(k + 1), opts = true, needValue = valueCount(words[k]);
+      while (s < words.length) {
+        step();
+        const w = words[s];
+        invocations(w, nested, depth + 1, out, visited);
+        if (s + 1 < words.length && FD_PREFIX.test(w) && words[s + 1].includes(REDIR)) { s = nextArg(s + 1); continue; }
+        if (needValue > 0) { needValue--; s = nextArg(s + 1); continue; }
+        // Tek başına - seçenekleri -- gibi bitirir; tek başına + boş bir kümedir (bash -c - '…', -c + '…').
+        if (opts && (w === '--' || w === '-')) { opts = false; s = nextArg(s + 1); continue; }
+        if (opts && /^[-+][a-zA-Z]*$/.test(w)) { asOption.add(s); needValue = valueCount(w); s = nextArg(s + 1); continue; }
+        // Tırnaksız bir genişletme ($x, ${x/…}, $(…)) boşa çıkıp sözcükle birlikte kaybolabilir; o zaman betik
+        // sonraki sözcüktür (bash -c $x '…'). Sonraki sözcük de betik olarak taranır (fazla tarama yalnızca
+        // yanlış alarm üretir).
+        if (w.includes('$')) { s = nextArg(s + 1); continue; }
+        break;
+      }
+      return s;
+    };
+    const nextArg = j => {
+      while (j < words.length) {
+        step();
+        const w = words[j];
+        if (!w.includes(REDIR)) break;
+        j += w !== HEREDOC && redirTargetIsNext(w) ? 2 : 1;
+      }
+      return j;
+    };
     // Bulunca tarama biter: sonraki bir ayrıştırma hatası bu engeli kaybettirmesin.
     if (words.some(w => AGY_RE.test(unmark(w)))) { const e = new Error('agy'); e.agy = true; throw e; }
     // Kabuk adı komutun neresinde geçerse geçsin aranır (sudo -u root sh -c, if …; then sh -c,
@@ -351,8 +625,25 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     // İlke: bir betik tarandıktan sonra komutun kalanı atlanmaz (fazla tarama yalnızca yanlış alarm
     // üretir, eksik tarama onaysız modeli geçirir).
     const seen = {};
-    const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(words[0]));
+    let evalScanned = false;
+    let ambScanned = false;
+    const textTool = words.length > 0 && TEXT_TOOLS.has(baseName(commandWord(words, shell)));
     for (let i = 0; i < words.length; i++) {
+      // bash eval argümanlarını boşlukla birleştirip komut olarak çalıştırır (eval "codex …", builtin eval,
+      // command eval, then eval …). Yalnızca tam "eval" sözcüğü sayılır (claude/models/eval gibi yollar
+      // değil); metin aracının argümanı sayılmaz. Birleştirilmiş metin ek olarak taranır: lexer'ın bash'ten
+      // farklı okuduğu bir yer (ör. $'…') birleşik metinde sonraki çağrıyı gizleyebilir, bu yüzden listenin
+      // kalanı da her zamanki gibi taranır (find -name eval -exec codex …). Liste başına yalnızca ilk eval
+      // birleştirilir: sonrakiler zaten onun metnindedir; böylece tarama doğrusal kalır.
+      if (shell === 'bash' && !textTool && !evalScanned && words[i] === 'eval') {
+        evalScanned = true;
+        const parts = [];
+        for (let j = nextArg(i + 1); j < words.length; j = nextArg(j + 1)) parts.push(unmark(words[j]));
+        if (parts[0] === '--') parts.shift();
+        if (depth >= MAX_DEPTH) tooDeep();
+        invocations(parts.join(' '), 'bash', depth + 1, out, visited);
+        continue;
+      }
       const name = baseName(words[i]);
       const nested = textTool || !Object.prototype.hasOwnProperty.call(NESTED_SHELLS, name) ? undefined : NESTED_SHELLS[name];
       if (nested) {
@@ -377,16 +668,68 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         // değildir). bash'in değer alan seçeneklerinin değeri atlanır (-o pipefail, --rcfile x).
         // cmd ise /c ya da /k'yı öndeki sözcüklerden bağımsız kabul eder; orada sınır yok.
         let k = -1;
+        // Lexer'ın ayırt edemediği sayı ya da {ad} öneki (0<<<x ile 0 <<<x) seçenek bölgesinde görüldüyse
+        // hangi okumanın doğru olduğu bilinmez; aşağıda listedeki her betik bayrağından sonraki sözcük de taranır.
+        let ambiguous = false;
         for (let j = i + 1; j < words.length; j++) {
           step();
           const w = words[j];
           // Yönlendirmeler seçenek ayrıştırmasını bitirmez (bash 2>/dev/null -c "…").
           if (w === HEREDOC) continue;
           if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
-          if (SCRIPT_FLAG[nested].test(w)) { k = j; break; }
+          if (SCRIPT_FLAG[nested].test(w)) {
+            k = j;
+            // bash tek tireli uzun seçenekleri de kabul eder (-norc, -restricted) ve bunlar da bu biçime uyar;
+            // küme mi uzun seçenek mi ayırt edilmediği için asıl -c sonra gelebilir (-norc --rcfile f -c '…',
+            // -restricted --rcfile f -c '…'). Her zaman belirsiz sayılır: listedeki her betik bayrağı taranır.
+            if (nested === 'bash') ambiguous = true;
+            break;
+          }
+          // Tırnaksız bir genişletme ($x, ${x/…}, $(…)) boşa çıkıp kaybolabilir (bash $x -c '…'): arama sürer.
+          if (w.includes('$')) continue;
           if (nested === 'bash') {
-            if (/^[-+][a-zA-Z]*[oO]$/.test(w) || w === '--rcfile' || w === '--init-file') { j++; continue; }
+            // bash 0<<<x -c '…': önek yönlendirmenin parçası sayılıp geçilir (öteki okumada 0 betik dosyasıdır).
+            if (j + 1 < words.length && FD_PREFIX.test(w) && words[j + 1].includes(REDIR)) {
+              ambiguous = true; j = nextArg(j + 1) - 1; continue;
+            }
+            const values = /^--?(?:rcfile|init-file)$/.test(w) ? 1 : /^[-+][a-zA-Z]+$/.test(w) ? valueCount(w) : 0;
+            if (values > 0) {
+              // Değer konumundaki sayı ya da {ad} yönlendirmenin öneki olabilir (-o 0<<<x pipefail: değer
+              // pipefail) ya da değerin kendisi (--rcfile 0 <<<x -o pipefail: değer 0). Önekten sonraki
+              // argüman bir seçenekse değer önektir, değilse o argümandır; öteki okuma aşağıdaki ek
+              // taramayla kapsanır.
+              // Kümedeki her o/O için bir değer atlanır (-oo pipefail errexit -c …). bash tek tireli uzun seçenekleri
+              // de kabul eder (-login, -noprofile, -posix: değer almaz); bir küme mi uzun seçenek mi ayırt
+              // edilmediği için atlanan bir değerden sonra her iki okuma da kapsansın: liste belirsiz sayılır ve
+              // aşağıda her betik bayrağından sonraki sözcük ayrıca taranır (yalnızca yanlış alarm üretir).
+              ambiguous = true;
+              for (let n = 0; n < values && j < words.length; n++) {
+                j = nextArg(j + 1);
+                while (j + 1 < words.length && FD_PREFIX.test(words[j]) && words[j + 1].includes(REDIR)) {
+                  ambiguous = true;
+                  const v = nextArg(j + 1);
+                  if (v >= words.length || /^[-+]/.test(words[v])) break;
+                  j = v;
+                }
+              }
+              continue;
+            }
             if (!/^[-+]/.test(w)) break;
+          }
+        }
+        // Belirsiz önekte her iki okuma da kapsansın: listedeki her betik bayrağından (ve --'den, art arda
+        // öneklerden) sonraki sözcük betik olarak taranır. Liste başına bir kez: sonraki kabuklar zaten bu
+        // taramanın içindedir; böylece doğrusal kalır. Fazla tarama yalnızca yanlış alarm üretir.
+        // Yönlendirme hedefleri bayrak sayılmaz (> -c: iki okumada da hedeftir). Bir yürüyüşün seçenek olarak
+        // işlediği bayrak yeniden yürünmez (asOption); değer olarak yutulan ya da -- sonrasında görülen bayrak
+        // kendi yürüyüşünü alır (-norc -co pipefail '…', -norc --rcfile -- -c '…'). Adım bütçesi sınır koyar.
+        if (ambiguous && !ambScanned) {
+          ambScanned = true;
+          if (depth >= MAX_DEPTH) tooDeep();
+          for (let j = nextArg(i + 1); j < words.length; j = nextArg(j + 1)) {
+            step();
+            if (asOption.has(j) || !SCRIPT_FLAG.bash.test(words[j])) continue;
+            walkScript(j, 'bash', depth);
           }
         }
         // Betik bulunamadıysa sonraki aynı türden kabuk da işlensin (find … -exec sh ./a.sh +
@@ -396,9 +739,11 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           // bash: betik -c'den sonraki ilk sözcüktür ("-c --" ise ondan sonraki). Kalan sözcükler
           // $0, $1 … olur ama taranmaya devam edilir: "find … -exec sh -c : \; -exec codex …" ve
           // sh -c 'exec "$@"' _ codex … gibi biçimler orada gerçek çağrı taşır.
-          const s = words[k + 1] === '--' ? k + 2 : k + 1;
+          // Betik bayrağından (ve --'den) sonraki yönlendirmeler betik değildir (bash -c > /dev/null '…').
+          // Lexer sayıyı ya da {ad}'ı yönlendirmeden ayrı sözcük verir: bash -c 0<<<x '…' içinde betik '…',
+          // bash -c 0 <<<x '…' içinde 0'dır; ayırt edilemediği için ikisi de taranır (walkScript).
           if (depth >= MAX_DEPTH) tooDeep();
-          invocations(words[s] ?? '', nested, depth + 1, out, visited);
+          const s = walkScript(k, nested, depth);
           seen.bash = false; // sonraki "sh -c" de işlensin; i her seferinde ileri gittiği için doğrusal
           i = s - 1; // betik sözcüğü de dış taramada komut adı olarak denensin (yalnızca yanlış alarm üretir)
           continue;
@@ -852,10 +1197,12 @@ function check(input, registry) {
     const tp = securityTemplateProblem(registry, ti.command, null, tool);
     if (tp) return [tp];
     let invs;
+    heredocWork = 0;
     try {
       invs = invocations(ti.command, tool === 'Bash' ? 'bash' : 'ps');
     } catch (e) {
       if (e && e.tooComplex) return ['the command is too large or too deeply nested to check in time; split or flatten it'];
+      if (e && e.heredocUnclear) return ['a bash heredoc in this command cannot be read reliably (unusual delimiter, no terminator line, or << inside ${ }, $[ ] or (( ))) and codex, claude or agy text follows it; use a plain delimiter such as <<\'EOF\' with a matching terminator line'];
       if (e && e.agy) return [AGY_MSG];
       if (!e || !e.tooDeep) throw e;
       return [`the command nests $( ), backticks, parentheses or shell scripts more than ${MAX_DEPTH} levels deep and cannot be checked; flatten it`];

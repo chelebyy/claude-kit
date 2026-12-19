@@ -1126,3 +1126,277 @@ test('advisor rolündeki model yalnızca salt okunur danışmada kullanılır', 
   ];
   for (const input of bad) assert.match(check(input, reg).join(' '), /advisor role/, JSON.stringify(input).slice(0, 120));
 });
+
+// README "Bilinen açık boşluklar", 2026-12-19'da kapatıldı: iç içe kabukta betik bayrağından (ve değer alan
+// seçenekten) sonraki yönlendirme betik sanılıyordu.
+test('iç içe kabukta betik bayrağından sonraki yönlendirme betik sayılmaz', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash -c > /dev/null ${S}`, `sh -c 2>&1 ${S}`, `bash -c >log -- 2>&1 ${S}`, `bash -c <<< input ${S}`,
+    `bash -c <<'EOF' ${S}\ndata\nEOF`, `bash -o > /dev/null pipefail -c ${S}`, `bash --rcfile > x f -c ${S}`,
+    `bash -c 2>x ${S}`,
+    // Önündeki sayı ya da {ad} yönlendirmenin parçası mı (0<<<x) ayrı argüman mı (0 <<<x) ayırt edilemez:
+    // ikisi de taranır.
+    `bash -c 0<<<x ${S}`, `bash -c 0 <<<x ${S}`, `bash -c {fd}>x ${S}`,
+  ]) denied(bash(c), /unapproved/);
+  // Here-string işleneni betiğin standart girdisidir, betik değil.
+  allowed(bash(`bash -c <<< ${S} 'echo ok'`));
+  allowed(bash("bash -c > /dev/null 'echo ok'"));
+  allowed(bash("bash -c > /dev/null 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'"));
+});
+
+// README "Bilinen açık boşluklar", 2026-12-19'da kapatıldı: düz yazılmış betik çalıştırıcıları.
+test('bash eval betiği denetlenir', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `eval "${U}"`, `builtin eval "${U}"`, `command eval "${U}"`, `\\eval '${U}'`, `eval -- "${U}"`,
+    `eval 2>/dev/null "${U}"`, 'command eval "codex exec" "-m gpt-0-unapproved -"', `if true; then eval "${U}"; fi`,
+    `! eval "${U}"`, `time eval "${U}"`, `eval "eval '${U}'"`, "eval 'claude -p --model gpt-0-unapproved hi'",
+  ]) denied(bash(c), /unapproved/);
+  allowed(bash('eval "printf marker"'));
+  allowed(bash("eval 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'"));
+  // Yalnızca tam "eval" sözcüğü: bu depodaki eval klasörü ve metin araçlarının argümanı çalıştırıcı değildir.
+  allowed(bash(`git add claude/models/eval && git commit -m "${U}"`));
+  allowed(bash(`echo eval "${U}"`));
+  allowed(bash(`grep -rn eval "${U}" claude/`));
+});
+
+test('PowerShell ifade çalıştırıcılarındaki dizgiler denetlenir', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `iex "${U}"`, `iEx '${U}'`, `Invoke-Expression "${U}"`, `Invoke-Expression -Command "${U}"`,
+    `Invoke-Expression -Command:"${U}"`, `"${U}" | iex`, `Write-Output "${U}" | Invoke-Expression`,
+    `iex ("${U}")`, `$s = "${U}"; iex $s`, `[scriptblock]::Create("${U}").Invoke()`,
+    `iex "claude -p --model gpt-0-unapproved hi"`,
+  ]) denied(ps(c), /unapproved/);
+  allowed(ps('Invoke-Expression -Command:"Write-Output marker"'));
+  allowed(ps("iex 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -'"));
+  // Çalıştırıcı yoksa ya da yalnızca bir metin aracının argümanıysa dizgi komut sayılmaz.
+  allowed(ps(`Write-Output "${U}"`));
+  allowed(ps(`Write-Output iex '${U}'`));
+});
+
+// 2026-12-19 inceleme bulguları (Codex genel ve güvenlik, Claude güvenlik, otomatik inceleme).
+test('eval betiği ek olarak taranır; listenin kalanı yine taranır (gerileme yok)', () => {
+  denied(bash(`find . -name eval -o -name "'" -exec codex exec -m gpt-0-unapproved - \\;`), /unapproved/);
+  denied(bash(`eval "echo \\$'a\\\\'b' ;" codex exec -m gpt-0-unapproved -`), /unapproved/);
+  // Lexer'ın ayırt edemediği önek (0<<<x) eval'den sonra da opaque kalır.
+  denied(bash('eval codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default - 0<<<x'), /cannot be told apart/);
+});
+
+test('ardışık belirsiz önekler, önekten sonraki -- ve seçenek değerindeki önek', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash -c 0<<<x 1<<<y ${S}`, `bash -c {a}<<<x {b}<<<y ${S}`, `bash -c 0<<<x 1<<<y 2<<<z ${S}`, `bash -c 0<<<x -- ${S}`,
+    `bash -c {a}<<<x -- ${S}`, `bash -c 0<<A 3<<B ${S}\na\nA\nb\nB`, `bash -o 0<<<x pipefail -c ${S}`,
+    `bash --rcfile {a}<<<x f -c ${S}`, `bash -o 0 <<<x -c ${S}`, `bash -o 0<<<x 1<<<y pipefail -c ${S}`,
+  ]) denied(bash(c), /unapproved/);
+});
+
+test('ifade çalıştırıcılarının nitelikli ve bitişik yazımları, here-string gövdeleri', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `iex("${U}")`, `Invoke-Expression("${U}")`, `Microsoft.PowerShell.Utility\\Invoke-Expression "${U}"`,
+    `[System.Management.Automation.ScriptBlock]::Create("${U}").Invoke()`, `[ScriptBlock]::Create('${U}').Invoke()`,
+    `$ExecutionContext.InvokeCommand.InvokeScript("${U}")`, `$ExecutionContext.InvokeCommand.NewScriptBlock("${U}").Invoke()`,
+    `'${U}' | %{iex $_}`, `if ($true) {iex '${U}'}`,
+    `iex @'\n${U}\n'@`, `@"\n${U}\n"@ | iex`, `$s = @"\n${U}\n"@\nInvoke-Expression $s`,
+  ]) denied(ps(c), /unapproved/);
+  // Çalıştırıcı yoksa here-string gövdesi düz metindir.
+  allowed(ps(`Write-Output @'\n${U}\n'@`));
+  allowed(ps(`$body = @"\n${U}\n"@\nSet-Content x.txt $body`));
+});
+
+test('bash süreç ikamesi argümandır: içi taranır, çağrıyı bölmez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  denied(bash(`bash -c > >(cat) "${U}"`), /unapproved/);
+  denied(bash(`eval > >(cat) "${U}"`), /unapproved/);
+  denied(bash(`cat <(${U})`), /unapproved/);
+  // README örneği: ) sonrasındaki seçenekler de aynı çağrının argümanıdır (katman fast).
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -o >(cat) -c service_tier=fast -'));
+  allowed(bash('diff <(sort a) <(sort b)'));
+});
+
+// 2026-12-19 düzeltme turu 2 bulguları.
+test('seçenek değerindeki önek bir sonraki seçeneği yutmaz; bayrak aranırken gelen önek de taranır', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash --rcfile 0 <<<x -o pipefail -c ${S}`, `bash --rcfile 0 >x -o pipefail -c ${S}`, `bash --init-file {a} <<<x -o pipefail -c ${S}`,
+    `bash --rcfile 0 <<<x --init-file f -c ${S}`, `sh --init-file 3 <<EOF -o errexit -c ${S}\nbody\nEOF`, `bash -O 0 <<<x -o pipefail -c ${S}`,
+    // Önek betik bayrağı aranırken gelirse (bash 0<<<x -c …) yönlendirme okuması da denenir.
+    `bash 0<<<x -c ${S}`, `sh 0<<<x -c ${S}`, `bash -e 0<<<x -c ${S}`, `bash {a}>x -c ${S}`,
+  ]) denied(bash(c), /unapproved/);
+});
+
+test('önekli ya da sözcük içindeki süreç ikamesi çağrıyı bölmez', () => {
+  const ok = 'codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default';
+  for (const c of [
+    `${ok} -o 2>(cat) -c model=gpt-0-unapproved -`, `${ok} >/>(cat) -c model=gpt-0-unapproved -`, `${ok} 2>/>(cat) -c model=gpt-0-unapproved -`,
+  ]) denied(bash(c), /unapproved/);
+  // bash'te ölçüldü: 2>(…) bir argümandır (2/dev/fd/N), >/>(…) hedefi //dev/fd/N olan bir yönlendirmedir;
+  // >>( ve &>( sözdizimi hatasıdır. Önceki biçimler bozulmaz.
+  allowed(bash('diff <(sort a) 2>(cat) <(sort b)'));
+  denied(bash('cat 2>(codex exec -m gpt-0-unapproved -)'), /unapproved/);
+});
+
+test('PowerShell üye erişiminde boşluk, satır sonu ve yorum çalıştırıcıyı gizlemez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `[System.Management.Automation.ScriptBlock]::\nCreate("${U}").Invoke()`, `[ScriptBlock]:: Create("${U}").Invoke()`,
+    `[ScriptBlock] ::Create("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.\nInvokeScript("${U}")`,
+    `$ExecutionContext.InvokeCommand. InvokeScript("${U}")`, `$ExecutionContext.InvokeCommand. NewScriptBlock("${U}").Invoke()`,
+    `[ScriptBlock]::<#c#>Create("${U}").Invoke()`,
+  ]) denied(ps(c), /unapproved/);
+});
+
+// 2026-12-19 tur sınırı sonrası birlikte düzeltilen bulgular (bash'te ölçüldü).
+test('bash betik bayrağından sonra seçenekleri ayrıştırır; betik ilk seçenek olmayan sözcüktür', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [
+    `bash -c -e ${S}`, `bash -c -o pipefail ${S}`, `sh -c +e ${S}`, `bash -c -O extglob ${S}`, `bash -c -c ${S}`,
+    `bash -c -ec -- ${S}`, `bash -c -e -- ${S}`, `bash -c >x -c ${S}`, `bash -c -o 0<<<x pipefail ${S}`,
+    // Kümedeki her o/O bir değer alır (bash'te ölçüldü).
+    `bash -co pipefail ${S}`, `bash -oc pipefail ${S}`, `bash -cO extglob ${S}`, `bash -c -oo pipefail errexit ${S}`,
+    `bash -c -oO pipefail extglob ${S}`, `bash -oo pipefail errexit -c ${S}`, `bash -oe pipefail -c ${S}`,
+    // Tek tireli uzun seçenekler değer almaz; içlerindeki o harfi -c'yi yutmamalı.
+    `bash -login -c ${S}`, `bash -noprofile -c ${S}`, `bash -posix -c ${S}`, `bash -norc -login -c ${S}`, `bash -norc --rcfile f -c ${S}`, `bash -restricted --rcfile f -c ${S}`, `bash -restricted --rcfile -- -c ${S}`,
+    // Tek başına - seçenekleri bitirir, + boş kümedir (bash, sh, zsh'te ölçüldü).
+    `bash -c - ${S}`, `bash -c + ${S}`, `bash -ce - ${S}`, `bash -c -e - ${S}`, `bash -c -o pipefail - ${S}`, `bash -c + -- ${S}`, `sh -c - ${S}`,
+    // + kümesindeki c ve tek tireli -init-file / -rcfile (bash'te ölçüldü).
+    `bash +c ${S}`, `bash +ec ${S}`, `bash -e +c ${S}`, `sh +c ${S}`, `bash -init-file /dev/null -c ${S}`,
+    `bash -norc -init-file f -c ${S}`, `bash -rcfile f -c ${S}`,
+  ]) denied(bash(c), /unapproved/);
+  allowed(bash("bash -c -e 'echo ok'"));
+});
+
+test('harfli sözcüğe bitişik süreç ikamesi sözcüğü bölmez', () => {
+  const S = "'codex exec -m gpt-0-unapproved -'";
+  for (const c of [`bash --rcfile x<(true) -c ${S}`, `bash --init-file a<(:) -c ${S}`, `bash --rcfile {a}<(:) -c ${S}`]) denied(bash(c), /unapproved/);
+  denied(bash('codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier=default -o2>(cat) -c model=gpt-0-unapproved -'), /unapproved/);
+});
+
+test('PowerShell üye operatöründen sonraki satır yorumu çalıştırıcıyı gizlemez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `[ScriptBlock]::#c\nCreate("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.#c\nInvokeScript("${U}")`,
+    `$ExecutionContext.InvokeCommand.#c\r\nNewScriptBlock("${U}").Invoke()`, `[ScriptBlock]::<#a#>#b\nCreate("${U}").Invoke()`,
+    // PowerShell tek başına CR'yi de satır sonu sayar.
+    `[ScriptBlock]::#c\rCreate("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.#c\rInvokeScript("${U}")`,
+    `$ExecutionContext.InvokeCommand.#c\rNewScriptBlock("${U}").Invoke()`,
+  ]) denied(ps(c), /unapproved/);
+});
+
+test('baştaki yönlendirmenin hedefi komut adı sayılmaz; tırnaklı üye adı çalıştırıcıyı gizlemez', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [`>/tmp/cat eval "${U}"`, `>/tmp/x/cat sh -c "${U}"`, `2>/dev/null >/tmp/cat bash -c "${U}"`]) denied(bash(c), /unapproved/);
+  allowed(bash(`>/tmp/x echo "${U}"`));
+  for (const c of [
+    `[ScriptBlock]:: 'Create'("${U}").Invoke()`, `$ExecutionContext.InvokeCommand. 'InvokeScript'("${U}")`,
+    `[ScriptBlock]::#c\n'Create'(@'\n${U}\n'@).Invoke()`, `$ExecutionContext.InvokeCommand. "NewScriptBlock"("${U}").Invoke()`,
+    `[ScriptBlock]:: \u2018Create\u2019("${U}").Invoke()`, `$ExecutionContext.InvokeCommand. \u201CNewScriptBlock\u201D("${U}").Invoke()`,
+    `[ScriptBlock]::\u201ECreate\u201D("${U}").Invoke()`, `$ExecutionContext.InvokeCommand.\u201BInvokeScript\u2019("${U}")`,
+  ]) denied(ps(c), /unapproved/);
+});
+
+test('PowerShell akıllı tırnakları ASCII tırnak gibi okunur', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    `iex \u201C${U}\u201D`, `iex \u2018${U}\u2019`, `powershell -Command \u201C${U}\u201D`, `& \u2018codex\u2019 exec -m gpt-0-unapproved -`,
+    `iex @\u201C\n${U}\n\u201D@`, `\u201E${U}\u201D | iex`,
+  ]) denied(ps(c), /unapproved/);
+  allowed(ps(`Write-Output \u201C${U}\u201D`));
+});
+
+test('heredoc ayırıcısı bash gibi tam sözcüktür; baştaki heredoc ve atama komut adı sayılmaz', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  for (const c of [
+    // bash'te ölçüldü: gövde x/cat (EOFx, xcat) satırında biter, sonraki satır çalışır.
+    `cat <<x/cat\nx/cat\n${U}`, `cat <<EOF"x"\nEOFx\n${U}`, `cat <<x\\cat\nxcat\n${U}`, `cat <<x.y/z\nx.y/z\n${U}`,
+    `<<x/cat eval "${U}"`, `<<x"cat" eval "${U}"`, `<< x/cat bash -c "${U}"`, `<<-x'/cat' sh -c "${U}"`,
+    // bash'te ölçüldü: çift tırnak içindeki \" kaçıştır; ters bölü + satır sonu silinir; iç içe alt simge atamadır.
+    `cat <<"x\\"/cat"\nx"/cat\n${U}`, `cat <<EO\\\nF\nEOF\n${U}`, `cat <<"EO\\\nF"\nEOF\n${U}`, `a[b[0]]=/cat eval "${U}"`,
+    `>x a[b[0]]=/cat sh -c "${U}"`,
+    `a=/cat eval "${U}"`, `a=/cat sh -c "${U}"`, `>/dev/null a=/cat eval "${U}"`, `2>&1 a=/cat sh -c "${U}"`, `<<<x a=/cat eval "${U}"`,
+  ]) denied(bash(c), /unapproved/);
+  allowed(bash(`cat <<'EOF'\n${U}\nEOF`));
+  // Atamaya benzeyen baştaki sözcük tırnaklı bir komut adı da olabilir; komut metin aracı sayılmaz (eval taranır).
+  allowed(bash(`a=1 cat "${U}"`));
+  denied(bash(`"a=/x/sh" cat eval "${U}"`), /unapproved/);
+});
+
+test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak iç içe kabukta harftir', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  const D = /unapproved|cannot be read/;
+  for (const c of [
+    // bash'te ölçüldü: son satır çalışır (<< burada heredoc değildir ya da ayırıcı farklı okunur).
+    `x=a; echo \${x/<</y}\n${U}`, `x=a; echo \${x:-<<}\n${U}`, `echo $[2<<1]\n${U}`,
+    `cat <<$'a'\na\n${U}`, `cat <<$"a"\na\n${U}`, `cat <<a$'x'\nax\n${U}\na$x`, `x=\`cat <<a\`\n${U}`,
+    `cat <<x\rfoo\nx\rfoo\n${U}`, `cat <<"a\\"b"\na"b\n${U}`, `cat << a\\\nb\nab\n${U}`,
+    // ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırmadır; \r bash'te ayırıcının ve satırın parçasıdır.
+    `x=a; echo \${x/<<y z}\n${U}\ny`, `x=a; echo \${x/a; <<y}\n${U}\ny`, `echo $((1<<x))\n${U}\nx`, `((y=1<<x))\n${U}\nx`,
+    `echo "$((1<<x))"\n${U}\nx`, `echo $[1<<x]\n${U}\nx`, `cat <<x\r\nx\r\n${U}\nx\r\r`, `cat <<x\na\\\r\nx\n${U}`,
+    // Gövdeyi komut gibi okumak güvenli değildir: gövdedeki kesme işareti tırnak açar.
+    `cat <<1\nit's\n1\n${U}`, `cat <<-1\nit's\n1\n${U}`, `cat <</x\nit's\n/x\n${U}`, `cat <<a <<1\na\nit's\n1\n${U}`,
+    `cat <<x\nx\r\nit's\nx\n${U}`, `echo \\\${ ; cat <<E\nit's\nE\n${U}`, `cat <<$'\\x61'\nit's\na\n${U}`,
+    `cat <<a$(x)\nit's\na$(x)\n${U}`, `cat <<"a$(echo ")")"\nit's\na$(echo ")")\n${U}`,
+    // bash'te ölçüldü: ${ } içinde kaçışlı } ve ] kapatmaz, << heredoc değildir; extglob ayırıcısı @(x) bütündür.
+    `x=a; echo \${x/\\}/<<#}\n${U}\n#}`, `x=a; echo \${x/]/<<#}\n${U}\n#}`, `x=a; echo \${x/\\]/<<#}\n${U}\n#}`,
+    `shopt -s extglob\ncat <<@(x)\nhi\n@(x)\n${U}\n@`, `shopt -s extglob\ncat <<*(x)\nhi\n*(x)\n${U}\n*`,
+    `shopt -s extglob\ncat <<!(x)\nhi\n!(x)\n${U}\n!`, `shopt -s extglob\ncat <<a@(x)\nhi\na@(x)\n${U}\na`,
+    // bash'te ölçüldü: ${ } içindeki ( alt kabuk açmaz; iç içe liste açık genişletmeyi bilmeden << okumamalı.
+    `x=a; echo \${x/(/<<#}\n${U}\n#}`, `x=a; echo \${x/a@(/<<#}\n${U}\n#}`, `x=a; echo \${x/((/<<#}\n${U}\n#}`,
+    // bash'te ölçüldü: $[ … ] içinde dizi alt simgesinin ] karakteri genişletmeyi kapatmaz.
+    `a=(1); echo $[a[0] << 1]\n${U}\n1]`, `a=(1); echo $[a[a[0]] << 1]\n${U}\n1]`,
+    // bash'te ölçüldü: aynı satırda kapanan listedeki heredoc'un gövdesi sonraki satırdadır.
+    `(cat <<EOF)\nit's\nEOF\n${U}`, `(cat <<'EOF')\nit's\nEOF\n${U}`, `cat <(cat <<EOF)\nit's\nEOF\n${U}`, `echo $(cat <<EOF)\nit's\nEOF\n${U}`,
+    // bash'te ölçüldü: $( … ) içindeki ${ … }'de ) listeyi kapatmaz.
+    `echo $(echo \${x/)/<<EOF}\n${U}\nEOF}\n)`, `cat <(echo \${x/)/<<EOF}\n${U}\nEOF}\n)`, `(echo \${x/)/<<EOF}\n${U}\nEOF}\n)`,
+    `echo "$(echo \${x/)/<<EOF}\n${U}\nEOF}\n)"`,
+  ]) denied(bash(c), D);
+  // bash'te ölçüldü: ayrı sözcüklerdeki $ ve { genişletme açmaz; ) alt kabuğu kapatır, heredoc gerçektir.
+  allowed(bash(`x=$(true $ {) <<'EOF'\n${U}\nEOF`));
+  // bash'te ölçüldü: boşa çıkan tırnaksız genişletme kaybolur, betik sonraki sözcüktür.
+  for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), D);
+  // Gövde düz metindir: ayırıcı güvenle okunur ve bitiş satırı bash'inkiyle aynıdır.
+  for (const c of [`cat <<'EOF'\n${U}\nEOF`, `echo '\${' <<'EOF'\n${U}\nEOF`, `echo $((1+2)) <<'EOF'\n${U}\nEOF`, `cat <<1\n${U}\n1`, `cat <<$x\n${U}\n$x`, `cat <<'EOF'\r\n${U}\r\nEOF\r`,
+    `echo \\\${x <<'EOF'\n${U}\nEOF`, `x=a; echo \${x/\\}/y} <<'EOF'\n${U}\nEOF`,
+    `x=a; echo \${x}; (cat <<'E'\n${U}\nE\n)`]) allowed(bash(c));
+  // Kapanmayan heredoc her satırda yeniden aranınca karesel olmaz: bütçe denetim başınadır (iç içe gövdeler dahil).
+  for (const many of [('cat <<a\n' + 'y\n'.repeat(50)).repeat(20000) + U, U + '\n' + ('cat <<E\n$(\n' + '<<a\n'.repeat(1950) + ')\nE\n').repeat(70)]) {
+    const t0 = Date.now();
+    denied(bash(many), /unapproved|too large|cannot be read/);
+    assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+  }
+  for (const c of [`bash -c 'echo \u201Ca; ${U}; echo \u201D'`, `cmd /c 'echo \u201C & ${U} & echo \u201D'`]) denied(ps(c), /unapproved/);
+});
+
+test('süreç ikamesi zinciri doğrusal taranır', () => {
+  const c = 'cat x' + '>(y)'.repeat(40000) + '; codex exec -m gpt-0-unapproved -';
+  const t0 = Date.now();
+  denied(bash(c), /unapproved/);
+  // Her kesimde sözcüğü kopyalayan sürümde ~1,6 s; doğrusalda onlarca ms.
+  assert.ok(Date.now() - t0 < 800, `${Date.now() - t0} ms`);
+});
+
+test('belirsiz önekli listede betik bayrağı taraması doğrusaldır', () => {
+  const big = 'codex exec -m gpt-0-unapproved - ; bash 0<<<x -c :' + (' ' + '9'.repeat(300) + ' > -c').repeat(4400);
+  const t0 = Date.now();
+  denied(bash(big));
+  // Karesel sürümde bu girdi ~2,3 s sürüyordu (her bayrakta önek zinciri yeniden yürünüyordu); doğrusalda ~0,1 s.
+  assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+});
+
+test('çok sayıda eval ya da iex taramayı zaman aşımına sokmaz', () => {
+  let t0 = Date.now();
+  check(bash('eval '.repeat(50000) + 'true'), registry);
+  assert.ok(Date.now() - t0 < 3000, `eval x50000 ${Date.now() - t0} ms sürdü`);
+  t0 = Date.now();
+  check(bash('eval ' + Array.from({ length: 20000 }, (_, i) => `"a b${i}"`).join(' ')), registry);
+  assert.ok(Date.now() - t0 < 3000, `eval 20000 argüman ${Date.now() - t0} ms sürdü`);
+  t0 = Date.now();
+  check(ps('iex ' + Array.from({ length: 20000 }, (_, i) => `"a b${i}"`).join(' ')), registry);
+  assert.ok(Date.now() - t0 < 3000, `iex 20000 dizgi ${Date.now() - t0} ms sürdü`);
+  t0 = Date.now();
+  check(ps(Array.from({ length: 5000 }, (_, i) => `"a b${i}" | iex`).join('; ')), registry);
+  assert.ok(Date.now() - t0 < 3000, `5000 boru ${Date.now() - t0} ms sürdü`);
+});
