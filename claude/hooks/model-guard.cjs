@@ -110,7 +110,16 @@ function lex(src, shell) {
   const out = [];
   rawSeen = new Set();
   const all = [...lexOnce(src, shell, true), ...lexOnce(src, shell, false)];
-  if (shell === 'bash') all.push(...lexOnceRaw(src, shell, true), ...lexOnceRaw(src, shell, false));
+  // Tek tek eklenir: push(...x) argüman sınırını aşıp RangeError atardı (hook o zaman engellemez). Ek taramadaki
+  // beklenmeyen bir hata da engeldir: üst işleyici onu "denetim yapılamadı" diye geçirirdi.
+  if (shell === 'bash') {
+    try {
+      for (const c of [true, false]) for (const words of lexOnceRaw(src, shell, c)) all.push(words);
+    } catch (e) {
+      if (e && (e.tooDeep || e.tooComplex || e.heredocUnclear)) throw e;
+      tooComplex();
+    }
+  }
   for (const words of all) {
     const key = JSON.stringify(words);
     if (!seen.has(key)) { seen.add(key); out.push(words); }
@@ -536,7 +545,9 @@ function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
         for (const w of lexOnceRaw(src.slice(start, bodyEnd), shell, comments, depth, true)) out.push(w);
       }
       i = after;
-      if (csubEnd) break;
+      // EOF) satırı $( … ) listesini de kapatır; aynı satırda bekleyen öteki heredoc'ları bash sonraki satırdan
+      // okur, bu tarama okuyamaz: komut adı gizli olabileceği için ad denetimi yetmez, engellenir.
+      if (csubEnd) { if (h !== pending[pending.length - 1]) heredocUnclear(); break; }
     }
     pending.length = 0;
   }

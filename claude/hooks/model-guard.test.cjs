@@ -1411,8 +1411,10 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
     // İki okuma birlikte: alt kabukta erken okunan dış heredoc (ham okuma) ve !( içindeki ya da $${ sonrasındaki
     // heredoc (ana okuma).
     `cat <<EOF; (\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n)\n'\nEOF`, `cat <<EOF; !(\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n)`,
+    // EOF) satırı bir heredoc'u bitirirken aynı satırda başka heredoc bekliyorsa engellenir.
+    `x=$(cat <<A <<'B'\nA)\n'\nB\ncmd /c co^dex exec -m gpt-0-unapproved -`, `cat <(cat <<A <<'B'\nA)\n'\nB\npwsh -enc ZQBjAGgAbwA=`,
     `echo start\n!(cat <<EOF\nit's\nEOF\npwsh -enc ZQBjAGgAbwA=\n)`, `cat <<EOF $\$\{\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n: "'"`,
-  ]) denied(bash(c), /EncodedCommand|unapproved/);
+  ]) denied(bash(c), /EncodedCommand|unapproved|cannot be read/);
   for (const c of [
     `git commit -m "$(cat <<'EOF'\n${U}\nEOF\n)"`, `gh pr create --body "$(cat <<'EOF'\nnotes ${U}\nit's\nEOF\n)"`, `x=$(cat <<'EOF'\n${U}\nEOF\n); echo "$x"`,
     `echo \`date\` <<'EOF'\n${U}\nEOF`, `cat <<'EOF'; (true)\n${U}\nEOF`,
@@ -1426,7 +1428,8 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
   const esc = t => t.replace(/[\\`$]/g, x => '\\' + x);
   let dqNest = ': ' + 'a '.repeat(6000);
   for (let k = 0; k < 12; k++) dqNest = ': "`' + esc(dqNest) + ' \\"\\"`"';
-  for (const many of ['echo ' + '`a`'.repeat(200000) + '; ' + U, 'echo `' + 'x\\`'.repeat(30) + '`; ' + U, dqNest + '\n' + U]) {
+  // Çok sayıda komut listesi de engellenir (ek taramanın listeleri push(...x) ile eklenince RangeError atıyordu).
+  for (const many of ['echo ' + '`a`'.repeat(200000) + '; ' + U, 'echo `' + 'x\\`'.repeat(30) + '`; ' + U, dqNest + '\n' + U, ':;'.repeat(200000) + U]) {
     const t0 = Date.now();
     denied(bash(many), /unapproved|too large|too deep|cannot be read/);
     assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
