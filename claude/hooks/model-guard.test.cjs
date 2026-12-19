@@ -1384,7 +1384,9 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
     // Dıştaki heredoc'un gövdesi düz ( … ) alt kabuğun ilk satırından ya da satırlara yayılan ${ }/$[ ] kapandıktan sonra okunur.
     `cat <<EOF; (\n'\nEOF\n${U}\n)`, `cat <<EOF && (\n'\nEOF\n${U}\n)`, `cat <<EOF; if (\n'\nEOF\n${U}\n) then :; fi`, `cat <<EOF; ( (\n'\nEOF\n${U}\n) )`,
     // Yalnızca komut konumundaki ( … ) alt kabuk gövdeyi erken okur; ((, ${x/( , $[( , [[ =~ ( ve a[( içinde gövde
-    // kapanış satırından sonra gelir (bash 5.3'te ölçüldü).
+    // kapanış satırından sonra gelir (bash 5.3'te ölçüldü). Lexer komut konumunu güvenle bilemez: belirsizdir.
+    `cat <<EOF; [[ x =~ a|(\nEOF\n) ]]\n'\nEOF\n${U} #'`, `cat <<EOF; a[1|(\nEOF\n)]=x\n'\nEOF\n${U} #'`,
+    `cat <<EOF; [[ x =~ (a|(\nEOF\n)) ]]\n'\nEOF\n${U} #'`, `cat <<EOF; a=([1|(\nEOF\n)]=x)\n'\nEOF\n${U} #'`,
     `cat <<EOF; ((\n1\n)); ${U}\nEOF`, `cat <<'EOF'; for ((\ni=0;i<1;i++\n)); do ${U}; done\nEOF`, `cat <<EOF; ( ((\n1\n)); ${U}\nEOF\n)`,
     `cat <<EOF \${x/(\n)/}; ${U}\nEOF`, `cat <<EOF; x=\${y:-(\n)}; ${U}\nEOF`, `cat <<EOF; echo $[(\n1)]; ${U}\nEOF`,
     `cat <<EOF; [[ x =~ (\n) ]]; ${U}\nEOF`, `cat <<EOF; a[(\n1)]=x; ${U}\nEOF`,
@@ -1394,7 +1396,7 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
   ]) denied(bash(c), D);
   for (const c of [
     `git commit -m "$(cat <<'EOF'\n${U}\nEOF\n)"`, `gh pr create --body "$(cat <<'EOF'\nnotes ${U}\nit's\nEOF\n)"`, `x=$(cat <<'EOF'\n${U}\nEOF\n); echo "$x"`,
-    `echo \`date\` <<'EOF'\n${U}\nEOF`, `cat <<'EOF'; (true)\n${U}\nEOF`, `cat <<'EOF'; (\n${U}\nEOF\ntrue\n)`,
+    `echo \`date\` <<'EOF'\n${U}\nEOF`, `cat <<'EOF'; (true)\n${U}\nEOF`,
     `echo \`echo \\\`echo hi\\\`\`; cat <<'EOF'\n${U}\nEOF`, `x=\`cat <<'EOF'\n${U}\nEOF\n\``,
     // En dıştaki düz ( … ) alt kabukta ve ters tırnak içinde EOF) satırı gövdedir (bash 5.3'te ölçüldü).
     `(git commit -F - <<'EOF'\nEOF) ${U}\nEOF\n)`, `echo \`cat <<EOF\nEOF)\n${U}\nEOF\n\``,
