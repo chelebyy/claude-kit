@@ -112,7 +112,9 @@ function lex(src, shell) {
   const all = [...lexOnce(src, shell, true), ...lexOnce(src, shell, false)];
   // Tek tek eklenir: push(...x) argüman sınırını aşıp RangeError atardı (hook o zaman engellemez). Ek taramadaki
   // beklenmeyen bir hata da engeldir: üst işleyici onu "denetim yapılamadı" diye geçirirdi.
-  if (shell === 'bash') {
+  // Ek taramanın kuralları yalnızca ters tırnakta ya da heredoc'ta (<<) devreye girer; ikisi yoksa sonucu
+  // lexOnce'unkiyle aynıdır ve atlanır (büyük tek satırlık komutlarda süre ana lexer'ınkine iner).
+  if (shell === 'bash' && (src.includes('`') || src.includes('<<'))) {
     try {
       for (const c of [true, false]) for (const words of lexOnceRaw(src, shell, c)) all.push(words);
     } catch (e) {
