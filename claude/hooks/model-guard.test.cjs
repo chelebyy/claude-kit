@@ -1134,6 +1134,7 @@ test('scene-author rolündeki model yalnızca listelenen projenin oturumunda sal
   const fs = require('fs');
   const os = require('os');
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'mg-scene-'))).replace(/\\/g, '/');
+  const cleanup = [root];
   for (const d of ['Studio', 'Studio-wt', 'Studiox', 'Other']) fs.mkdirSync(`${root}/${d}`);
   let link = true;
   try { fs.symlinkSync(`${root}/Other`, `${root}/Studio-link`, 'junction'); } catch { link = false; }
@@ -1141,9 +1142,14 @@ test('scene-author rolündeki model yalnızca listelenen projenin oturumunda sal
     const reg = JSON.parse(JSON.stringify(registry));
     reg.codex['gpt-0-scene'] = { status: 'approved', role: 'scene-author', efforts: ['high'], serviceTier: 'default', trialUntil: '2999-12-31' };
     const local = { 'scene-author': [`${root}/Studio`, `${root}/Studio-*`] };
-    const T = 'C:/Users/u/AppData/Local/Temp/claude/s';
+    // Çalışma klasörü gerçekten var olmalı: Claude'un geçici klasörü biçiminde bir klasör açılır.
+    const tbase = process.platform === 'win32' ? fs.realpathSync.native(os.tmpdir()).replace(/\\/g, '/') : '/tmp';
+    const cdir = `${tbase}/${typeof process.getuid === 'function' ? `claude-${process.getuid()}` : 'claude'}`;
+    fs.mkdirSync(cdir, { recursive: true });
+    const T = fs.mkdtempSync(`${cdir}/mg-scene-`).replace(/\\/g, '/');
+    cleanup.push(T);
     const req = `${T}/q.txt`, out = `${T}/a.md`;
-    const call = `codex exec -m gpt-0-scene --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" --no-subagents -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check -C ${T} -`;
+    const call = `codex exec -m gpt-0-scene --ignore-user-config --ignore-rules --disable apps --disable plugins -c windows.sandbox="unelevated" --no-subagents --disable multi_agent_v2 -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check -C ${T} -`;
     const ok = `${call} < ${req} > ${out} 2>&1`;
     const D = /scene-author role/;
     for (const dir of [`${root}/Studio`, `${root}/Studio/`, `${root}/Studio-wt`, ...(process.platform === 'win32' ? [`${root}/Studio`.replace(/\//g, '\\')] : [])])
@@ -1162,6 +1168,8 @@ test('scene-author rolündeki model yalnızca listelenen projenin oturumunda sal
       bash(ok.replace('read-only', 'workspace-write')),
       bash(ok.replace('"high"', '"xhigh"')),
       bash(ok.replace(' --no-subagents', '')),
+      bash(ok.replace(' --disable multi_agent_v2', '')),
+      bash(ok.replace(` -C ${T}`, ` -C ${T}/missing`)),
       bash(ok.replace(` -C ${T}`, ` -C ${root}/Studio`)),
       bash(ok.replace(' -s ', ' --add-dir /etc -s ')),
       bash(ok.replace(' -C ', ' --cyber-access-program standard -C ')),
@@ -1173,8 +1181,18 @@ test('scene-author rolündeki model yalnızca listelenen projenin oturumunda sal
       agent({ subagent_type: 'codex:codex-rescue', prompt: '--model gpt-0-scene --effort high\nWrite the scene.' }),
     ];
     for (const input of bad) assert.match(check(input, reg, local, `${root}/Studio`).join(' '), D, JSON.stringify(input).slice(0, 160));
-    // Kökteki '*' girdisi (…/Ad-* yerine /Ad-*) geçerlidir; düz ön ek değildir.
-    assert.deepStrictEqual(check(bash(ok), reg, { 'scene-author': [`${root}/*`] }, `${root}/Studio`), []);
+    // Geçici klasörde başka bir projeye giden bağlantı çalışma klasörü olamaz (o projenin .codex/config.toml'u yüklenirdi).
+    if (link) {
+      fs.symlinkSync(`${root}/Other`, `${T}/proj`, 'junction');
+      assert.match(check(bash(ok.replace(` -C ${T}`, ` -C ${T}/proj`)), reg, local, `${root}/Studio`).join(' '), /no symlink/);
+      fs.mkdirSync(`${T}/proj2`);
+      assert.deepStrictEqual(check(bash(ok.replace(` -C ${T}`, ` -C ${T}/proj2`)), reg, local, `${root}/Studio`), []);
+    }
+    // Dosya sisteminin kökündeki '*' girdisi (/* ya da C:/*) kökün hemen altındaki klasörü kapsar, daha derindekini değil.
+    const top = root.match(/^(?:[A-Za-z]:)?\/[^/]+/)[0];
+    const rootStar = `${top.slice(0, top.lastIndexOf('/') + 1)}*`;
+    assert.deepStrictEqual(check(bash(ok), reg, { 'scene-author': [rootStar] }, top), [], rootStar);
+    assert.match(check(bash(ok), reg, { 'scene-author': [rootStar] }, `${root}/Studio`).join(' '), D);
     // Hook süreci listeyi kaydın yanındaki project-roles.json'dan, proje klasörünü CLAUDE_PROJECT_DIR'den okur.
     const regFile = `${root}/registry.json`;
     fs.writeFileSync(regFile, JSON.stringify(reg));
@@ -1184,7 +1202,7 @@ test('scene-author rolündeki model yalnızca listelenen projenin oturumunda sal
     assert.strictEqual(runHook(bash(ok), env).stdout, '');
     assert.match(runHook(bash(ok), { ...env, CLAUDE_PROJECT_DIR: `${root}/Other` }).stdout, D);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    for (const d of cleanup) fs.rmSync(d, { recursive: true, force: true });
   }
 });
 

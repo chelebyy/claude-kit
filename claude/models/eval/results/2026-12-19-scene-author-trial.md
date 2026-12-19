@@ -8,8 +8,8 @@ The user approved `gpt-6.3-astra` on 2026-12-19 for a new, project-scoped `scene
 
 The role covers Remotion scene code for one video project, written one scene file at a time:
 
-- The model runs as a read-only consultation: `codex exec -s read-only` with `--no-subagents`, the request on stdin, the MCP-free flags and no cyber program.
-- The working folder (`-C`) is Claude's temp folder, as for the advisor role. A project's `.codex/config.toml` (MCP servers, hooks) is therefore not loaded. The model reads the project's components and brief by the absolute paths given in the request.
+- The model runs as a read-only consultation: `codex exec -s read-only` with `--no-subagents --disable multi_agent_v2`, the request on stdin, the MCP-free flags and no cyber program.
+- The working folder (`-C`) is an existing folder in Claude's temp folder, as for the advisor role, with no symlink below the Claude folder. A project's `.codex/config.toml` (MCP servers, hooks) is therefore not loaded. The model reads the project's components and brief by the absolute paths given in the request.
 - The model returns the code as text. Claude places it in the project and runs the project's checks: type check, render, flash QA and determinism.
 
 `model-guard` allows only the exact call form, and only in Claude Code sessions whose project folder is listed for the role. That list is the user-level file `~/.claude/models/project-roles.json`, which is not in this repo. A listed project's sibling worktrees can be covered with a `<folder>-*` entry. With no list, the role is usable nowhere. The guard denies these uses:

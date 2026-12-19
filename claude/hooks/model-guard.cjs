@@ -1427,7 +1427,7 @@ function restrictedArgsProblem(args, program, requireProgram) {
       }
       if (w === '-s' || w === '--sandbox') sandboxes.push(value);
       else if (w === '--cyber-access-program') programs.push(value);
-      else if (w === '--disable') { if (!/^(?:apps|plugins)$/.test(value)) return `--disable ${value.slice(0, 40)} is not allowed`; }
+      else if (w === '--disable') { if (!/^(?:apps|plugins|multi_agent_v2)$/.test(value)) return `--disable ${value.slice(0, 40)} is not allowed`; }
       else if (w === '-c' || w === '--config') {
         // (?!\s): = sonrasındaki boşluk tümüyle tüketilir; yoksa \s* ile (.*) aynı boşluğu paylaşır ve
         // satır sonlu uzun değerde eşleşme karesel geri izler.
@@ -1529,8 +1529,8 @@ function sceneTemplates(slug, e) {
   const efforts = (Array.isArray(e.efforts) ? e.efforts : []).filter(x => /^[a-z]+$/.test(x));
   if (!efforts.length) return [];
   const tier = /^[a-z]+$/.test(e.serviceTier || '') ? e.serviceTier : 'default';
-  const call = `codex exec -m ${reEscape(slug)} ${NO_MCP_RE} --no-subagents -c model_reasoning_effort="(?:${efforts.join('|')})" -c service_tier="${tier}"` +
-    ` -s read-only(?: --skip-git-repo-check)? -C ${tplTmp().slice(0, -1)} -`;
+  const call = `codex exec -m ${reEscape(slug)} ${NO_MCP_RE} --no-subagents --disable multi_agent_v2 -c model_reasoning_effort="(?:${efforts.join('|')})" -c service_tier="${tier}"` +
+    ` -s read-only(?: --skip-git-repo-check)? -C (${tplTmp().slice(0, -1)}) -`;
   const tmp = tplTmp();
   const req = `${tmp}${TPL_SEG}\\.txt`;
   const out = `${tmp}${TPL_SEG}\\.(?:md|log)`;
@@ -1575,6 +1575,22 @@ function dirListed(dir, entries) {
   return false;
 }
 
+// Çalışma klasörü (-C) geçici klasörde bir bağlantı (symlink, junction) olup başka bir projeye gitmesin: o projenin
+// .codex/config.toml'u (MCP sunucuları, hook'lar, multi_agent_v2) yüklenirdi. Klasör var olmalı; Claude klasöründen
+// (claude ya da claude-<uid>) başlayarak yol üzerindeki hiçbir parça bağlantı olmamalıdır. Kökün kendisi bağlantı
+// olabilir (macOS'ta /tmp → /private/tmp).
+function sceneWorkdirProblem(slug, dirArg) {
+  const bad = `model "${slug}" has the ${SCENE_ROLE} role; -C must be an existing folder under the Claude temp folder with no symlink below it (${String(dirArg).slice(0, 80)})`;
+  const parts = String(dirArg).replace(/\\/g, '/').replace(/\/+$/, '').split('/');
+  const k = parts.findIndex((x, n) => n > 0 && /^claude(?:-\d+)?$/.test(x));
+  if (k < 0) return bad;
+  try {
+    for (let n = k; n < parts.length; n++) if (fs.lstatSync(parts.slice(0, n + 1).join('/') || '/').isSymbolicLink()) return bad;
+    if (!fs.statSync(dirArg).isDirectory()) return bad;
+  } catch { return bad; }
+  return null;
+}
+
 function sceneDirProblem(slug, projectDir, local) {
   const entries = local && Array.isArray(local[SCENE_ROLE]) ? local[SCENE_ROLE] : [];
   const where = `the Claude Code project folder must be listed for the ${SCENE_ROLE} role in ~/.claude/models/project-roles.json`;
@@ -1599,10 +1615,14 @@ function securityTemplateProblem(registry, command, only, tool, local, projectDi
     const advisor = e.role === 'advisor';
     if (e.role === SCENE_ROLE) {
       const [sb, sp] = sceneTemplates(slug, e);
-      const m = (sb && tool !== 'PowerShell' && sb.test(cmd)) || (sp && tool !== 'Bash' && sp.test(cmd.replace(/\\/g, '/')));
-      if (m) { const dp = sceneDirProblem(slug, projectDir, local); if (dp) return dp; continue; }
+      const m = (sb && tool !== 'PowerShell' && cmd.match(sb)) || (sp && tool !== 'Bash' && cmd.replace(/\\/g, '/').match(sp));
+      if (m) {
+        const dp = sceneDirProblem(slug, projectDir, local) || sceneWorkdirProblem(slug, m[1]);
+        if (dp) return dp;
+        continue;
+      }
       return `model "${slug}" has the ${SCENE_ROLE} role (read-only scene code, returned as text); it may only be called in exactly this form (one line, literal paths without spaces): ` +
-        `codex exec -m ${slug} ${NO_MCP} --no-subagents -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" -c service_tier="${e.serviceTier || 'default'}" ` +
+        `codex exec -m ${slug} ${NO_MCP} --no-subagents --disable multi_agent_v2 -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" -c service_tier="${e.serviceTier || 'default'}" ` +
         '-s read-only [--skip-git-repo-check] -C <Claude temp folder> - < <request-file.txt> > <output-file.md|.log> 2>&1' +
         ' (working folder, request and output files under the Claude temp folder; project files are read by absolute path given in the request; only in Claude Code sessions whose project folder is listed in ~/.claude/models/project-roles.json; PowerShell: Get-Content -Raw <request-file> | codex exec … - > <output-file> 2>&1). Any command that contains both this name and "codex" must have this form.';
     }
