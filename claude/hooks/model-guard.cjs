@@ -139,7 +139,9 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     if (HEREDOC_GUARDED.test(src.slice(p).replace(/\\\r?\n/g, '').replace(/['"\\]/g, ''))) heredocUnclear();
     clearFrom = p;
   };
-  function skipHeredocs(pending, depth) {
+  // paren: liste ) ile biter. bash 5.3 $( … ) ve <( … ) içinde sınırlayıcıyla başlayıp sonra ) içeren bir satırda
+  // (EOF), EOF ), EOFx)) heredoc'u bitirir ve satırın kalanını komut okur: böyle bir satır belirsizdir.
+  function skipHeredocs(pending, depth, paren = false) {
     for (const h of pending) {
       const start = i;
       let bodyEnd = src.length;
@@ -169,6 +171,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         const cut = t => (h.strip ? t.replace(/^\t+/, '') : t);
         if (cut(logicalCr) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
         if (cut(logical) === h.delim) unclear(start);
+        if (paren) { const t = cut(logical); if (t.startsWith(h.delim) && t.indexOf(')', h.delim.length) >= 0) unclear(start); }
         joined = '';
         p = end + 1;
         logicalStart = p;
@@ -184,11 +187,13 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     pending.length = 0;
   }
 
-  // Bir komut listesi okur; endChar (')' ya da '`') görülünce döner.
+  // Bir komut listesi okur; endChar (')') görülünce döner.
   // arith: liste $(( … )) ya da (( … )) içindedir (orada << kaydırma işlecidir, heredoc değildir) ya da açık bir
   // ${ … } veya $[ … ] içinde ya da böyle bir listenin içinde başlar (bash ( ; | gibi karakterleri genişletmenin
   // parçası okur): << belirsizdir. inner() iç içe listeye geçecek değerdir.
-  function list(endChar, depth, arith = false) {
+  // outer: dıştaki listenin bekleyen heredoc'ları. bash düz bir ( … ) alt kabuğunda onların gövdesini alt kabuğun
+  // içindeki ilk satır sonundan okur (cat <<EOF; ( ⏎ gövde ⏎ EOF ⏎ …); $( … ) ve <( … ) içinde okumaz.
+  function list(endChar, depth, arith = false, outer = null) {
     let words = [];
     let word = null;
     // Sözcüğün yönlendirme işareti taşıyıp taşımadığı ve son iki karakteri eklenen parçadan izlenir: her
@@ -233,7 +238,14 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // Yığın kabaca izlendiği için bu okuma da belirsiz sayılır.
       if (endChar === ')' && c === ')' && paramStack.length) { unclear(i); add(c); i++; continue; }
       if (endChar && c === endChar) { if (pending.length) unclear(i); i++; flushCmd(); return; }
-      if (c === '\n') { i++; flushCmd(); if (pending.length) skipHeredocs(pending, depth); continue; }
+      if (c === '\n') {
+        i++; flushCmd();
+        const all = outer && outer.length ? outer.splice(0).concat(pending.splice(0)) : pending;
+        // Açık bir ${ … } ya da $[ … ] satırlara yayılırsa bash gövdeyi genişletme kapandıktan sonraki satırdan okur.
+        if (all.length && paramStack.length) { all.length = 0; unclear(i); }
+        if (all.length) skipHeredocs(all, depth, endChar === ')');
+        continue;
+      }
       if (c === esc) {
         if (src[i + 1] === '\n') { i += 2; continue; } // satır devamı
         if (src[i + 1] === '\r' && src[i + 2] === '\n') { i += 3; continue; }
@@ -241,7 +253,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         i += 2; continue;
       }
       // Yorumlar (yalnızca comments taramasında; bkz. lex): bash ve PowerShell'de sözcük başındaki #
-      // satır sonuna kadar (bash ters tırnak içindeyse kapanış ters tırnağına kadar), PowerShell'de
+      // satır sonuna kadar (ters tırnak dilimi ayrı tarandığı için onun sonunda da biter), PowerShell'de
       // <# … #> bloğu. Sözcüğün ortasındaki # (a#b, $#) sözcüğün parçasıdır.
       if (comments && shell === 'ps' && c === '<' && src[i + 1] === '#' && word === null) {
         const end = src.indexOf('#>', i + 2);
@@ -249,7 +261,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         continue;
       }
       if (comments && c === '#' && shell !== 'cmd' && word === null) {
-        while (i < src.length && src[i] !== '\n' && !(endChar === '`' && src[i] === '`')) i++;
+        while (i < src.length && src[i] !== '\n') i++;
         continue;
       }
       if (c === "'") { i++; add(single(), true); continue; }
@@ -261,11 +273,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
         continue;
       }
-      if (c === '`' && shell === 'bash') {
-        i++; add('`…`');
-        if (depth < MAX_DEPTH) list('`', depth + 1, inner()); else tooDeep();
-        continue;
-      }
+      if (c === '`' && shell === 'bash') { i++; add('`…`'); backtick(depth, false); continue; }
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
       // ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırma ya da genişletmenin parçasıdır, heredoc değildir; bu
       // bağlam yalnızca kabaca izlendiği için (kaçışlar, iç içe listeler) belirsiz sayılır.
@@ -369,9 +377,16 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // bash extglob (+(…), @(…), !(…), ?(…), *(…)): sözcüğün parçasıdır ve çalışırken dosya adlarına
       // genişler (+(-m|x) → -m x). Genişletilebilir yer tutucu eklenir (codex argümanında reddedilir); içi
       // yine komut olarak taranır. Gruptan sonra sözcük bölünür: ?(x)codex içindeki codex program adı olarak
-      // görünür kalsın (yoksa program adı gizlenir ve çağrı denetlenmez).
-      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep(); flushWord(); continue; }
-      if (c === '(') { i++; flushCmd(); if (depth < MAX_DEPTH) list(')', depth + 1, inner() || src[i] === '('); else tooDeep(); continue; }
+      // görünür kalsın (yoksa program adı gizlenir ve çağrı denetlenmez). Grup bir desendir: içindeki << heredoc
+      // değildir, belirsiz sayılır.
+      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, true); else tooDeep(); flushWord(); continue; }
+      if (c === '(') {
+        i++; flushCmd();
+        // Hem bu listenin hem dıştakinin bekleyen heredoc'u varsa sıra belirsizdir.
+        if (pending.length && outer && outer.length) unclear(i);
+        if (depth < MAX_DEPTH) list(')', depth + 1, inner() || src[i] === '(', pending.length ? pending : outer); else tooDeep();
+        continue;
+      }
       // >&, <&, 2>&1, &>log, &>>log: & yönlendirmenin parçasıdır, komut ayırıcı değil (yoksa sonraki
       // sözcükler çağrının dışında kalır: codex exec 2>&1 -m <onaysız> denetlenmezdi).
       // Yalnızca lexer'ın işaretlediği (tırnaksız) < ya da > sonrası: tırnaklı "x>"& yine ayırıcıdır.
@@ -392,6 +407,25 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       add(c); i++;
     }
     flushCmd();
+  }
+
+  // bash ters tırnak ikamesini ham metinde ilk kaçışsız ` ile bitirir (içindeki tırnak, yorum ya da heredoc
+  // ondan sonrasına taşamaz). Aradaki dilim \` \\ \$ (çift tırnak içinde \" de) kaçışları çözülerek ayrı bir betik
+  // olarak taranır; tarama kapanıştan sonra sürer. Kapanmayan ` sözdizimi hatasıdır; kalan metin yine taranır.
+  function backtick(depth, inDouble) {
+    let body = '';
+    let j = i;
+    while (j < src.length && src[j] !== '`') {
+      if (src[j] === '\\' && j + 1 < src.length) {
+        const n = src[j + 1];
+        body += n === '`' || n === '\\' || n === '$' || (inDouble && n === '"') ? n : '\\' + n;
+        j += 2; continue;
+      }
+      body += src[j]; j++;
+    }
+    i = Math.min(j + 1, src.length);
+    if (depth >= MAX_DEPTH) tooDeep();
+    for (const w of lexOnce(body, shell, comments, depth + 1)) out.push(w);
   }
 
   function single() {
@@ -425,11 +459,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
         continue;
       }
-      if (shell === 'bash' && c === '`') {
-        i++; s += '`…`';
-        if (depth < MAX_DEPTH) list('`', depth + 1); else tooDeep();
-        continue;
-      }
+      if (shell === 'bash' && c === '`') { i++; s += '`…`'; backtick(depth, true); continue; }
       s += c; i++;
     }
     return s;
@@ -440,7 +470,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       const c = src[i];
       if (c === '\\') { i += 2; continue; }
       if (c === '$' && src[i + 1] === '(') { const ar = src[i + 2] === '('; i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1, ar); else tooDeep(); continue; }
-      if (c === '`') { i++; if (depth0 < MAX_DEPTH) list('`', depth0 + 1); else tooDeep(); continue; }
+      if (c === '`') { i++; backtick(depth0, false); continue; }
       i++;
     }
   } else list(null, depth0);

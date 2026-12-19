@@ -1370,6 +1370,34 @@ test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak
   for (const c of [`bash -c 'echo \u201Ca; ${U}; echo \u201D'`, `cmd /c 'echo \u201C & ${U} & echo \u201D'`]) denied(ps(c), /unapproved/);
 });
 
+test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  const D = /unapproved|cannot be read/;
+  for (const c of [
+    // bash'te ölçüldü: ters tırnak ikamesi ham metindeki ilk kaçışsız ` ile biter; içindeki tırnak ya da heredoc taşmaz.
+    `echo \`'\`; ${U}`, `echo "\`'\`"; ${U}`, `echo \`cat <<'EOF'\nhi\n\`; ${U}\nEOF`, `echo "\`cat <<EOF\nhi\n\`"; ${U}\nEOF`,
+    // bash 5.3: $( … ) ve <( … ) içinde sınırlayıcıyla başlayıp sonra ) içeren satır heredoc'u bitirir.
+    `echo "$(cat <<'EOF'\nmsg\nEOF)"\n${U}\nEOF`, `x=$(cat <<EOF\nhi\nEOF)\n${U}\nEOF`, `x=$(cat <<EOF\nhi\nEOF ${U} )\nEOF`,
+    `cat <(cat <<'EOF'\nhi\nEOF)\n${U}\nEOF`, `x=$(cat <<-EOF\nhi\n\tEOF)\n${U}\nEOF`, `echo "$(cat <<EOF\nhi\nEOFx)"\n${U}\nEOF`,
+    // Dıştaki heredoc'un gövdesi düz ( … ) alt kabuğun ilk satırından ya da satırlara yayılan ${ }/$[ ] kapandıktan sonra okunur.
+    `cat <<EOF; (\n'\nEOF\n${U}\n)`, `cat <<EOF && (\n'\nEOF\n${U}\n)`, `cat <<EOF; if (\n'\nEOF\n${U}\n) then :; fi`, `cat <<EOF; ( (\n'\nEOF\n${U}\n) )`,
+    `cat <<EOF \${x/\nEOF\n}\n'\nEOF\n${U}`, `cat <<EOF $[1+\nEOF\n1]\n'\nEOF\n${U}`, `cat <<EOF \${x/(/}\n'\nEOF\n${U}`,
+    // extglob grubu bir desendir: içindeki << heredoc değildir.
+    `shopt -s extglob\n: @(<<x\n)\n${U}\nx`,
+  ]) denied(bash(c), D);
+  for (const c of [
+    `git commit -m "$(cat <<'EOF'\n${U}\nEOF\n)"`, `gh pr create --body "$(cat <<'EOF'\nnotes ${U}\nit's\nEOF\n)"`, `x=$(cat <<'EOF'\n${U}\nEOF\n); echo "$x"`,
+    `echo \`date\` <<'EOF'\n${U}\nEOF`, `cat <<'EOF'; (true)\n${U}\nEOF`, `cat <<'EOF'; (\n${U}\nEOF\ntrue\n)`,
+    `echo \`echo \\\`echo hi\\\`\`; cat <<'EOF'\n${U}\nEOF`, `x=\`cat <<'EOF'\n${U}\nEOF\n\``,
+  ]) allowed(bash(c));
+  // Ters tırnak dilimleri iç içe olsa da doğrusal taranır.
+  for (const many of ['echo ' + '`a`'.repeat(200000) + '; ' + U, 'echo `' + 'x\\`'.repeat(30) + '`; ' + U]) {
+    const t0 = Date.now();
+    denied(bash(many), /unapproved|too large|too deep|cannot be read/);
+    assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+  }
+});
+
 test('süreç ikamesi zinciri doğrusal taranır', () => {
   const c = 'cat x' + '>(y)'.repeat(40000) + '; codex exec -m gpt-0-unapproved -';
   const t0 = Date.now();
