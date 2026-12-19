@@ -185,7 +185,9 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   }
 
   // Bir komut listesi okur; endChar (')' ya da '`') görülünce döner.
-  // arith: liste $(( … )) ya da (( … )) içindedir; orada << kaydırma işlecidir, heredoc değildir.
+  // arith: liste $(( … )) ya da (( … )) içindedir (orada << kaydırma işlecidir, heredoc değildir) ya da açık bir
+  // ${ … } veya $[ … ] içinde ya da böyle bir listenin içinde başlar (bash ( ; | gibi karakterleri genişletmenin
+  // parçası okur): << belirsizdir. inner() iç içe listeye geçecek değerdir.
   function list(endChar, depth, arith = false) {
     let words = [];
     let word = null;
@@ -202,6 +204,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     // sayılmaz (\} kapatmaz, \${ açmaz).
     const paramStack = [];
     let lastCh = '';
+    const inner = () => arith || paramStack.length > 0;
     const add = (s, quotedPiece = false) => {
       if (quotedPiece) lastCh = '';
       for (let k = 0; !quotedPiece && k < s.length; k++) {
@@ -244,7 +247,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (c === "'") { i++; add(single(), true); continue; }
       if (c === '"') { i++; add(double(depth), true); continue; }
       if (c === '$' && src[i + 1] === '(' && shell !== 'cmd') {
-        const ar = arith || src[i + 2] === '(';
+        const ar = inner() || src[i + 2] === '(';
         i += 2; add('$(…)');
         // Sınırda iç içe inmeyi bırak ama metni atlama: içerik bu listede düz komut olarak taranır.
         if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
@@ -252,7 +255,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       }
       if (c === '`' && shell === 'bash') {
         i++; add('`…`');
-        if (depth < MAX_DEPTH) list('`', depth + 1); else tooDeep();
+        if (depth < MAX_DEPTH) list('`', depth + 1, inner()); else tooDeep();
         continue;
       }
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
@@ -351,16 +354,16 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
           word = beforeRedir === '' ? null : beforeRedir; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = '';
         }
         i++; add('$(…)');
-        if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep();
+        if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep();
         continue;
       }
-      if (c === '(' && shell === 'ps' && (words.length || word !== null)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); continue; }
+      if (c === '(' && shell === 'ps' && (words.length || word !== null)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep(); continue; }
       // bash extglob (+(…), @(…), !(…), ?(…), *(…)): sözcüğün parçasıdır ve çalışırken dosya adlarına
       // genişler (+(-m|x) → -m x). Genişletilebilir yer tutucu eklenir (codex argümanında reddedilir); içi
       // yine komut olarak taranır. Gruptan sonra sözcük bölünür: ?(x)codex içindeki codex program adı olarak
       // görünür kalsın (yoksa program adı gizlenir ve çağrı denetlenmez).
-      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1); else tooDeep(); flushWord(); continue; }
-      if (c === '(') { i++; flushCmd(); if (depth < MAX_DEPTH) list(')', depth + 1, arith || src[i] === '('); else tooDeep(); continue; }
+      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep(); flushWord(); continue; }
+      if (c === '(') { i++; flushCmd(); if (depth < MAX_DEPTH) list(')', depth + 1, inner() || src[i] === '('); else tooDeep(); continue; }
       // >&, <&, 2>&1, &>log, &>>log: & yönlendirmenin parçasıdır, komut ayırıcı değil (yoksa sonraki
       // sözcükler çağrının dışında kalır: codex exec 2>&1 -m <onaysız> denetlenmezdi).
       // Yalnızca lexer'ın işaretlediği (tırnaksız) < ya da > sonrası: tırnaklı "x>"& yine ayırıcıdır.
