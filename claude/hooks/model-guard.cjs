@@ -139,9 +139,10 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     if (HEREDOC_GUARDED.test(src.slice(p).replace(/\\\r?\n/g, '').replace(/['"\\]/g, ''))) heredocUnclear();
     clearFrom = p;
   };
-  // paren: liste ) ile biter. bash 5.3 $( … ) ve <( … ) içinde sınırlayıcıyla başlayıp sonra ) içeren bir satırda
-  // (EOF), EOF ), EOFx)) heredoc'u bitirir ve satırın kalanını komut okur: böyle bir satır belirsizdir.
-  function skipHeredocs(pending, depth, paren = false) {
+  // csub: heredoc bir $( … ) ya da <( … ) içindedir (araya düz ( … ) ya da { … } girse de). bash 5.3 orada
+  // sınırlayıcıyla başlayıp sonra ) içeren bir satırda (EOF), EOF ), EOFx)) heredoc'u bitirir ve satırın kalanını
+  // komut okur: böyle bir satır belirsizdir. En dıştaki düz ( … ) alt kabukta bu satır gövdedir.
+  function skipHeredocs(pending, depth, csub = false) {
     for (const h of pending) {
       const start = i;
       let bodyEnd = src.length;
@@ -171,7 +172,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         const cut = t => (h.strip ? t.replace(/^\t+/, '') : t);
         if (cut(logicalCr) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
         if (cut(logical) === h.delim) unclear(start);
-        if (paren) { const t = cut(logical); if (t.startsWith(h.delim) && t.indexOf(')', h.delim.length) >= 0) unclear(start); }
+        if (csub) { const t = cut(logical); if (t.startsWith(h.delim) && t.indexOf(')', h.delim.length) >= 0) unclear(start); }
         joined = '';
         p = end + 1;
         logicalStart = p;
@@ -193,7 +194,11 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   // parçası okur): << belirsizdir. inner() iç içe listeye geçecek değerdir.
   // outer: dıştaki listenin bekleyen heredoc'ları. bash düz bir ( … ) alt kabuğunda onların gövdesini alt kabuğun
   // içindeki ilk satır sonundan okur (cat <<EOF; ( ⏎ gövde ⏎ EOF ⏎ …); $( … ) ve <( … ) içinde okumaz.
-  function list(endChar, depth, arith = false, outer = null) {
+  // csub: liste bir $( … ) ya da <( … ) içindedir (skipHeredocs'a bak); düz ( … ) bunu dıştaki listeden alır.
+  // sub: liste komut konumundaki gerçek bir ( … ) alt kabuğudur. bash outer'ın gövdesini yalnızca orada okur; ((,
+  // ${x/( , $[( , [[ =~ ( ve a[( içinde ( eşleşen çift olarak okunur ve gövde kapanış satırından sonra gelir.
+  // Böyle bir listede outer beklerken gelen satır sonu belirsizdir.
+  function list(endChar, depth, arith = false, outer = null, csub = endChar === ')', sub = false) {
     let words = [];
     let word = null;
     // Sözcüğün yönlendirme işareti taşıyıp taşımadığı ve son iki karakteri eklenen parçadan izlenir: her
@@ -240,10 +245,11 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (endChar && c === endChar) { if (pending.length) unclear(i); i++; flushCmd(); return; }
       if (c === '\n') {
         i++; flushCmd();
+        if (!sub && outer && outer.length) { outer.length = 0; unclear(i); }
         const all = outer && outer.length ? outer.splice(0).concat(pending.splice(0)) : pending;
         // Açık bir ${ … } ya da $[ … ] satırlara yayılırsa bash gövdeyi genişletme kapandıktan sonraki satırdan okur.
         if (all.length && paramStack.length) { all.length = 0; unclear(i); }
-        if (all.length) skipHeredocs(all, depth, endChar === ')');
+        if (all.length) skipHeredocs(all, depth, csub);
         continue;
       }
       if (c === esc) {
@@ -381,10 +387,13 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // değildir, belirsiz sayılır.
       if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, true); else tooDeep(); flushWord(); continue; }
       if (c === '(') {
+        // Komut konumu: sözcük ya da komut başlamamış (if ( , ! ( gibi ayrılmış sözcüklerden sonrası da belirsiz
+        // sayılır), açık genişletme yok ve (( değil.
+        const isSub = word === null && words.length === 0 && !inner() && src[i + 1] !== '(';
         i++; flushCmd();
         // Hem bu listenin hem dıştakinin bekleyen heredoc'u varsa sıra belirsizdir.
         if (pending.length && outer && outer.length) unclear(i);
-        if (depth < MAX_DEPTH) list(')', depth + 1, inner() || src[i] === '(', pending.length ? pending : outer); else tooDeep();
+        if (depth < MAX_DEPTH) list(')', depth + 1, inner() || src[i] === '(', pending.length ? pending : outer, csub, isSub); else tooDeep();
         continue;
       }
       // >&, <&, 2>&1, &>log, &>>log: & yönlendirmenin parçasıdır, komut ayırıcı değil (yoksa sonraki
