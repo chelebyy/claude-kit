@@ -41,12 +41,28 @@ let heredocWork = 0;
 // seviyelerde katlanırdı (2^derinlik); bir kez taranır.
 let rawSeen = new Set();
 
+// Kayıt hesabın gerçek ev klasöründen okunur: bir projenin .claude/settings.json'daki env'i hook sürecine ulaşır
+// (ölçüldü, 2026-12-19, Claude Code 2.1.353) ve ortam değişkeniyle verilen bir yol kaydı (ve yanındaki
+// project-roles.json'u) projenin kendi dosyasıyla değiştirebilirdi. os.homedir() HOME/USERPROFILE'ı izler,
+// os.userInfo() izlemez. Testler yolu hook komutunun --registry argümanıyla verir; argüman kullanıcı düzeyindeki
+// hook komutunda yazılır, bir projenin ayarları onu değiştiremez.
+// os.userInfo() hesap kaydı olmayan bir kullanıcıda (ör. konteyner) hata fırlatır: yol bir kez hesaplanır ve
+// hata null olur; kayıt okunamamış sayılır ve model geçen çağrılar reddedilir (fail-closed).
+let cachedRegistryPath;
 function registryPath() {
-  return process.env.MODEL_GUARD_REGISTRY || path.join(os.homedir(), '.claude', 'models', 'registry.json');
+  if (cachedRegistryPath !== undefined) return cachedRegistryPath;
+  const i = process.argv.indexOf('--registry');
+  if (i > 1 && typeof process.argv[i + 1] === 'string') cachedRegistryPath = process.argv[i + 1];
+  else {
+    try { cachedRegistryPath = path.join(os.userInfo().homedir, '.claude', 'models', 'registry.json'); } catch { cachedRegistryPath = null; }
+  }
+  return cachedRegistryPath;
 }
 
 function loadRegistry() {
-  try { return JSON.parse(fs.readFileSync(registryPath(), 'utf8')); } catch { return null; }
+  const p = registryPath();
+  if (!p) return null;
+  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; }
 }
 
 // Projeye bağlı rollerin (scene-author) izinli proje klasörleri kayıtta değil, kullanıcı düzeyindeki ayrı bir
@@ -54,8 +70,10 @@ function loadRegistry() {
 // biçimi { "<rol>": ["<mutlak klasör>", "<mutlak klasör ön eki>*", …] }. Dosya yoksa ya da bozuksa rol
 // hiçbir klasörde kullanılamaz. Proje dosyaları bu listeyi değiştiremez.
 function loadProjectRoles() {
+  const p = registryPath();
+  if (!p) return {};
   try {
-    const v = JSON.parse(fs.readFileSync(path.join(path.dirname(registryPath()), 'project-roles.json'), 'utf8'));
+    const v = JSON.parse(fs.readFileSync(path.join(path.dirname(p), 'project-roles.json'), 'utf8'));
     return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
   } catch { return {}; }
 }
@@ -1329,7 +1347,7 @@ function problem(registry, kind, value) {
   if (DYNAMIC_RE.test(value)) return `model "${value.slice(0, 40)}" is not a literal; write the approved model slug directly`;
   const id = stripSuffix(value);
   if (!SLUG_RE.test(id)) return `model "${value.slice(0, 40)}" could not be parsed`;
-  if (!registry) return `the model registry (${registryPath()}) could not be read, so "${id}" cannot be checked`;
+  if (!registry) return `the model registry (${registryPath() || 'account home unknown'}) could not be read, so "${id}" cannot be checked`;
   const ok = kind === 'codex' ? approvedCodex(registry, id) : approvedClaude(registry, id);
   if (!ok) return `model "${id}" is not approved in the model registry. Unapproved models get no role; evaluate it first and update the registry (claude/models/README.md)`;
   return null;
