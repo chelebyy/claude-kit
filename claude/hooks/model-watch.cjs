@@ -17,8 +17,9 @@ const { spawnSync } = require('child_process');
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const NOTE = 'claude/models/README.md';
 
+// Kayıt hesabın gerçek ev klasöründen okunur (model-guard'daki gerekçe: projenin env'i hook'a ulaşır).
 function registryPath() {
-  return process.env.MODEL_WATCH_REGISTRY || path.join(os.homedir(), '.claude', 'models', 'registry.json');
+  return path.join(os.userInfo().homedir, '.claude', 'models', 'registry.json');
 }
 
 function readJson(file) {
@@ -33,7 +34,6 @@ function cleanDescription(text) {
 }
 
 function loadCatalog() {
-  if (process.env.MODEL_WATCH_CATALOG_FILE) return readJson(process.env.MODEL_WATCH_CATALOG_FILE);
   // Windows'ta codex bir .cmd kısayoludur ve kabuk olmadan çalışmaz. Komut sabittir, girdi içermez.
   // cwd ev klasörü: cmd.exe yalın komutu PATH'ten önce o anki klasörde arar; hook proje klasöründe
   // çalıştığı için bir depoya konmuş codex.cmd aksi halde kendiliğinden çalışırdı.

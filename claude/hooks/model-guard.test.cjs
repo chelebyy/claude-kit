@@ -536,10 +536,11 @@ test('kayıt okunamazsa yalnızca model adı veren çağrılar engellenir', () =
 });
 
 // Uçtan uca: hook'u gerçek süreç olarak çalıştırıp Claude Code'a giden çıktıyı doğrula.
-function runHook(input, env = {}, timeout = undefined) {
-  return spawnSync(process.execPath, [path.join(__dirname, 'model-guard.cjs')], {
+// Kayıt hook komutunun --registry argümanıyla verilir (ortam değişkeni yok sayılır).
+function runHook(input, env = {}, timeout = undefined, registryFile = REGISTRY_FILE) {
+  return spawnSync(process.execPath, [path.join(__dirname, 'model-guard.cjs'), '--registry', registryFile], {
     input: typeof input === 'string' ? input : JSON.stringify(input),
-    encoding: 'utf8', env: { ...process.env, MODEL_GUARD_REGISTRY: REGISTRY_FILE, ...env }, timeout,
+    encoding: 'utf8', env: { ...process.env, ...env }, timeout,
   });
 }
 
@@ -1183,11 +1184,11 @@ test('scene-author rolündeki model yalnızca listelenen projenin oturumunda sal
     // Hook süreci listeyi kaydın yanındaki project-roles.json'dan, proje klasörünü CLAUDE_PROJECT_DIR'den okur.
     const regFile = `${root}/registry.json`;
     fs.writeFileSync(regFile, JSON.stringify(reg));
-    const env = { MODEL_GUARD_REGISTRY: regFile, CLAUDE_PROJECT_DIR: `${root}/Studio` };
-    assert.match(runHook(bash(ok), env).stdout, D);
+    const env = { CLAUDE_PROJECT_DIR: `${root}/Studio` };
+    assert.match(runHook(bash(ok), env, undefined, regFile).stdout, D);
     fs.writeFileSync(`${root}/project-roles.json`, JSON.stringify(local));
-    assert.strictEqual(runHook(bash(ok), env).stdout, '');
-    assert.match(runHook(bash(ok), { ...env, CLAUDE_PROJECT_DIR: `${root}/Other` }).stdout, D);
+    assert.strictEqual(runHook(bash(ok), env, undefined, regFile).stdout, '');
+    assert.match(runHook(bash(ok), { ...env, CLAUDE_PROJECT_DIR: `${root}/Other` }, undefined, regFile).stdout, D);
   } finally {
     for (const d of cleanup) fs.rmSync(d, { recursive: true, force: true });
   }
@@ -1531,4 +1532,29 @@ test('çok sayıda eval ya da iex taramayı zaman aşımına sokmaz', () => {
   t0 = Date.now();
   check(ps(Array.from({ length: 5000 }, (_, i) => `"a b${i}" | iex`).join('; ')), registry);
   assert.ok(Date.now() - t0 < 3000, `5000 boru ${Date.now() - t0} ms sürdü`);
+});
+
+// Bir projenin .claude/settings.json'daki env'i hook sürecine ulaşır (ölçüldü). Kayıt yolu ortamdan alınmaz:
+// MODEL_GUARD_REGISTRY, HOME ya da USERPROFILE gevşek bir kayda (ve yanındaki project-roles.json'a) işaret etse de
+// hook onları yok sayar.
+test('süreç: kayıt yolu ortam değişkeninden alınmaz (MODEL_GUARD_REGISTRY, HOME, USERPROFILE)', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-envreg-'));
+  try {
+    const loose = JSON.parse(JSON.stringify(registry));
+    loose.codex['gpt-0-unapproved'] = { status: 'approved', role: 'workhorse', efforts: ['high'], serviceTier: 'default' };
+    fs.mkdirSync(path.join(dir, '.claude', 'models'), { recursive: true });
+    for (const f of [path.join(dir, 'fake.json'), path.join(dir, '.claude', 'models', 'registry.json')]) fs.writeFileSync(f, JSON.stringify(loose));
+    const call = bash('codex exec -m gpt-0-unapproved -c model_reasoning_effort="high" -c service_tier="default" -');
+    // Ön koşul: aynı gevşek kayıt --registry ile verilirse çağrı geçer (kayıt gerçekten gevşek).
+    assert.strictEqual(runHook(call, {}, undefined, path.join(dir, 'fake.json')).stdout, '');
+    const r = spawnSync(process.execPath, [path.join(__dirname, 'model-guard.cjs')], {
+      input: JSON.stringify(call), encoding: 'utf8',
+      env: { ...process.env, MODEL_GUARD_REGISTRY: path.join(dir, 'fake.json'), HOME: dir, USERPROFILE: dir },
+    });
+    assert.match(r.stdout, /gpt-0-unapproved/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

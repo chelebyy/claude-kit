@@ -41,8 +41,15 @@ let heredocWork = 0;
 // seviyelerde katlanırdı (2^derinlik); bir kez taranır.
 let rawSeen = new Set();
 
+// Kayıt hesabın gerçek ev klasöründen okunur: bir projenin .claude/settings.json'daki env'i hook sürecine ulaşır
+// (ölçüldü, 2026-12-19, Claude Code 2.1.353) ve ortam değişkeniyle verilen bir yol kaydı (ve yanındaki
+// project-roles.json'u) projenin kendi dosyasıyla değiştirebilirdi. os.homedir() HOME/USERPROFILE'ı izler,
+// os.userInfo() izlemez. Testler yolu hook komutunun --registry argümanıyla verir; argüman kullanıcı düzeyindeki
+// hook komutunda yazılır, bir projenin ayarları onu değiştiremez.
 function registryPath() {
-  return process.env.MODEL_GUARD_REGISTRY || path.join(os.homedir(), '.claude', 'models', 'registry.json');
+  const i = process.argv.indexOf('--registry');
+  if (i > 1 && typeof process.argv[i + 1] === 'string') return process.argv[i + 1];
+  return path.join(os.userInfo().homedir, '.claude', 'models', 'registry.json');
 }
 
 function loadRegistry() {
