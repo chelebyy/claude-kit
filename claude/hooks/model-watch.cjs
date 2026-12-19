@@ -18,8 +18,9 @@ const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const NOTE = 'claude/models/README.md';
 
 // Kayıt hesabın gerçek ev klasöründen okunur (model-guard'daki gerekçe: projenin env'i hook'a ulaşır).
+// os.userInfo() hesap kaydı olmayan bir kullanıcıda hata fırlatır: o zaman yol null, kayıt okunamamış sayılır.
 function registryPath() {
-  return path.join(os.userInfo().homedir, '.claude', 'models', 'registry.json');
+  try { return path.join(os.userInfo().homedir, '.claude', 'models', 'registry.json'); } catch { return null; }
 }
 
 function readJson(file) {
@@ -124,7 +125,7 @@ function buildOutput(registry, diff, now = Date.now()) {
   const context = [];
   const notices = [];
   if (!registry) {
-    notices.push(`model-watch: model kaydı okunamadı (${registryPath()}); yeni modeller denetlenemiyor.`);
+    notices.push(`model-watch: model kaydı okunamadı (${registryPath() || 'hesabın ev klasörü bilinmiyor'}); yeni modeller denetlenemiyor.`);
     context.push('Model registry could not be read, so no model has a vetted role this session. Tell the user and use only the models named in the rules.');
   } else {
     const ids = approvedClaude(registry, now);
@@ -152,7 +153,8 @@ function buildOutput(registry, diff, now = Date.now()) {
 }
 
 function main() {
-  const registry = readJson(registryPath());
+  const p = registryPath();
+  const registry = p ? readJson(p) : null;
   const diff = registry ? compare(registry, loadCatalog()) : null;
   process.stdout.write(JSON.stringify(buildOutput(registry, diff)));
 }
