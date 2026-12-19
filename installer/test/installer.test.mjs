@@ -177,6 +177,12 @@ test('kurulum ve doctor: kimlik dosyası deny kuralları yazılır, ikinci plan 
   assert.ok(elsewhere.msg.includes('CLAUDE_CONFIG_DIR'), elsewhere.msg);
   const sameDir = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(home, '.claude') + path.sep } }).find(c => c.id === 'cred-deny');
   assert.equal(sameDir.status, 'ok');
+  // Göreli değer doctor'ın çalışma klasöründe ~/.claude'a çözülse bile başka bir klasörden başlatılan Claude
+  // için başka yere çözülür: "ok" denmez.
+  const rel = path.relative(process.cwd(), path.join(home, '.claude'));
+  assert.ok(!path.isAbsolute(rel) && path.resolve(rel) === path.join(home, '.claude'), 'ön koşul: göreli yol şu an ~/.claude\'a çözülüyor');
+  const relative = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: rel } }).find(c => c.id === 'cred-deny');
+  assert.equal(relative.status, 'warn');
   s.permissions.deny = 'bozuk';
   writeJson(file, s);
   assert.equal(check().status, 'warn', 'dizi olmayan deny doctor\'ı çökertmez');
