@@ -37,6 +37,9 @@ function heredocUnclear() { const e = new Error('heredoc unclear'); e.heredocUnc
 // Heredoc bitiş satırı aramasının bir denetimdeki toplam işi (check() başında sıfırlanır; iç içe her betik ve gövde
 // aynı sayacı kullanır).
 let heredocWork = 0;
+// lexOnceRaw'ın taradığı ters tırnak gövdeleri (bağlamıyla): aynı gövde iki okumada da çıkar ve iç içe
+// seviyelerde katlanırdı (2^derinlik); bir kez taranır.
+let rawSeen = new Set();
 
 function registryPath() {
   return process.env.MODEL_GUARD_REGISTRY || path.join(os.homedir(), '.claude', 'models', 'registry.json');
@@ -102,10 +105,24 @@ function commandWord(ws, shell) {
 
 function lex(src, shell) {
   // İki tarama yorum içermeyen girdide aynı listeleri üretir; tekrarlar atılır ki iç içe kabuklar
-  // her seviyede iki kez taranmasın.
+  // her seviyede iki kez taranmasın. Ham metin okuması (lexOnceRaw) ek taramadır: sonuç ikisinin birleşimidir.
   const seen = new Set();
   const out = [];
-  for (const words of [...lexOnce(src, shell, true), ...lexOnce(src, shell, false)]) {
+  rawSeen = new Set();
+  const all = [...lexOnce(src, shell, true), ...lexOnce(src, shell, false)];
+  // Tek tek eklenir: push(...x) argüman sınırını aşıp RangeError atardı (hook o zaman engellemez). Ek taramadaki
+  // beklenmeyen bir hata da engeldir: üst işleyici onu "denetim yapılamadı" diye geçirirdi.
+  // Ek taramanın kuralları yalnızca ters tırnakta ya da heredoc'ta (<<) devreye girer; ikisi yoksa sonucu
+  // lexOnce'unkiyle aynıdır ve atlanır (büyük tek satırlık komutlarda süre ana lexer'ınkine iner).
+  if (shell === 'bash' && (src.includes('`') || src.includes('<<'))) {
+    try {
+      for (const c of [true, false]) for (const words of lexOnceRaw(src, shell, c)) all.push(words);
+    } catch (e) {
+      if (e && (e.tooDeep || e.tooComplex || e.heredocUnclear)) throw e;
+      tooComplex();
+    }
+  }
+  for (const words of all) {
     const key = JSON.stringify(words);
     if (!seen.has(key)) { seen.add(key); out.push(words); }
   }
@@ -441,6 +458,414 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (c === '\\') { i += 2; continue; }
       if (c === '$' && src[i + 1] === '(') { const ar = src[i + 2] === '('; i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1, ar); else tooDeep(); continue; }
       if (c === '`') { i++; if (depth0 < MAX_DEPTH) list('`', depth0 + 1); else tooDeep(); continue; }
+      i++;
+    }
+  } else list(null, depth0);
+  return out;
+}
+
+// Ham metin okuması (lexOnce'un yanında ek tarama): bash'in ham metinde bulduğu sınırları izler (ters tırnak
+// ikamesinin sonu ilk kaçışsız `, $( … ) içinde EOF) satırı, dıştaki heredoc'un iç içe ( … ) içinde okunması).
+// lex() iki okumanın birleşimini kullanır: biri engellerse komut engellenir, böylece bu tarama lexOnce'un
+// engellediği hiçbir şeye izin veremez, yalnızca ek engel getirir.
+function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
+  const out = [];
+  const esc = shell === 'bash' ? '\\' : shell === 'ps' ? '`' : '^';
+  // PowerShell kaçış dizileri gerçek karakterlere çevrilir (`n satır sonu, `t sekme …); aksi halde
+  // base64 içine konan `n "n" harfi sanılıp kodlanmış betik denetimini atlatır.
+  const PS_ESCAPES = { n: '\n', t: '\t', r: '\r', v: '\v', f: '\f', 0: '\0', a: '\x07', b: '\b', e: '\x1b' };
+  const escaped = ch => (shell === 'ps' && Object.prototype.hasOwnProperty.call(PS_ESCAPES, ch) ? PS_ESCAPES[ch] : ch);
+  let i = 0;
+
+  // Satır sonuna gelindiğinde bekleyen heredoc gövdelerini geç. Bash gibi: önce gövdenin bittiği
+  // sınırlayıcı satır ham satırlar üzerinden bulunur; tarama her durumda onun ardından sürer. Sınırlayıcı
+  // tırnaksızsa (<<EOF) bash gövdedeki $( … ) ve `…` ikamelerini çalıştırır: bunlar yalnızca gövde
+  // diliminin içinde taranır (kapanmamış bir ikame gövdenin dışına taşamaz). Tırnaklı gövde düz metindir.
+  // Bitiş satırı aranan toplam metin denetim başına sınırlıdır (her satırda kapanmayan heredoc karesel olurdu):
+  // aşılırsa denetim "çok karmaşık" diye reddedilir.
+  // unclear(p): p'den sonraki metin güvenle okunamaz; korunan bir ad geçiyorsa engellenir. Kalan metin bir sonektir:
+  // p'den sonra temiz bulunduysa daha sonraki her konum da temizdir (doğrusal).
+  let clearFrom = Infinity;
+  const unclear = p => {
+    if (p >= clearFrom) return;
+    heredocWork += src.length - p;
+    if (heredocWork > 2 * SCAN_BUDGET) tooComplex();
+    if (HEREDOC_GUARDED.test(src.slice(p).replace(/\\\r?\n/g, '').replace(/['"\\]/g, ''))) heredocUnclear();
+    clearFrom = p;
+  };
+  // csub: heredoc bir $( … ) ya da <( … ) içindedir (araya düz ( … ) ya da { … } girse de). bash 5.3 orada
+  // sınırlayıcıyla başlayıp sonra ) içeren bir satırda (EOF), EOF ), EOFx)) heredoc'u bitirir ve satırın kalanını
+  // komut okur: heredoc orada biter ve satır komut olarak taranır (E sözcük, ) listeyi kapatır); ayrıca belirsizdir.
+  // Adı gizli bir çağrı (cmd /c co^dex) unclear()'ın ad denetiminden geçtiği için gövde sayılmamalıdır. En dıştaki
+  // düz ( … ) alt kabukta bu satır gövdedir.
+  function skipHeredocs(pending, depth, csub = false) {
+    for (const h of pending) {
+      const start = i;
+      let bodyEnd = src.length;
+      let after = src.length;
+      // Tırnaksız gövdede tek sayıda \ ile biten satır sonrakine birleşir (bash satır devamı); sınırlayıcı
+      // birleşmiş mantıksal satırla karşılaştırılır (x\ + EOF = "xEOF", sınırlayıcı değildir). <<- için
+      // bash önce fiziksel satırları birleştirir, baştaki sekmeleri birleşik satırdan bir kez siler.
+      // Sondaki \ sayısı geriye doğru sayılır (düzenli ifade uzun \ dizilerinde karesel olurdu).
+      let joined = '';
+      let logicalStart = i;
+      let found = false;
+      let csubEnd = false;
+      for (let p = i; p < src.length;) {
+        let end = src.indexOf('\n', p);
+        if (end < 0) end = src.length;
+        heredocWork += end - p + 1;
+        if (heredocWork > 2 * SCAN_BUDGET) tooComplex();
+        const rawCr = src.slice(p, end);
+        const raw = rawCr.replace(/\r$/, '');
+        // Satır devamı bash'teki gibi ham satıra göre: \ ardından \r gelirse devam değildir.
+        let k = rawCr.length;
+        while (k > 0 && rawCr.charCodeAt(k - 1) === 92) k--;
+        if (!h.quoted && (rawCr.length - k) % 2 === 1) { joined += rawCr.slice(0, -1); p = end + 1; continue; }
+        // bash satırı \r ile birlikte karşılaştırır. Yalnızca \r'siz hali eşleşirse bash gövdeyi orada bitirmez:
+        // belirsiz sayılır.
+        const logical = joined + raw;
+        const logicalCr = joined + rawCr;
+        const cut = t => (h.strip ? t.replace(/^\t+/, '') : t);
+        if (cut(logicalCr) === h.delim) { found = true; bodyEnd = logicalStart; after = Math.min(end + 1, src.length); break; }
+        if (cut(logical) === h.delim) unclear(start);
+        if (csub) {
+          const t = cut(logical);
+          if (t.startsWith(h.delim) && t.indexOf(')', h.delim.length) >= 0) {
+            unclear(start);
+            found = true; csubEnd = true; bodyEnd = logicalStart; after = logicalStart; break;
+          }
+        }
+        joined = '';
+        p = end + 1;
+        logicalStart = p;
+      }
+      // Bitiş satırı yoksa ayırıcı bash'ten farklı okunmuş olabilir: belirsizdir. Kalan metin yine komut olarak
+      // okunur; aynı satırdaki sonraki heredoc'lar aranmaz.
+      if (!found) { unclear(start); i = start; break; }
+      if (!h.quoted && bodyEnd > start) {
+        for (const w of lexOnceRaw(src.slice(start, bodyEnd), shell, comments, depth, true)) out.push(w);
+      }
+      i = after;
+      // EOF) satırı $( … ) listesini de kapatır; aynı satırda bekleyen öteki heredoc'ları bash sonraki satırdan
+      // okur, bu tarama okuyamaz: komut adı gizli olabileceği için ad denetimi yetmez, engellenir.
+      if (csubEnd) { if (h !== pending[pending.length - 1]) heredocUnclear(); break; }
+    }
+    pending.length = 0;
+  }
+
+  // Bir komut listesi okur; endChar (')') görülünce döner.
+  // arith: liste $(( … )) ya da (( … )) içindedir (orada << kaydırma işlecidir, heredoc değildir) ya da açık bir
+  // ${ … } veya $[ … ] içinde ya da böyle bir listenin içinde başlar (bash ( ; | gibi karakterleri genişletmenin
+  // parçası okur): << belirsizdir. inner() iç içe listeye geçecek değerdir.
+  // outer: dıştaki listenin bekleyen heredoc'ları. bash komut konumundaki düz bir ( … ) alt kabuğunda onların
+  // gövdesini alt kabuğun içindeki ilk satır sonundan okur (cat <<EOF; ( ⏎ gövde ⏎ EOF ⏎ …); ((, ${x/( , $[( ,
+  // [[ =~ ( ve a[( içinde ( eşleşen çift olarak okunur ve gövde kapanış satırından sonra gelir. Komut konumunu
+  // lexer güvenle bilemez ([[ x =~ a|( , a[1|( ): outer beklerken iç listede biten satır her zaman belirsizdir.
+  // Bu tarama gövdeyi alt kabuktaki gibi orada okur; eşleşen çift okumasını lexOnce yapar (birleşim).
+  // $( … ) ve <( … ) outer almaz (bash orada okumaz).
+  // csub: liste bir $( … ) ya da <( … ) içindedir (skipHeredocs'a bak); düz ( … ) bunu dıştaki listeden alır.
+  function list(endChar, depth, arith = false, outer = null, csub = endChar === ')') {
+    let words = [];
+    let word = null;
+    // Sözcüğün yönlendirme işareti taşıyıp taşımadığı ve son iki karakteri eklenen parçadan izlenir: her
+    // & | < > karakterinde büyüyen sözcüğün tamamını taramak (düzenli ifade, includes) karesel olurdu.
+    let wordRedir = false;
+    let redirAdds = 0; // sözcüğe eklenen yönlendirme işaretli parça sayısı (süreç ikamesinde öneki ayırmak için)
+    let beforeRedir = null; // son yönlendirme parçası eklenmeden önceki sözcük (kopyalamadan öneki geri almak için)
+    let tail1 = '', tail2 = ''; // sözcüğün sondan ikinci ve son karakteri (metin kurmadan)
+    const pending = [];
+    // Bu listede açık kalan ${ ve $[ genişletmelerinin kapanışları (yığın): içlerinde << heredoc değildir (bash
+    // boşluk ve ; dahil hepsini genişletmenin parçası okur, bu yüzden sözcük bitince sıfırlanmaz). Yalnızca en
+    // içtekinin kapanışı yığından düşer (${x/]/…} içindeki ] bir şey kapatmaz); bash $[ … ] içinde düz [ … ]
+    // çiftlerini de sayar ($[a[0] << 1]), ${ … } içinde düz { saymaz. Kaçışlı ve tırnaklı karakterler sayılmaz
+    // (\} kapatmaz, \${ açmaz).
+    const paramStack = [];
+    let lastCh = '';
+    const inner = () => arith || paramStack.length > 0;
+    const add = (s, quotedPiece = false) => {
+      if (quotedPiece) lastCh = '';
+      for (let k = 0; !quotedPiece && k < s.length; k++) {
+        const ch = s[k];
+        if (ch === '{' && lastCh === '$') paramStack.push('}');
+        else if (ch === '[' && (lastCh === '$' || paramStack[paramStack.length - 1] === ']')) paramStack.push(']');
+        else if (paramStack.length && ch === paramStack[paramStack.length - 1]) paramStack.pop();
+        lastCh = ch;
+      }
+      const prev = word;
+      word = (word === null ? '' : word) + s;
+      if (s.includes(REDIR)) { beforeRedir = prev; wordRedir = true; redirAdds++; }
+      if (s.length >= 2) { tail1 = s[s.length - 2]; tail2 = s[s.length - 1]; } else if (s.length === 1) { tail1 = tail2; tail2 = s; }
+    };
+    // lastCh sözcük sınırında sıfırlanır: $ ve { ayrı sözcüklerdeyse (true $ {) genişletme açılmaz.
+    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = ''; lastCh = ''; };
+    const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
+
+    while (i < src.length) {
+      const c = src[i];
+      // Liste aynı satırda kapanırsa ((cat <<EOF), $(cat <<EOF)) bash gövdeyi sonraki satırdan okur; bu liste onu
+      // okuyamaz ve gövde komut gibi taranırdı (gövdedeki kesme işareti sonrasını gizler): kalan metin belirsizdir.
+      // bash $( … ) ve ( … ) içinde ${ … } ile $[ … ]'yi eşleşen çift olarak okur: açık genişletmedeki ) listeyi
+      // kapatmaz, genişletmenin parçasıdır ($(echo ${x/)/<<EOF} …)).
+      // Yığın kabaca izlendiği için bu okuma da belirsiz sayılır.
+      if (endChar === ')' && c === ')' && paramStack.length) { unclear(i); add(c); i++; continue; }
+      if (endChar && c === endChar) { if (pending.length) unclear(i); i++; flushCmd(); return; }
+      if (c === '\n') {
+        i++; flushCmd();
+        // outer beklerken: belirsizdir ve bu okuma bash'in komut konumundaki alt kabuk okumasını izler (gövde burada
+        // okunur). Eşleşen çift okumasını ((, [[ =~ (, a[() lexOnce izler; ikisinin birleşimi iki durumu da kapsar.
+        if (outer && outer.length) unclear(i);
+        const all = outer && outer.length ? outer.splice(0).concat(pending.splice(0)) : pending;
+        // Açık bir ${ … } ya da $[ … ] satırlara yayılırsa bash gövdeyi genişletme kapandıktan sonraki satırdan okur.
+        if (all.length && paramStack.length) unclear(i);
+        else if (all.length) skipHeredocs(all, depth, csub);
+        continue;
+      }
+      if (c === esc) {
+        if (src[i + 1] === '\n') { i += 2; continue; } // satır devamı
+        if (src[i + 1] === '\r' && src[i + 2] === '\n') { i += 3; continue; }
+        if (i + 1 < src.length) add(escaped(src[i + 1]), true);
+        i += 2; continue;
+      }
+      // Yorumlar (yalnızca comments taramasında; bkz. lex): bash ve PowerShell'de sözcük başındaki #
+      // satır sonuna kadar (ters tırnak dilimi ayrı tarandığı için onun sonunda da biter), PowerShell'de
+      // <# … #> bloğu. Sözcüğün ortasındaki # (a#b, $#) sözcüğün parçasıdır.
+      if (comments && shell === 'ps' && c === '<' && src[i + 1] === '#' && word === null) {
+        const end = src.indexOf('#>', i + 2);
+        i = end < 0 ? src.length : end + 2;
+        continue;
+      }
+      if (comments && c === '#' && shell !== 'cmd' && word === null) {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (c === "'") { i++; add(single(), true); continue; }
+      if (c === '"') { i++; add(double(depth), true); continue; }
+      if (c === '$' && src[i + 1] === '(' && shell !== 'cmd') {
+        const ar = inner() || src[i + 2] === '(';
+        i += 2; add('$(…)');
+        // Sınırda iç içe inmeyi bırak ama metni atlama: içerik bu listede düz komut olarak taranır.
+        if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
+        continue;
+      }
+      if (c === '`' && shell === 'bash') { i++; add('`…`'); backtick(depth, false); continue; }
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
+      // ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırma ya da genişletmenin parçasıdır, heredoc değildir; bu
+      // bağlam yalnızca kabaca izlendiği için (kaçışlar, iç içe listeler) belirsiz sayılır.
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && (arith || paramStack.length)) unclear(i);
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && !arith && !paramStack.length) {
+        // bash ayırıcı olarak sözcüğün tamamını alır (boşluğa ya da ; & | < > ( ) karakterine kadar); tırnaklar ve
+        // ters bölüler kaldırılır, biri varsa gövde genişletilmez: <<x/cat → x/cat, <<EOF"x" → EOFx, <<x\cat → xcat.
+        // Kısa okunan ayırıcı gövdeyi bash'in bitirdiği satırdan sonra da sürdürüp sonraki komutları gizliyordu.
+        let j = i + 2;
+        const strip = src[j] === '-';
+        if (strip) j++;
+        while (src[j] === ' ' || src[j] === '\t') j++;
+        // Kurallar bash'inki: ters bölü + satır sonu (tırnaksız ve çift tırnak içinde) silinir; çift tırnak içinde
+        // ters bölü yalnızca " \ $ ` önünde kaçıştır; tek tırnak içi düzdür. Kapanmayan tırnakta heredoc sayılmaz
+        // (bash sözdizimi hatası verir; metin her zamanki gibi taranır). Her adımda j ilerler: doğrusal.
+        // $"…" çift tırnak gibi, $'…' tek tırnak gibi okunur ($ düşer; $'…' içinde \' ve \\ çözülür). Okunamayan
+        // ayırıcıda (başka bir ANSI-C kaçışı, $( ${ $[ ya da ters tırnak, tırnak içinde de; kapanmayan tırnak; boş
+        // sözcük) heredoc sayılmaz ve kalan metin belirsizdir.
+        const dstart = j;
+        let delim = '', quoted = false, ok = true;
+        while (ok && j < src.length) {
+          let d = src[j];
+          if (d === '\\' && src[j + 1] === '\n') { j += 2; continue; }
+          // extglob açıkken @( *( +( ?( !( ayırıcının parçasıdır; kapalıyken ( sözdizimi hatasıdır: ikisinde de okunamaz.
+          if (d === '(') { ok = false; break; }
+          if (/[ \t\n;&|<>)]/.test(d)) break;
+          if (d === '$' && src[j + 1] === "'") {
+            quoted = true; j += 2;
+            let closed = false;
+            while (j < src.length) {
+              const q = src[j];
+              if (q === "'") { closed = true; j++; break; }
+              if (q === '\\') {
+                const n = src[j + 1];
+                if (n === "'" || n === '\\') { delim += n; j += 2; continue; }
+                closed = false; break;
+              }
+              delim += q; j++;
+            }
+            if (!closed) { ok = false; break; }
+            continue;
+          }
+          if (d === '$' && src[j + 1] === '"') { j++; d = '"'; }
+          if (d === '`' || (d === '$' && /['"({[]/.test(src[j + 1] ?? ''))) { ok = false; break; }
+          if (d === "'") {
+            const e = src.indexOf("'", j + 1);
+            if (e < 0) { ok = false; break; }
+            delim += src.slice(j + 1, e); quoted = true; j = e + 1; continue;
+          }
+          if (d === '"') {
+            quoted = true; j++;
+            let closed = false;
+            while (j < src.length) {
+              const q = src[j];
+              if (q === '"') { closed = true; j++; break; }
+              if (q === '`' || (q === '$' && /[({[]/.test(src[j + 1] ?? ''))) break;
+              if (q === '\\' && j + 1 < src.length) {
+                const n = src[j + 1];
+                if (n === '\n') { j += 2; continue; }
+                if (n === '"' || n === '\\' || n === '$' || n === '`') { delim += n; j += 2; continue; }
+              }
+              delim += q; j++;
+            }
+            if (!closed) { ok = false; break; }
+            continue;
+          }
+          if (d === '\\') { quoted = true; delim += src[j + 1] ?? ''; j += 2; continue; }
+          delim += d; j++;
+        }
+        if (ok && j > dstart && (delim !== '' || quoted)) {
+          pending.push({ strip, delim, quoted });
+          flushWord(); words.push(HEREDOC); i = j; continue;
+        }
+        unclear(i);
+      }
+      if (shell === 'ps' && c === '@' && (src[i + 1] === "'" || src[i + 1] === '"') && /^[ \t]*\r?\n/.test(src.slice(i + 2, i + 40))) {
+        const close = '\n' + src[i + 1] + '@';
+        const end = src.indexOf(close, i);
+        add('@HERESTRING');
+        i = end < 0 ? src.length : end + close.length;
+        continue;
+      }
+      // PowerShell argüman kipinde komutun ortasındaki (ifade) değeri argüman olur: genişletilebilir yer
+      // tutucu olarak eklenir (güvenlik sözleşmesi reddeder), içi yine komut olarak taranır.
+      // bash süreç ikamesi <(…) / >(…): yönlendirme değil, bir dosya yoluna genişleyen sözcük parçasıdır
+      // (cat <(x), codex exec -o >(cat) -c …, -o 2>(cat): argüman 2/dev/fd/N, >/>(cat): hedef //dev/fd/N).
+      // Genişletilebilir yer tutucu olur (codex argümanında reddedilir), içi komut olarak taranır ve çağrı
+      // bölünmez: ) sonrasındaki sözcükler hâlâ aynı komutun argümanıdır. Sözcükteki tek yönlendirme bu
+      // işaretse (>(, 2>() işaret atılır ve sözcük argüman olur; sözcük zaten bir yönlendirmenin hedefiyse
+      // (>/>() olduğu gibi kalır. Önek kopyalanmadan geri alınır; tarama doğrusal kalır.
+      if (c === '(' && shell === 'bash' && word !== null && tail1 === REDIR && (tail2 === '<' || tail2 === '>')) {
+        if (redirAdds === 1) {
+          // Önek kopyalanmaz (x>(y)>(y)… zincirinde her kesim büyüyen sözcüğü kopyalayıp karesel oluyordu).
+          word = beforeRedir === '' ? null : beforeRedir; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = '';
+        }
+        i++; add('$(…)');
+        if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep();
+        continue;
+      }
+      if (c === '(' && shell === 'ps' && (words.length || word !== null)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, inner()); else tooDeep(); continue; }
+      // bash extglob (+(…), @(…), !(…), ?(…), *(…)): sözcüğün parçasıdır ve çalışırken dosya adlarına
+      // genişler (+(-m|x) → -m x). Genişletilebilir yer tutucu eklenir (codex argümanında reddedilir); içi
+      // yine komut olarak taranır. Gruptan sonra sözcük bölünür: ?(x)codex içindeki codex program adı olarak
+      // görünür kalsın (yoksa program adı gizlenir ve çağrı denetlenmez). Grup bir desendir: içindeki << heredoc
+      // değildir, belirsiz sayılır.
+      // extglob kapalıyken (bash -c varsayılanı) !( ayrılmış sözcük ! ve alt kabuktur: dıştaki heredoc'lar outer olarak
+      // geçer, grupta biten satır belirsizdir.
+      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) {
+        i++; add('$(…)');
+        if (pending.length && outer && outer.length) unclear(i);
+        if (depth < MAX_DEPTH) list(')', depth + 1, true, pending.length ? pending : outer, csub); else tooDeep();
+        flushWord(); continue;
+      }
+      if (c === '(') {
+        i++; flushCmd();
+        // Hem bu listenin hem dıştakinin bekleyen heredoc'u varsa sıra belirsizdir.
+        if (pending.length && outer && outer.length) unclear(i);
+        if (depth < MAX_DEPTH) list(')', depth + 1, inner() || src[i] === '(', pending.length ? pending : outer, csub); else tooDeep();
+        continue;
+      }
+      // >&, <&, 2>&1, &>log, &>>log: & yönlendirmenin parçasıdır, komut ayırıcı değil (yoksa sonraki
+      // sözcükler çağrının dışında kalır: codex exec 2>&1 -m <onaysız> denetlenmezdi).
+      // Yalnızca lexer'ın işaretlediği (tırnaksız) < ya da > sonrası: tırnaklı "x>"& yine ayırıcıdır.
+      if ((c === '&' || c === '|') && word !== null && tail1 === REDIR && (tail2 === '<' || tail2 === '>')) { add(REDIR + c); i++; continue; }
+      // &>log: önündeki sözcük ayrı bir argümandır (codex&>x exec …: program codex, yönlendirme &>x).
+      // cmd'de &> yönlendirme değildir: & komut ayırıcıdır (aşağıda).
+      if (c === '&' && src[i + 1] === '>' && shell !== 'cmd') { flushWord(); add(REDIR + c); i++; continue; }
+      // Gerçek yönlendirme: önündeki sözcük yalnızca dosya tanımlayıcısı (2>, &>, *>) değilse ayrı bir
+      // argümandır (-o>x: argüman -o, yönlendirme >x).
+      if (c === '>' || c === '<') {
+        // bash'te x<(…), -o2>(…), {a}>(…) tek sözcüktür (süreç ikamesi sözcüğün parçası): sözcük bölünmez.
+        if (word !== null && !wordRedir && !(shell === 'bash' && src[i + 1] === '(') && !/^(?:\d+|&|\*)$/.test(word)) flushWord();
+        add(REDIR + c); i++; continue;
+      }
+      if (c === ';' || c === '&' || c === '|' || c === ')') { i++; flushCmd(); continue; }
+      if (c === ',' && shell === 'ps') { i++; flushWord(); continue; } // PowerShell dizi elemanları: 'a','b'
+      if (c === ' ' || c === '\t' || c === '\r') { i++; flushWord(); continue; }
+      add(c); i++;
+    }
+    flushCmd();
+  }
+
+  // bash ters tırnak ikamesini ham metinde ilk kaçışsız ` ile bitirir (içindeki tırnak, yorum ya da heredoc
+  // ondan sonrasına taşamaz). Aradaki dilim \` \\ \$ (çift tırnak içinde \" de) kaçışları çözülerek ayrı bir betik
+  // olarak taranır; tarama kapanıştan sonra sürer. Kapanmayan ` sözdizimi hatasıdır; kalan metin yine taranır.
+  // Çift tırnak içinde bash \" kaçışını çözer; ama ters tırnak "${x:-…}", ${x+…}, ${x[…]} gibi bir genişletmenin
+  // içindeyse çözmez. Lexer bunu izlemediği için \" içeren gövde iki okumayla taranır (\" çözülmüş ve korunmuş);
+  // gövdenin sınırı ikisinde de aynıdır ve bash hangisini okursa okusun çağrı sözcüklerde görünür.
+  function backtick(depth, inDouble) {
+    let dq = false;
+    let body = '', raw = '';
+    let j = i;
+    while (j < src.length && src[j] !== '`') {
+      if (src[j] === '\\' && j + 1 < src.length) {
+        const n = src[j + 1];
+        if (inDouble && n === '"') dq = true;
+        body += n === '`' || n === '\\' || n === '$' || (inDouble && n === '"') ? n : '\\' + n;
+        raw += n === '`' || n === '\\' || n === '$' ? n : '\\' + n;
+        j += 2; continue;
+      }
+      body += src[j]; raw += src[j]; j++;
+    }
+    i = Math.min(j + 1, src.length);
+    if (depth >= MAX_DEPTH) tooDeep();
+    for (const t of dq ? [body, raw] : [body]) {
+      const key = `${depth}|${comments ? 1 : 0}|${t}`;
+      if (rawSeen.has(key)) continue;
+      rawSeen.add(key);
+      heredocWork += t.length;
+      if (heredocWork > 2 * SCAN_BUDGET) tooComplex();
+      for (const w of lexOnceRaw(t, shell, comments, depth + 1)) out.push(w);
+    }
+  }
+
+  function single() {
+    let s = '';
+    while (i < src.length) {
+      const c = src[i++];
+      if (c === "'") {
+        if (shell === 'ps' && src[i] === "'") { s += "'"; i++; continue; } // PowerShell: '' → '
+        return s;
+      }
+      s += c;
+    }
+    return s;
+  }
+
+  function double(depth) {
+    let s = '';
+    while (i < src.length) {
+      const c = src[i];
+      if (c === '"') {
+        i++;
+        if (shell === 'ps' && src[i] === '"') { s += '"'; i++; continue; } // PowerShell: "" → "
+        return s;
+      }
+      if (shell === 'bash' && c === '\\' && /["\\$`\n]/.test(src[i + 1] || '')) { s += src[i + 1]; i += 2; continue; }
+      if (shell === 'ps' && c === '`' && i + 1 < src.length) { s += escaped(src[i + 1]); i += 2; continue; }
+      if (shell !== 'cmd' && c === '$' && src[i + 1] === '(') {
+        const ar = src[i + 2] === '(';
+        i += 2; s += '$(…)';
+        // Sınırda dizgiyi burada bitir: kalan metin komut olarak taranır, atlanmaz.
+        if (depth < MAX_DEPTH) list(')', depth + 1, ar); else tooDeep();
+        continue;
+      }
+      if (shell === 'bash' && c === '`') { i++; s += '`…`'; backtick(depth, true); continue; }
+      s += c; i++;
+    }
+    return s;
+  }
+
+  if (heredocBody) {
+    while (i < src.length) {
+      const c = src[i];
+      if (c === '\\') { i += 2; continue; }
+      if (c === '$' && src[i + 1] === '(') { const ar = src[i + 2] === '('; i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1, ar); else tooDeep(); continue; }
+      if (c === '`') { i++; backtick(depth0, false); continue; }
       i++;
     }
   } else list(null, depth0);

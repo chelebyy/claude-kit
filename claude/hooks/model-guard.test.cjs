@@ -1370,6 +1370,72 @@ test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak
   for (const c of [`bash -c 'echo \u201Ca; ${U}; echo \u201D'`, `cmd /c 'echo \u201C & ${U} & echo \u201D'`]) denied(ps(c), /unapproved/);
 });
 
+test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
+  const U = 'codex exec -m gpt-0-unapproved -';
+  const D = /unapproved|cannot be read/;
+  for (const c of [
+    // bash'te ölçüldü: ters tırnak ikamesi ham metindeki ilk kaçışsız ` ile biter; içindeki tırnak ya da heredoc taşmaz.
+    `echo \`'\`; ${U}`, `echo "\`'\`"; ${U}`, `echo \`cat <<'EOF'\nhi\n\`; ${U}\nEOF`, `echo "\`cat <<EOF\nhi\n\`"; ${U}\nEOF`,
+    // bash 5.3: $( … ) ve <( … ) içinde sınırlayıcıyla başlayıp sonra ) içeren satır heredoc'u bitirir.
+    `echo "$(cat <<'EOF'\nmsg\nEOF)"\n${U}\nEOF`, `x=$(cat <<EOF\nhi\nEOF)\n${U}\nEOF`, `x=$(cat <<EOF\nhi\nEOF ${U} )\nEOF`,
+    `cat <(cat <<'EOF'\nhi\nEOF)\n${U}\nEOF`, `x=$(cat <<-EOF\nhi\n\tEOF)\n${U}\nEOF`, `echo "$(cat <<EOF\nhi\nEOFx)"\n${U}\nEOF`,
+    // Araya düz ( … ) ya da { … } girse de kural çevredeki $( … ) / <( … ) için geçerlidir.
+    `echo $( ( cat <<EOF\nEOF)\n${U}\nEOF\n) )`, `echo $( { cat <<EOF\nEOF)\n${U}\nEOF\n} )`, `cat <( ( cat <<EOF\nEOF)\n${U}\nEOF\n) )`,
+    // Dıştaki heredoc'un gövdesi düz ( … ) alt kabuğun ilk satırından ya da satırlara yayılan ${ }/$[ ] kapandıktan sonra okunur.
+    `cat <<EOF; (\n'\nEOF\n${U}\n)`, `cat <<EOF && (\n'\nEOF\n${U}\n)`, `cat <<EOF; if (\n'\nEOF\n${U}\n) then :; fi`, `cat <<EOF; ( (\n'\nEOF\n${U}\n) )`,
+    // Yalnızca komut konumundaki ( … ) alt kabuk gövdeyi erken okur; ((, ${x/( , $[( , [[ =~ ( ve a[( içinde gövde
+    // kapanış satırından sonra gelir (bash 5.3'te ölçüldü). Lexer komut konumunu güvenle bilemez: belirsizdir.
+    `cat <<EOF; [[ x =~ a|(\nEOF\n) ]]\n'\nEOF\n${U} #'`, `cat <<EOF; a[1|(\nEOF\n)]=x\n'\nEOF\n${U} #'`,
+    `cat <<EOF; [[ x =~ (a|(\nEOF\n)) ]]\n'\nEOF\n${U} #'`, `cat <<EOF; a=([1|(\nEOF\n)]=x)\n'\nEOF\n${U} #'`,
+    `cat <<EOF; a[( (\n1\n) )]=x; ${U}\nEOF`, `cat <<EOF; [[ x =~ ( ( (\n) ) ) ]]; ${U}\nEOF`,
+    // extglob kapalıyken !( ayrılmış sözcük ! ve alt kabuktur; extglob grubu da iç içe ( … ) gibi belirsizdir.
+    // Çift tırnak içindeki ${x:-…}, ${x+…}, ${x[…]} genişletmesinde bash ters tırnaktaki \" kaçışını çözmez.
+    `echo "\${x:-\`echo \\"; ${U}; echo \\"\`}"`, `x=1; echo "\${x+\`echo \\"; ${U}; echo \\"\`}"`, `echo "\${x[\`echo \\"; ${U}; echo \\"\`]}"`,
+    `cat <<EOF; !(\n'\nEOF\n${U}\n)`, `cat <<EOF && !(\n'\nEOF\n${U}\n)`, `cat <<EOF; { !(\n'\nEOF\n${U}\n) }`, `echo $(cat <<EOF; !(\n'\nEOF\n${U}\n))`,
+    `cat <<EOF; ((\n1\n)); ${U}\nEOF`, `cat <<'EOF'; for ((\ni=0;i<1;i++\n)); do ${U}; done\nEOF`, `cat <<EOF; ( ((\n1\n)); ${U}\nEOF\n)`,
+    `cat <<EOF \${x/(\n)/}; ${U}\nEOF`, `cat <<EOF; x=\${y:-(\n)}; ${U}\nEOF`, `cat <<EOF; echo $[(\n1)]; ${U}\nEOF`,
+    `cat <<EOF; [[ x =~ (\n) ]]; ${U}\nEOF`, `cat <<EOF; a[(\n1)]=x; ${U}\nEOF`,
+    `cat <<EOF \${x/\nEOF\n}\n'\nEOF\n${U}`, `cat <<EOF $[1+\nEOF\n1]\n'\nEOF\n${U}`, `cat <<EOF \${x/(/}\n'\nEOF\n${U}`,
+    // extglob grubu bir desendir: içindeki << heredoc değildir.
+    `shopt -s extglob\n: @(<<x\n)\n${U}\nx`,
+  ]) denied(bash(c), D);
+  // Belirsiz sayılan yerde heredoc atılmaz: gövde bash gibi kapanış satırından sonra okunur, böylece adı gizli
+  // çağrılar (pwsh -enc, cmd /c co^dex) da görünür kalır. Çift tırnaklı genişletmedeki ters tırnak iki okumayla taranır.
+  for (const c of [
+    `cat <<E; (( 1 +\n 2 ))\nbody '\nE\npwsh -enc ZQBjAGgAbwA=\n'`, `cat <<E; echo \${x:-a\nb}\nbody '\nE\npwsh -enc ZQBjAGgAbwA=\n'`,
+    `cat <<E; [[ x =~ (a|\nb) ]]\nbody '\nE\ncmd /c co^dex exec -m gpt-0-unapproved\n'`,
+    `echo "\${x:-\`echo \\"; pwsh -enc ZQBjAGgAbwA=; echo \\"\`}"`, `echo "\${x[\`echo \\"; cmd /c co^dex exec -m gpt-0-unapproved; echo \\"\`]}"`,
+    // $( … ) içinde EOF) satırı heredoc'u bitirir: sonrası komuttur, gövde sayılmaz.
+    `x=$(cat <<'E'\nbody\nE)\ncmd /c co^dex exec -m gpt-0-unapproved -\nE\n)`, `x=$(cat <<E\nbody\nE\\\n)\ncmd /c co^dex exec -m gpt-0-unapproved -\nE\n)`,
+    `x=$(cat <<-E\nbody\n\tE)\npwsh -enc ZQBjAGgAbwA=\nE\n)`, `echo "$(cat <<'E'\nmsg\nE)"\ncmd /c co^dex exec -m gpt-0-unapproved -\nE`,
+    // İki okuma birlikte: alt kabukta erken okunan dış heredoc (ham okuma) ve !( içindeki ya da $${ sonrasındaki
+    // heredoc (ana okuma).
+    `cat <<EOF; (\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n)\n'\nEOF`, `cat <<EOF; !(\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n)`,
+    // EOF) satırı bir heredoc'u bitirirken aynı satırda başka heredoc bekliyorsa engellenir.
+    `x=$(cat <<A <<'B'\nA)\n'\nB\ncmd /c co^dex exec -m gpt-0-unapproved -`, `cat <(cat <<A <<'B'\nA)\n'\nB\npwsh -enc ZQBjAGgAbwA=`,
+    `echo start\n!(cat <<EOF\nit's\nEOF\npwsh -enc ZQBjAGgAbwA=\n)`, `cat <<EOF $\$\{\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n: "'"`,
+  ]) denied(bash(c), /EncodedCommand|unapproved|cannot be read/);
+  for (const c of [
+    `git commit -m "$(cat <<'EOF'\n${U}\nEOF\n)"`, `gh pr create --body "$(cat <<'EOF'\nnotes ${U}\nit's\nEOF\n)"`, `x=$(cat <<'EOF'\n${U}\nEOF\n); echo "$x"`,
+    `echo \`date\` <<'EOF'\n${U}\nEOF`, `cat <<'EOF'; (true)\n${U}\nEOF`,
+    `echo \`echo \\\`echo hi\\\`\`; cat <<'EOF'\n${U}\nEOF`, `x=\`cat <<'EOF'\n${U}\nEOF\n\``,
+    // En dıştaki düz ( … ) alt kabukta ve ters tırnak içinde EOF) satırı gövdedir (bash 5.3'te ölçüldü).
+    `(git commit -F - <<'EOF'\nEOF) ${U}\nEOF\n)`,
+    // Markdown ters tırnağında \" geçen commit mesajı (Claude imzalı) yanlış alarm vermez.
+    `git commit -m "guard: handle \`\\"\` in backtick bodies\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`, `echo \`cat <<EOF\nEOF)\n${U}\nEOF\n\``,
+  ]) allowed(bash(c));
+  // Ters tırnak dilimleri iç içe olsa da doğrusal taranır; \" içeren gövdenin iki okuması iç içe katlanmaz.
+  const esc = t => t.replace(/[\\`$]/g, x => '\\' + x);
+  let dqNest = ': ' + 'a '.repeat(6000);
+  for (let k = 0; k < 12; k++) dqNest = ': "`' + esc(dqNest) + ' \\"\\"`"';
+  // Çok sayıda komut listesi de engellenir (ek taramanın listeleri push(...x) ile eklenince RangeError atıyordu).
+  for (const many of ['echo ' + '`a`'.repeat(200000) + '; ' + U, 'echo `' + 'x\\`'.repeat(30) + '`; ' + U, dqNest + '\n' + U, ':;'.repeat(200000) + U]) {
+    const t0 = Date.now();
+    denied(bash(many), /unapproved|too large|too deep|cannot be read/);
+    assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+  }
+});
+
 test('süreç ikamesi zinciri doğrusal taranır', () => {
   const c = 'cat x' + '>(y)'.repeat(40000) + '; codex exec -m gpt-0-unapproved -';
   const t0 = Date.now();
