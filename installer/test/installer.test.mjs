@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   mergeSettings, inspectCodexTier, fixCodexTier, answersFromFlags, renderProfile,
   hookCommand, FILES, compareVersions, parseAnswer, QUESTIONS, ADVISOR_MODEL,
-  renderManagedSettings, inspectManaged, managedInstallCommand, MANAGED_STAGE_PATH,
+  renderManagedSettings, inspectManaged, managedInstallCommand, MANAGED_STAGE_PATH, CREDENTIAL_DENY,
 } from '../core.mjs';
 import { inspectMachine, buildPlan, applyPlan, resolveExe, runCommand, stableNodePath, rulesInstallSkillsUnasked, managedSteps } from '../system.mjs';
 // Bu dosyanın bütün geçici klasörleri tek bir kökün altında; testler bitince kök silinir (izni kısılmış klasörler dahil).
@@ -86,6 +86,95 @@ test('mergeSettings: beklenmeyen yapıdaki ayarı birleştirmez (hooks dizi, all
   assert.throws(() => mergeSettings({ hooks: { PreToolUse: {} } }, base, ctx, null), /hooks.PreToolUse/);
   assert.throws(() => mergeSettings({ permissions: { allow: {} } }, base, ctx, null), /permissions.allow/);
   assert.throws(() => mergeSettings({ permissions: [] }, base, ctx, null), /permissions/);
+});
+
+test('mergeSettings: kimlik dosyası deny kuralları istenirse eklenir, makinedeki kurallar korunur, ikinci çalışma değişiklik bulmaz', () => {
+  // Liste kullanıcıyla tek tek kararlaştırıldı; bir kural sessizce düşerse ya da genişlerse bu test söyler.
+  assert.deepEqual(CREDENTIAL_DENY, [
+    'Read(~/.ssh/**)', 'Read(~/.aws/**)', 'Read(~/.gnupg/**)', 'Read(~/.netrc)', 'Read(~/.npmrc)',
+    'Read(~/.docker/config.json)', 'Read(~/.config/gh/hosts.yml)', 'Read(~/.codex/auth.json)',
+    'Read(~/.claude/.credentials.json)', 'Read(~/.config/configstore/firebase-tools.json)',
+    'Read(~/.gemini/config/mcp_config.json)',
+  ]);
+  const a = { ...base, credDeny: true };
+  const fresh = mergeSettings({}, a, ctx, null);
+  assert.deepEqual(fresh.settings.permissions.deny, CREDENTIAL_DENY);
+  assert.ok(fresh.notes.some(n => n.includes('permissions.deny') && n.includes('11')), fresh.notes.join(' | '));
+  // Makinedeki kurallar yerinde ve sırasında kalır; zaten olan kural ikinci kez yazılmaz.
+  const cur = { permissions: { deny: ['Bash(rm *)', 'Read(~/.aws/**)'], ask: ['Bash(git clean *)'], allow: ['Bash(ls)'] } };
+  const first = mergeSettings(cur, a, ctx, null);
+  assert.deepEqual(first.settings.permissions.deny.slice(0, 2), ['Bash(rm *)', 'Read(~/.aws/**)']);
+  assert.equal(first.settings.permissions.deny.length, 1 + CREDENTIAL_DENY.length);
+  assert.equal(new Set(first.settings.permissions.deny).size, first.settings.permissions.deny.length, 'yinelenen kural olmamalı');
+  for (const r of CREDENTIAL_DENY) assert.ok(first.settings.permissions.deny.includes(r), r);
+  assert.deepEqual(first.settings.permissions.ask, ['Bash(git clean *)']);
+  assert.deepEqual(first.settings.permissions.allow, ['Bash(ls)']);
+  assert.deepEqual(cur.permissions.deny, ['Bash(rm *)', 'Read(~/.aws/**)'], 'girdi nesnesi değişmemeli');
+  const second = mergeSettings(first.settings, a, ctx, null);
+  assert.deepEqual(second.notes, []);
+  assert.deepEqual(second.settings, first.settings);
+});
+
+test('mergeSettings: kimlik dosyası deny kuralları istenmezse deny listesine dokunulmaz, var olan kural kaldırılmaz', () => {
+  for (const credDeny of [false, undefined]) {
+    const a = { ...base, credDeny };
+    assert.equal(mergeSettings({}, a, ctx, null).settings.permissions.deny, undefined, 'istenmeden boş bir deny dizisi bile yazılmaz');
+    const kept = mergeSettings({ permissions: { deny: [...CREDENTIAL_DENY, 'Bash(rm *)'] } }, a, ctx, null);
+    assert.deepEqual(kept.settings.permissions.deny, [...CREDENTIAL_DENY, 'Bash(rm *)'], 'kit kendi kuralını kullanıcınınkinden ayıramaz; "hayır" hiçbir kuralı kaldırmaz');
+    assert.ok(!kept.notes.some(n => n.includes('deny')));
+  }
+});
+
+test('mergeSettings: permissions.deny dizi değilse birleştirmez', () => {
+  for (const credDeny of [true, false]) {
+    const a = { ...base, credDeny };
+    assert.throws(() => mergeSettings({ permissions: { deny: {} } }, a, ctx, null), /permissions\.deny/);
+    assert.throws(() => mergeSettings({ permissions: { deny: 'Read(~/.ssh/**)' } }, a, ctx, null), /permissions\.deny/);
+    assert.throws(() => mergeSettings({ permissions: { deny: null } }, a, ctx, null), /permissions\.deny/);
+  }
+});
+
+test('answersFromFlags: --cred-deny isteğe bağlıdır; verilmezse hayır sayılır, önceki kuralların varlığına bağlı değildir', () => {
+  const m = { codexOnPath: true, codexTier: { needsFix: false }, hasAutoEnv: true, rulesConflict: () => false };
+  const none = answersFromFlags(fullFlags, m);
+  assert.deepEqual(none.errors, []);
+  assert.equal(none.answers.credDeny, false);
+  const yes = answersFromFlags({ ...fullFlags, 'cred-deny': 'yes' }, m);
+  assert.deepEqual(yes.errors, []);
+  assert.equal(yes.answers.credDeny, true);
+  assert.ok(answersFromFlags({ ...fullFlags, 'cred-deny': 'belki' }, m).errors.some(e => e.startsWith('--cred-deny geçersiz')));
+  const q = QUESTIONS.find(x => x.key === 'credDeny');
+  assert.equal(q.ask, undefined, 'soru her kurulumda sorulur: cevap ikinci çalışmada kendiliğinden "hayır"a dönmemeli (doctor kayıttaki cevabı okur)');
+});
+
+test('kurulum ve doctor: kimlik dosyası deny kuralları yazılır, ikinci plan değişiklik bulmaz, silinen kuralı doctor uyarır', async () => {
+  const { doctor } = await import('../doctor.mjs');
+  const run = () => ({ ok: true, output: '2.1.400 (Claude Code)' });
+  const home = tmpHome();
+  const a = { ...base, credDeny: true };
+  const p = plan(home, a);
+  applyPlan(p.steps, a, p.m, { run: () => ({ ok: true, output: '' }) });
+  const file = path.join(home, '.claude/settings.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).permissions.deny, CREDENTIAL_DENY);
+  assert.deepEqual(plan(home, a).steps.filter(s => ['create', 'update'].includes(s.status)).map(s => s.label), []);
+  const check = () => doctor({ home, kitRoot, run }).find(c => c.id === 'cred-deny');
+  assert.equal(check().status, 'ok');
+  const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+  s.permissions.deny = s.permissions.deny.filter(r => r !== 'Read(~/.ssh/**)' && r !== 'Read(~/.codex/auth.json)');
+  writeJson(file, s);
+  const warned = check();
+  assert.equal(warned.status, 'warn', 'eksik kural kurulumu bozmaz: hata değil uyarı');
+  assert.ok(warned.msg.includes('Read(~/.ssh/**)') && warned.msg.includes('Read(~/.codex/auth.json)'), warned.msg);
+  assert.ok(!warned.msg.includes('Read(~/.aws/**)'), 'yalnızca eksik kurallar listelenir');
+  s.permissions.deny = 'bozuk';
+  writeJson(file, s);
+  assert.equal(check().status, 'warn', 'dizi olmayan deny doctor\'ı çökertmez');
+  // Kural istenmemiş kurulumda doctor bu konuda sessiz kalır.
+  const home2 = tmpHome();
+  const p2 = plan(home2, base);
+  applyPlan(p2.steps, base, p2.m, { run: () => ({ ok: true, output: '' }) });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home2, '.claude/settings.json'), 'utf8')).permissions.deny, undefined);
+  assert.equal(doctor({ home: home2, kitRoot, run }).find(c => c.id === 'cred-deny'), undefined);
 });
 
 test('mergeSettings: hook komutunda kabukta genişleyen karakterli Node ya da ev yolu reddedilir', () => {
