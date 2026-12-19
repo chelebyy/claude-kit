@@ -3,12 +3,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   mergeSettings, inspectCodexTier, fixCodexTier, answersFromFlags, renderProfile,
   hookCommand, FILES, compareVersions, parseAnswer, QUESTIONS, ADVISOR_MODEL,
+  renderManagedSettings, inspectManaged, managedInstallCommand, MANAGED_STAGE_PATH,
 } from '../core.mjs';
 import { inspectMachine, buildPlan, applyPlan, resolveExe, runCommand, stableNodePath, rulesInstallSkillsUnasked } from '../system.mjs';
 // Bu dosyanın bütün geçici klasörleri tek bir kökün altında; testler bitince kök silinir (izni kısılmış klasörler dahil).
@@ -195,8 +197,9 @@ test('compareVersions', () => {
   assert.equal(compareVersions('2.0.999', '2.1.0'), -1);
 });
 
-function plan(home, a) {
-  const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka') });
+// Yönetilen ayar dosyası testlerde makinenin gerçek dosyası değil, ev klasöründeki bir yoldur.
+function plan(home, a, managedFile = path.join(home, 'managed-settings.json')) {
+  const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka'), managedFile });
   return { m, steps: buildPlan(a, m) };
 }
 
@@ -785,4 +788,113 @@ test('uygulama: settings.json onaydan önce okunamaz hale gelirse (yerinde klas�
   assert.equal(r.aborted, true);
   assert.deepEqual(calls, []);
   assert.deepEqual(fs.readdirSync(path.join(home, '.claude')), ['settings.json']);
+});
+
+test('yönetilen ayar: model-guard kaydı kullanıcı ayarındakiyle birebir aynıdır (Claude Code tek kez çalıştırır)', () => {
+  const { settings } = mergeSettings(null, base, ctx);
+  const user = settings.hooks.PreToolUse.find(g => g.hooks.some(h => h.command.includes('model-guard.cjs')));
+  const managed = JSON.parse(renderManagedSettings(ctx));
+  assert.deepEqual(Object.keys(managed), ['hooks']);
+  assert.deepEqual(managed.hooks.PreToolUse, [{ matcher: user.matcher, hooks: user.hooks.filter(h => h.command.includes('model-guard.cjs')) }]);
+  assert.equal(managed.hooks.PreToolUse[0].hooks[0].onFailure, 'block');
+});
+
+test('yönetilen ayar: dosyanın durumu ayırt edilir', () => {
+  const want = renderManagedSettings(ctx);
+  assert.equal(inspectManaged(null, ctx), 'absent');
+  assert.equal(inspectManaged(want, ctx), 'same');
+  assert.equal(inspectManaged(want.replace(/\n/g, '\r\n'), ctx), 'same');
+  assert.equal(inspectManaged(want.replace('/usr/bin/node', '/opt/node-27/bin/node'), ctx), 'ours', 'Node taşındı');
+  assert.equal(inspectManaged(renderManagedSettings({ ...ctx, home: '/home/baska' }), ctx), 'foreign', 'başka bir ev klasörünün kaydı kitin değil');
+  const extra = JSON.parse(want); extra.permissions = { deny: ['Bash(rm:*)'] };
+  assert.equal(inspectManaged(JSON.stringify(extra), ctx), 'foreign');
+  const other = JSON.parse(want); other.hooks.PreToolUse[0].hooks.push({ type: 'command', command: 'audit.sh' });
+  assert.equal(inspectManaged(JSON.stringify(other), ctx), 'foreign');
+  assert.equal(inspectManaged('{', ctx), 'invalid');
+  assert.match(managedInstallCommand('/home/ayse/.claude/kit/managed-settings.json', 'linux'),
+    /^sudo mkdir -p '\/etc\/claude-code' && sudo install -m 644 -o root -g root '\/home\/ayse\/\.claude\/kit\/managed-settings\.json' '\/etc\/claude-code\/managed-settings\.json'$/);
+  assert.match(managedInstallCommand('/Users/ayse/.claude/kit/managed-settings.json', 'darwin'), /-g wheel .*'\/Library\/Application Support\/ClaudeCode\/managed-settings\.json'$/);
+});
+
+test('yönetilen ayar: soru isteğe bağlıdır, desteklenmeyen işletim sisteminde sorulmaz', () => {
+  const m = { codexOnPath: true, codexTier: { needsFix: false }, hasAutoEnv: true, rulesConflict: () => false, managedSupported: true };
+  assert.equal(answersFromFlags(fullFlags, m).answers.managedGuard, false);
+  assert.equal(answersFromFlags({ ...fullFlags, 'managed-guard': 'yes' }, m).answers.managedGuard, true);
+  assert.equal(answersFromFlags({ ...fullFlags, 'managed-guard': 'yes' }, { ...m, managedSupported: false }).answers.managedGuard, false);
+});
+
+test('yönetilen ayar: kurulum dosyayı hazırlar, sudo çalıştırmaz; komut hazırlanan dosyanın özetini denetler', () => {
+  const home = tmpHome();
+  const managedFile = path.join(home, 'etc', 'managed-settings.json');
+  const a = { ...base, managedGuard: true };
+  const p = plan(home, a, managedFile);
+  const step = p.steps.find(s => s.group === 'yönetim');
+  assert.equal(step.status, 'manual');
+  const calls = [];
+  const { results } = applyPlan(p.steps, a, p.m, { run: argv => { calls.push(argv); return { ok: true, output: '' }; } });
+  assert.deepEqual(calls, []);
+  assert.equal(results.find(r => r.group === 'yönetim').result, 'manual');
+  const stage = path.join(home, MANAGED_STAGE_PATH);
+  const content = fs.readFileSync(stage, 'utf8');
+  assert.equal(content, renderManagedSettings({ home, platform: p.m.platform, nodePath: p.m.nodePath }));
+  if (process.platform !== 'win32') assert.equal(fs.statSync(stage).mode & 0o777, 0o600);
+  const sum = crypto.createHash('sha256').update(content).digest('hex');
+  assert.ok(step.manual.startsWith(`echo '${sum}  ${stage}' | `), step.manual);
+  assert.ok(!fs.existsSync(managedFile), 'kurulum yönetilen dosyaya kendisi yazmamalı');
+  // Kullanıcı komutu çalıştırdı: ikinci planda adım "güncel".
+  fs.mkdirSync(path.dirname(managedFile), { recursive: true });
+  fs.copyFileSync(stage, managedFile);
+  assert.equal(plan(home, a, managedFile).steps.find(s => s.group === 'yönetim').status, 'same');
+  // Node taşındı: yeniden hazırlanır ve komut yeniden gösterilir.
+  const moved = plan(home, a, managedFile);
+  moved.m.nodePath = path.join(home, 'node-yeni', 'node');
+  const again = buildPlan(a, moved.m).find(s => s.group === 'yönetim');
+  assert.equal(again.status, 'manual');
+  assert.ok(again.stage && again.manual.includes('sudo install'));
+  // Dosyada kitin olmayan ayarlar varsa üzerine yazılacak komut verilmez, elle birleştirilir.
+  fs.writeFileSync(managedFile, JSON.stringify({ permissions: { deny: ['Bash(rm:*)'] } }));
+  const foreign = plan(home, a, managedFile).steps.find(s => s.group === 'yönetim');
+  assert.ok(!foreign.manual.includes('sudo install') && foreign.manual.includes('sudoedit'), foreign.manual);
+  // Seçilmediyse ve kitin kaydı duruyorsa kaldırma komutu gösterilir; başka bir dosyaya dokunulmaz.
+  fs.copyFileSync(stage, managedFile);
+  assert.match(plan(home, { ...base, managedGuard: false }, managedFile).steps.find(s => s.group === 'yönetim').manual, /sudo rm/);
+  fs.writeFileSync(managedFile, JSON.stringify({ permissions: {} }));
+  assert.equal(plan(home, { ...base, managedGuard: false }, managedFile).steps.filter(s => s.group === 'yönetim').length, 0);
+});
+
+test('yönetilen ayar: okunamayan dosya için izin düzeltmesi gösterilir', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'POSIX izni ya da root' }, () => {
+  const home = tmpHome();
+  const managedFile = path.join(home, 'managed-settings.json');
+  fs.writeFileSync(managedFile, '{}', { mode: 0o000 });
+  const step = plan(home, { ...base, managedGuard: true }, managedFile).steps.find(s => s.group === 'yönetim');
+  assert.match(step.manual, /chmod 644/);
+  assert.ok(!step.stage);
+});
+
+test('yönetilen ayar: bir kit dosyası yazılamazsa dosya hazırlanmaz', () => {
+  const home = tmpHome();
+  fs.mkdirSync(path.join(home, '.claude/hooks/model-guard.cjs'), { recursive: true });
+  const a = { ...base, managedGuard: true };
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: path.join(home, 'managed-settings.json') });
+  const { results } = applyPlan(buildPlan(a, m), a, m, { run: () => ({ ok: true, output: '' }) });
+  assert.equal(results.find(r => r.group === 'yönetim').result, 'fail');
+  assert.ok(!fs.existsSync(path.join(home, MANAGED_STAGE_PATH)));
+});
+
+test('doctor: yönetilen ayardaki model-guard kaydını denetler', async () => {
+  const { doctor } = await import('../doctor.mjs');
+  const home = tmpHome();
+  const managedFile = path.join(home, 'managed-settings.json');
+  const a = { ...base, managedGuard: true };
+  const p = plan(home, a, managedFile);
+  applyPlan(p.steps, a, p.m, { run: () => ({ ok: true, output: '' }) });
+  const run = () => ({ ok: true, output: '2.1.400 (Claude Code)' });
+  const check = () => doctor({ home, kitRoot, run, managedFile }).find(c => c.id === 'managed-guard');
+  assert.equal(check().status, 'warn', 'seçildi ama sudo komutu çalıştırılmadı');
+  fs.copyFileSync(path.join(home, MANAGED_STAGE_PATH), managedFile);
+  assert.equal(check().status, 'ok');
+  fs.writeFileSync(managedFile, fs.readFileSync(managedFile, 'utf8').replace(JSON.stringify(p.m.nodePath.replace(/\\/g, '/')).slice(1, -1), '/opt/eski/node'));
+  assert.equal(check().status, 'fail', 'Node taşındıysa kayıt eski');
+  fs.writeFileSync(managedFile, '{');
+  assert.equal(check().status, 'fail');
 });

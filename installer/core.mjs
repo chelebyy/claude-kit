@@ -109,6 +109,10 @@ export const QUESTIONS = [
   { key: 'mcp', flag: 'mcp', type: 'multi', choices: Object.keys(MCP), text: 'Hangi MCP sunucuları eklensin?',
     help: 'Anahtar isteyenler (context7, exa) için çalıştıracağın komut gösterilir; anahtarı programa vermezsin.',
     def: () => ['context7', 'exa'] },
+  { key: 'managedGuard', flag: 'managed-guard', type: 'bool',
+    text: 'model-guard yönetilen ayarlara da (managed settings) yazılsın mı? Bir projenin "disableAllHooks" ayarı onu kapatamaz; dosyayı sudo ile senin kopyalaman gerekir.',
+    help: 'Kurulum dosyayı hazırlar ve çalıştıracağın tek sudo komutunu gösterir. Makinedeki bütün Claude oturumlarını etkiler; Node başka yere taşınırsa komut yeniden çalıştırılır.',
+    ask: (a, c) => !!c.managedSupported, skip: false, def: () => true, optional: true },
   { key: 'onConflict', flag: 'on-conflict', type: 'choice', choices: ['replace', 'keep'],
     text: 'Makinedeki CLAUDE.md / AGENTS.md kitten farklıysa: replace (yedek alıp değiştir) mi, keep (koru) mu?',
     ask: (a, c) => c.rulesConflict(a), skip: 'keep', def: () => 'replace' },
@@ -179,6 +183,54 @@ export const hookScriptPath = (home, script) => `${slash(home)}/.claude/hooks/${
 // komut çalışmaz; doctor bunu yakalar, kurulumu yeniden çalıştırmak düzeltir.
 export function hookCommand(home, script, nodePath) {
   return `"${slash(nodePath)}" "${hookScriptPath(home, script)}"`;
+}
+
+// Kitin bir hook için yazdığı kayıt. Kullanıcı ayarındaki ve yönetilen ayardaki model-guard kaydı bu
+// fonksiyondan gelir ve birebir aynıdır: Claude Code aynı kaydı birden çok ayar dosyasında görünce bir
+// kez çalıştırır (ölçüldü, 2026-12-19, Claude Code 2.1.353).
+export function kitHookHandler(h, ctx) {
+  return { type: 'command', command: hookCommand(ctx.home, h.script, ctx.nodePath), timeout: h.timeout, ...(h.onFailure ? { onFailure: h.onFailure } : {}) };
+}
+
+// Yönetilen ayarlar (managed settings): orada tanımlı hook'u bir projenin `disableAllHooks`'u kapatamaz
+// (ölçüldü, 2026-12-19, Claude Code 2.1.353). Dosya sistem klasöründedir, yazmak yönetici yetkisi
+// ister; kurulum sudo çalıştırmaz, dosyayı hazırlar ve kullanıcının çalıştıracağı komutu gösterir.
+// Windows ertelendi.
+export const MANAGED_SETTINGS = {
+  linux: { file: '/etc/claude-code/managed-settings.json', group: 'root' },
+  darwin: { file: '/Library/Application Support/ClaudeCode/managed-settings.json', group: 'wheel' },
+};
+export const MANAGED_STAGE_PATH = '.claude/kit/managed-settings.json';
+const GUARD_HOOK = () => HOOKS.find(h => h.script === 'model-guard.cjs');
+
+export function renderManagedSettings(ctx) {
+  const h = GUARD_HOOK();
+  return JSON.stringify({ hooks: { [h.event]: [{ matcher: h.matcher, hooks: [kitHookHandler(h, ctx)] }] } }, null, 2) + '\n';
+}
+
+// Makinedeki yönetilen ayar dosyası: absent (yok), same (kitin istediğiyle aynı), ours (yalnızca kitin
+// model-guard kaydı var ama eski: ör. Node taşındı), foreign (başka ayarlar da var: elle birleştirilir),
+// invalid (JSON değil).
+export function inspectManaged(text, ctx) {
+  if (text == null) return 'absent';
+  let v;
+  try { v = JSON.parse(text); } catch { return 'invalid'; }
+  if (normalizeText(text) === renderManagedSettings(ctx)) return 'same';
+  const h = GUARD_HOOK();
+  const only = (o, keys) => o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).every(k => keys.includes(k));
+  if (!only(v, ['hooks']) || !only(v.hooks, [h.event])) return 'foreign';
+  const groups = v.hooks[h.event];
+  if (!Array.isArray(groups)) return 'foreign';
+  const ours = groups.every(g => g && Array.isArray(g.hooks) && g.hooks.every(x => x && typeof x.command === 'string' && isKitHookCommand(x.command, h, ctx)));
+  return ours ? 'ours' : 'foreign';
+}
+
+// Kullanıcının çalıştıracağı komut: dosya root'a ait, herkesin okuyabildiği (0644) olmalı; okunamayan
+// bir dosya Claude Code için "politika yok" demektir.
+export function managedInstallCommand(stage, platform) {
+  const t = MANAGED_SETTINGS[platform];
+  const q = s => `'${s}'`;
+  return `sudo mkdir -p ${q(t.file.slice(0, t.file.lastIndexOf('/')))} && sudo install -m 644 -o root -g ${t.group} ${q(stage)} ${q(t.file)}`;
 }
 
 // Komutu tam iki parçaya ayırır (program ve betik). Yalnızca yatay boşluk: satır sonu kabukta komutu
@@ -301,7 +353,7 @@ export function mergeSettings(current, a, ctx, prev) {
     }
     let g = kept.find(x => x && x.matcher === h.matcher && Array.isArray(x.hooks));
     if (!g) { g = { matcher: h.matcher, hooks: [] }; kept.push(g); }
-    g.hooks.push({ type: 'command', command: hookCommand(ctx.home, h.script, ctx.nodePath), timeout: h.timeout, ...(h.onFailure ? { onFailure: h.onFailure } : {}) });
+    g.hooks.push(kitHookHandler(h, ctx));
     s.hooks[h.event] = kept;
     notes.push(`hook ${replaced ? 'güncellendi' : 'eklendi'}: ${h.event} → ${h.script}`);
   }

@@ -24,6 +24,7 @@ const USAGE = `Kullanım:
   --language=<dil>|keep   --mcp=context7,exa,figma|none
   --on-conflict=replace|keep (CLAUDE.md/AGENTS.md farklıysa)
   --install-codex-cli=yes|no   --fix-codex-tier=yes|no   (gerekirse; verilmezse no)
+  --managed-guard=yes|no       (Linux/macOS; verilmezse no) model-guard yönetilen ayarlara da: dosya hazırlanır, sudo komutu senin
   --yes   planı uygula (verilmezse yalnızca plan gösterilir)`;
 
 function parseArgs(argv) {

@@ -8,6 +8,7 @@ import {
   FILES, PLUGINS, SKILLS, MCP, SKILLS_CLI, PROFILE_PATH, MANIFEST_PATH,
   renderProfile, mergeSettings, inspectCodexTier, fixCodexTier, normalizeText,
   marketplaceMatches, installedForUser,
+  MANAGED_SETTINGS, MANAGED_STAGE_PATH, renderManagedSettings, inspectManaged, managedInstallCommand,
 } from './core.mjs';
 
 export const readText = f => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
@@ -94,7 +95,7 @@ export function stableNodePath(env = process.env, platform = process.platform, e
 }
 
 // Plan ve doctor'ın ortak bakışı: makinede ne var.
-export function inspectMachine({ home, kitRoot, platform = process.platform, env = process.env, realHome = os.homedir() }) {
+export function inspectMachine({ home, kitRoot, platform = process.platform, env = process.env, realHome = os.homedir(), managedFile }) {
   const claudeDir = path.join(home, '.claude');
   const settingsFile = path.join(claudeDir, 'settings.json');
   const settings = readJson(settingsFile);
@@ -122,6 +123,13 @@ export function inspectMachine({ home, kitRoot, platform = process.platform, env
     // (deneme ya da test) komutlar çalıştırılmaz, yalnızca dosyalar o klasöre yazılır.
     commandsAllowed: path.resolve(home) === path.resolve(realHome),
   };
+  // Yönetilen ayar dosyası (Windows ertelendi). Var ama okunamıyorsa Claude Code de okuyamaz.
+  m.managedFile = managedFile !== undefined ? managedFile : (MANAGED_SETTINGS[platform] || {}).file || null;
+  m.managedSupported = !!m.managedFile;
+  if (m.managedFile) {
+    m.managedText = readText(m.managedFile);
+    m.managedUnreadable = m.managedText == null && fs.existsSync(m.managedFile);
+  }
   m.rulesConflict = a => FILES.filter(f => f.kind === 'rules' && (!f.when || a[f.when])).some(f => {
     const cur = readText(path.join(home, f.dest));
     if (cur == null) return false;
@@ -202,6 +210,8 @@ export function buildPlan(a, m) {
     }
   }
 
+  for (const st of managedSteps(a, m)) steps.push(st);
+
   if (a.codex) {
     const t = m.codexTier;
     if (t.ambiguous) {
@@ -262,6 +272,35 @@ export function buildPlan(a, m) {
     for (const st of steps) if (st.status === 'run') { st.status = 'skip'; st.detail = 'ev dizini gerçek değil (--home), komut çalıştırılmadı'; }
   }
   return steps;
+}
+
+// model-guard'ın yönetilen ayardaki kopyası. Kurulum sudo çalıştırmaz: dosyayı ev klasörüne hazırlar ve
+// kullanıcının çalıştıracağı komutu gösterir. Komut hazırlanan dosyanın SHA-256'sını denetler; dosya
+// hazırlandıktan sonra değiştiyse kopyalanmaz.
+export function managedSteps(a, m) {
+  if (!m.managedSupported) return [];
+  const ctx = { home: m.home, platform: m.platform, nodePath: m.nodePath };
+  const label = m.managedFile;
+  const state = m.managedUnreadable ? 'unreadable' : inspectManaged(m.managedText, ctx);
+  const q = s => `'${s}'`;
+  if (!a.managedGuard) {
+    return state === 'same' || state === 'ours'
+      ? [{ group: 'yönetim', label, status: 'manual', manual: `model-guard yönetilen ayarda duruyor; kaldırmak istersen: sudo rm ${q(m.managedFile)}` }]
+      : [];
+  }
+  if (state === 'same') return [{ group: 'yönetim', label, status: 'same' }];
+  if (state === 'unreadable') {
+    return [{ group: 'yönetim', label, status: 'manual', manual: `dosya var ama okunamıyor; Claude Code de okuyamaz ve içindeki ayarlar uygulanmaz: sudo chmod 644 ${q(m.managedFile)}` }];
+  }
+  const stage = path.join(m.home, MANAGED_STAGE_PATH);
+  const content = renderManagedSettings(ctx);
+  const sum = crypto.createHash('sha256').update(content).digest('hex');
+  const check = m.platform === 'darwin' ? 'shasum -a 256 -c' : 'sha256sum -c';
+  const verify = `echo ${q(`${sum}  ${stage}`)} | ${check} -`;
+  const manual = state === 'foreign' || state === 'invalid'
+    ? `dosyada kitin olmayan ayarlar var${state === 'invalid' ? ' (geçerli JSON değil)' : ''}; ${stage} içindeki hooks.PreToolUse kaydını elle ekle: sudoedit ${q(m.managedFile)}`
+    : `${verify} && ${managedInstallCommand(stage, m.platform)}`;
+  return [{ group: 'yönetim', label, status: 'manual', manual, stage: { file: stage, content } }];
 }
 
 // Var olan dosyanın izinleri korunur (ör. 0600 bir settings.json 0644 olmamalı). Yeni dosyalar
@@ -335,16 +374,22 @@ export function applyPlan(steps, a, m, { run = runCommand, log = () => {}, kitCo
   let settingsFailed = false;
   for (const st of steps) {
     if (fileFailed && st.group !== 'dosya') {
-      results.push(st.status === 'manual' ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'bir kit dosyası yazılamadığı için uygulanmadı' });
+      results.push(st.status === 'manual' && !st.stage ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'bir kit dosyası yazılamadığı için uygulanmadı' });
       continue;
     }
     // Ön denetimden sonra yine de ayar adımı başarısız olursa (dar bir yarış) sonraki komutlar
     // çalışmaz ve manifest yazılmaz.
     if (settingsFailed) {
-      results.push(st.status === 'manual' ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'ayar adımı başarısız olduğu için uygulanmadı' });
+      results.push(st.status === 'manual' && !st.stage ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'ayar adımı başarısız olduğu için uygulanmadı' });
       continue;
     }
     try {
+      if (st.stage) {
+        // Hazırlanan dosya herkesçe okunabilir olmalı değil, yalnızca kullanıcının: sudo install root olarak okur.
+        atomicWrite(st.stage.file, st.stage.content, PRIVATE);
+        results.push({ ...st, result: 'manual' });
+        continue;
+      }
       if (st.group === 'dosya' && st.file && st.status !== 'keep' && st.status !== 'manual') {
         // Planda "güncel" görünen dosya da yeniden denetlenir: plan ile onay arasında silinmiş ya da
         // değiştirilmiş bir model-guard.cjs ile ayarlar uygulanmamalı. Yalnızca normal bir dosya
