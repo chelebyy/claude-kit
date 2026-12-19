@@ -49,6 +49,17 @@ function loadRegistry() {
   try { return JSON.parse(fs.readFileSync(registryPath(), 'utf8')); } catch { return null; }
 }
 
+// Projeye bağlı rollerin (scene-author) izinli proje klasörleri kayıtta değil, kullanıcı düzeyindeki ayrı bir
+// dosyadadır (kayıt repoda yayımlanır, klasör yolları kişiseldir): kaydın yanındaki project-roles.json,
+// biçimi { "<rol>": ["<mutlak klasör>", "<mutlak klasör ön eki>*", …] }. Dosya yoksa ya da bozuksa rol
+// hiçbir klasörde kullanılamaz. Proje dosyaları bu listeyi değiştiremez.
+function loadProjectRoles() {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(path.dirname(registryPath()), 'project-roles.json'), 'utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+
 // TOML değerinin dış tırnaklarını atar: model="x" ya da model='x' → x.
 function unquote(v) {
   const s = String(v).trim();
@@ -1508,8 +1519,72 @@ function advisorTemplates(slug, e) {
   ];
 }
 
+// scene-author rolündeki modelin tek izinli çağrısı: advisor kalıbının eşi (MCP'siz, salt okunur, cyber programsız,
+// istek ve çıktı Claude'un geçici klasöründe), ama -C bir proje klasörüdür: model sahne kodunu yazarken projenin
+// bileşenlerini okuyabilsin. Klasör project-roles.json'da bu rol için listelenmiş olmalıdır (sceneDirProblem).
+const SCENE_ROLE = 'scene-author';
+function sceneTemplates(slug, e) {
+  const efforts = (Array.isArray(e.efforts) ? e.efforts : []).filter(x => /^[a-z]+$/.test(x));
+  if (!efforts.length) return [];
+  const tier = /^[a-z]+$/.test(e.serviceTier || '') ? e.serviceTier : 'default';
+  const call = `codex exec -m ${reEscape(slug)} ${NO_MCP_RE} -c model_reasoning_effort="(?:${efforts.join('|')})" -c service_tier="${tier}"` +
+    ` -s read-only -C (${TPL_PATH}) -`;
+  const tmp = tplTmp();
+  const req = `${tmp}${TPL_SEG}\\.txt`;
+  const out = `${tmp}${TPL_SEG}\\.(?:md|log)`;
+  return [
+    new RegExp(`^${call} < ${req} > ${out} 2>&1$`), // Bash
+    new RegExp(`^Get-Content -Raw ${req} \\| ${call} > ${out} 2>&1$`), // PowerShell
+  ];
+}
+
+// Mutlak, '.'/'..' ve boş segmentsiz yolu / ile ve sonda / olmadan döndürür; uymazsa null. Windows yolları
+// (sürücü harfli) büyük/küçük harf duyarsız karşılaştırılır.
+function normDir(v) {
+  let d = String(v || '').replace(/\\/g, '/');
+  if (d.length > 1) d = d.replace(/\/+$/, '');
+  const win = /^[A-Za-z]:\//.test(d);
+  if (!win && !d.startsWith('/')) return null;
+  const segs = (win ? d.slice(3) : d.slice(1)).split('/');
+  if (segs.some(x => x === '' || x === '.' || x === '..')) return null;
+  return win ? d.toLowerCase() : d;
+}
+
+// Klasör listedeki bir girdiyle aynıysa ya da girdi '*' ile bitiyorsa aynı üst klasörde, adı girdinin ön ekiyle
+// başlayan bir klasörse (örn. …/Proje-* → …/Proje-ozellik; worktree'ler) izinlidir. Düz ön ek eşleşmesi yoktur.
+function dirListed(dir, entries) {
+  for (const raw of entries) {
+    if (typeof raw !== 'string') continue;
+    if (raw.endsWith('*')) {
+      const pre = raw.slice(0, -1).replace(/\\/g, '/');
+      const cut = pre.lastIndexOf('/');
+      const parent = normDir(pre.slice(0, cut));
+      if (cut < 0 || parent === null) continue;
+      const head = /^[A-Za-z]:/.test(pre) ? pre.slice(cut + 1).toLowerCase() : pre.slice(cut + 1);
+      const p = dir.lastIndexOf('/');
+      if (dir.slice(0, p) !== parent) continue;
+      const name = dir.slice(p + 1);
+      if (name.length > head.length && name.startsWith(head) && /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(name)) return true;
+    } else if (normDir(raw) === dir) return true;
+  }
+  return false;
+}
+
+function sceneDirProblem(slug, dirArg, local) {
+  const entries = local && Array.isArray(local[SCENE_ROLE]) ? local[SCENE_ROLE] : [];
+  const where = `-C must be a project folder listed for the ${SCENE_ROLE} role in ~/.claude/models/project-roles.json`;
+  const dir = normDir(dirArg);
+  if (dir === null) return `model "${slug}" has the ${SCENE_ROLE} role; ${where} (an absolute path without . or .. segments)`;
+  if (!dirListed(dir, entries)) return `model "${slug}" has the ${SCENE_ROLE} role; ${where} (${dirArg.slice(0, 80)} is not listed)`;
+  // Bağlantı (symlink) listedeki bir adla başka bir klasöre gitmesin: gerçek yol da listede olmalıdır.
+  let real = null;
+  try { real = normDir(fs.realpathSync(dirArg)); } catch { return `model "${slug}" has the ${SCENE_ROLE} role; ${where} (${dirArg.slice(0, 80)} does not exist)`; }
+  if (real !== dir && !(real && dirListed(real, entries))) return `model "${slug}" has the ${SCENE_ROLE} role; ${where} (${dirArg.slice(0, 80)} resolves outside the listed folders)`;
+  return null;
+}
+
 // Ham komutta security ya da advisor rolündeki bir modelin adı geçiyorsa kalıba uymayan komut reddedilir.
-function securityTemplateProblem(registry, command, only, tool) {
+function securityTemplateProblem(registry, command, only, tool, local) {
   const codex = (registry && registry.codex) || {};
   for (const slug of restrictedSlugs(registry)) {
     // Ad tek başına yetmez: komutta codex de geçmeli (grep, commit mesajı, eval çalıştırıcısı serbest).
@@ -1517,6 +1592,15 @@ function securityTemplateProblem(registry, command, only, tool) {
     const e = codex[slug];
     const cmd = command.trim();
     const advisor = e.role === 'advisor';
+    if (e.role === SCENE_ROLE) {
+      const [sb, sp] = sceneTemplates(slug, e);
+      const m = (sb && tool !== 'PowerShell' && cmd.match(sb)) || (sp && tool !== 'Bash' && cmd.replace(/\\/g, '/').match(sp));
+      if (m) { const dp = sceneDirProblem(slug, m[1], local); if (dp) return dp; continue; }
+      return `model "${slug}" has the ${SCENE_ROLE} role (read-only scene code, returned as text); it may only be called in exactly this form (one line, literal paths without spaces): ` +
+        `codex exec -m ${slug} ${NO_MCP} -c model_reasoning_effort="<${(e.efforts || []).join('|')}>" -c service_tier="${e.serviceTier || 'default'}" ` +
+        '-s read-only -C <project folder listed in ~/.claude/models/project-roles.json> - < <request-file.txt> > <output-file.md|.log> 2>&1' +
+        ' (request and output files under the Claude temp folder; PowerShell: Get-Content -Raw <request-file> | codex exec … - > <output-file> 2>&1). Any command that contains both this name and "codex" must have this form.';
+    }
     const [bashTpl, psTpl] = advisor ? advisorTemplates(slug, e) : securityTemplates(slug, e);
     if (bashTpl && tool !== 'PowerShell' && bashTpl.test(cmd)) continue;
     if (psTpl && tool !== 'Bash' && psTpl.test(cmd.replace(/\\/g, '/'))) continue;
@@ -1566,10 +1650,10 @@ function securitySlugs(registry) {
   return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && codex[k].role === 'security');
 }
 
-// Çağrı biçimi kalıpla sınırlanan roller: security ve advisor (deneme süresi dolmuş olsa da kısıt kalır).
+// Çağrı biçimi kalıpla sınırlanan roller: security, advisor ve scene-author (deneme süresi dolmuş olsa da kısıt kalır).
 function restrictedSlugs(registry) {
   const codex = (registry && registry.codex) || {};
-  return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && (codex[k].role === 'security' || codex[k].role === 'advisor'));
+  return Object.keys(codex).filter(k => codex[k] && codex[k].status === 'approved' && (codex[k].role === 'security' || codex[k].role === 'advisor' || codex[k].role === SCENE_ROLE));
 }
 
 // advisor rolündeki model yalnızca salt okunur danışma içindir: devir (yazma), inceleme, codex-rescue ve cyber
@@ -1590,8 +1674,25 @@ function advisorProblem(registry, inv, value) {
   return inv.advCache.p ? `${why} (${inv.advCache.p})` : null;
 }
 
+function sceneEntry(registry, value) {
+  const id = stripSuffix(value);
+  const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, id) && registry.codex[id];
+  return e && e.status === 'approved' && e.role === SCENE_ROLE ? { id, e } : null;
+}
+
+// scene-author: advisor gibi yalnızca salt okunur codex exec (devir, inceleme, codex-rescue ve cyber programı kapalı).
+function sceneProblem(registry, inv, value) {
+  const a = sceneEntry(registry, value);
+  if (!a) return null;
+  const why = `model "${a.id}" has the ${SCENE_ROLE} role and is approved only for read-only scene code returned as text: codex exec -s read-only with the request on stdin and no cyber program`;
+  if (inv === null) return `${why} (codex-rescue writes files by default)`;
+  if (inv.sub === 'review') return `${why} (codex review is a review, not scene authoring)`;
+  if (!inv.advCache) inv.advCache = { p: advisorArgsProblem(inv.args) };
+  return inv.advCache.p ? `${why} (${inv.advCache.p})` : null;
+}
+
 function roleProblem(registry, inv, value) {
-  const adv = advisorProblem(registry, inv, value);
+  const adv = advisorProblem(registry, inv, value) || sceneProblem(registry, inv, value);
   if (adv) return adv;
   const s = securityEntry(registry, value);
   if (!s) return null;
@@ -1607,7 +1708,7 @@ function roleProblem(registry, inv, value) {
   return p ? `${why} (${p})` : null;
 }
 
-function check(input, registry) {
+function check(input, registry, local = {}) {
   const tool = input && input.tool_name;
   const ti = (input && input.tool_input) || {};
   const issues = [];
@@ -1619,7 +1720,7 @@ function check(input, registry) {
     // a{g,}y gibi statik yazımlar da sayılır. Hemen döner: sonraki denetimler beklenmedik biçimde hata verirse
     // (main çağrıyı geçirir) bu engel kaybolmasın.
     if (AGY_RE.test(ti.command) || AGY_RE.test(ti.command.replace(AGY_STRIP, ''))) return [AGY_MSG];
-    const tp = securityTemplateProblem(registry, ti.command, null, tool);
+    const tp = securityTemplateProblem(registry, ti.command, null, tool, local);
     if (tp) return [tp];
     let invs;
     heredocWork = 0;
@@ -1648,10 +1749,10 @@ function check(input, registry) {
         if (p) issues.push(p);
         // Ad komutta harfiyen geçmese de (tırnakla bölünmüş: gpt-x-"y"-latest) lexer'ın okuduğu değer
         // security modeliyse ham komut kalıba uymalıdır.
-        const sec = inv.kind === 'codex' && (securityEntry(registry, v) || advisorEntry(registry, v));
+        const sec = inv.kind === 'codex' && (securityEntry(registry, v) || advisorEntry(registry, v) || sceneEntry(registry, v));
         // Kalıp denetimi tüm komutu tarar: aynı slug (son ekli ya da tırnakla bölünmüş yazımları dahil) bir
         // kez denetlenir, yoksa yazım sayısı × komut uzunluğu hook'u zaman aşımına sokar.
-        if (sec && !templateChecked.has(sec.id)) { templateChecked.add(sec.id); const tp = securityTemplateProblem(registry, ti.command, sec.id, tool); if (tp) issues.push(tp); }
+        if (sec && !templateChecked.has(sec.id)) { templateChecked.add(sec.id); const tp = securityTemplateProblem(registry, ti.command, sec.id, tool, local); if (tp) issues.push(tp); }
       }
       if (inv.profile) issues.push('a Codex profile (-p/--profile) can set any model and cannot be checked; pass the approved model with -m instead');
       if (inv.kind === 'codex' && inv.models.length === 0 && !helpOnly(inv.args))
@@ -1699,7 +1800,7 @@ function main() {
   let raw = '';
   try { raw = fs.readFileSync(0, 'utf8'); } catch {}
   const input = JSON.parse(raw || '{}');
-  const issues = check(input, loadRegistry());
+  const issues = check(input, loadRegistry(), loadProjectRoles());
   if (!issues.length) return;
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
