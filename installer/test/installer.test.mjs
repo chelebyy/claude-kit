@@ -844,7 +844,7 @@ test('yönetilen ayar: soru isteğe bağlıdır, desteklenmeyen işletim sistemi
   assert.equal(answersFromFlags({ ...fullFlags, 'managed-guard': 'yes' }, { ...m, managedSupported: false }).answers.managedGuard, false);
 });
 
-test('yönetilen ayar: kurulum dosyayı hazırlar, sudo çalıştırmaz; komut hazırlanan dosyanın özetini denetler', () => {
+test('yönetilen ayar: kurulum dosyayı hazırlar, sudo çalıştırmaz; komut hazırlanan dosyanın özetini denetler', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, () => {
   const home = tmpHome();
   const managedFile = path.join(home, 'etc', 'managed-settings.json');
   const a = { ...base, managedGuard: true };
@@ -883,7 +883,7 @@ test('yönetilen ayar: kurulum dosyayı hazırlar, sudo çalıştırmaz; komut h
   assert.equal(plan(home, { ...base, managedGuard: false }, managedFile).steps.filter(s => s.group === 'yönetim').length, 0);
 });
 
-test('yönetilen ayar: okunamayan dosya için izin düzeltmesi gösterilir', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'POSIX izni ya da root' }, () => {
+test('yönetilen ayar: okunamayan dosya için izin düzeltmesi gösterilir', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' || ((process.platform === 'win32' || process.getuid?.() === 0) && 'POSIX izni ya da root') }, () => {
   const home = tmpHome();
   const managedFile = path.join(home, 'managed-settings.json');
   fs.writeFileSync(managedFile, '{}', { mode: 0o000 });
@@ -892,7 +892,7 @@ test('yönetilen ayar: okunamayan dosya için izin düzeltmesi gösterilir', { s
   assert.ok(!step.stage);
 });
 
-test('yönetilen ayar: bir kit dosyası yazılamazsa dosya hazırlanmaz', () => {
+test('yönetilen ayar: bir kit dosyası yazılamazsa dosya hazırlanmaz', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, () => {
   const home = tmpHome();
   fs.mkdirSync(path.join(home, '.claude/hooks/model-guard.cjs'), { recursive: true });
   const a = { ...base, managedGuard: true };
@@ -902,7 +902,7 @@ test('yönetilen ayar: bir kit dosyası yazılamazsa dosya hazırlanmaz', () => 
   assert.ok(!fs.existsSync(path.join(home, MANAGED_STAGE_PATH)));
 });
 
-test('doctor: yönetilen ayardaki model-guard kaydını denetler', async () => {
+test('doctor: yönetilen ayardaki model-guard kaydını denetler', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, async () => {
   const { doctor } = await import('../doctor.mjs');
   const home = tmpHome();
   const managedFile = path.join(home, 'managed-settings.json');
@@ -920,7 +920,7 @@ test('doctor: yönetilen ayardaki model-guard kaydını denetler', async () => {
   assert.equal(check().status, 'fail');
 });
 
-test('yönetilen ayar: güvensiz ev ya da Node yolu komut ve dosya üretmez', () => {
+test('yönetilen ayar: güvensiz ev ya da Node yolu komut ve dosya üretmez', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, () => {
   for (const bad of [{ home: "/home/o'neil" }, { home: '/home/a$(id)' }, { nodePath: '/opt/n"ode/bin/node' }, { home: '/home/alice\\ops', platform: 'linux' }]) {
     const c = { ...ctx, ...bad };
     assert.throws(() => renderManagedSettings(c), /güvenle/, JSON.stringify(bad));
@@ -937,14 +937,14 @@ test('yönetilen ayar: güvensiz ev ya da Node yolu komut ve dosya üretmez', ()
   assert.ok(!steps[0].manual && !steps[0].stage);
 });
 
-test('yönetilen ayar: --home ile verilen deneme klasöründe makinenin dosyasına bakılmaz, komut verilmez', () => {
+test('yönetilen ayar: --home ile verilen deneme klasöründe makinenin dosyasına bakılmaz, komut verilmez', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, () => {
   const home = tmpHome();
   const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka') });
   assert.equal(m.managedSupported, false);
   assert.deepEqual(buildPlan({ ...base, managedGuard: true }, m).filter(s => s.group === 'yönetim'), []);
 });
 
-test('yönetilen ayar: önceden var olan hazırlık dosyası da 0600 olur', { skip: process.platform === 'win32' && 'POSIX izinleri' }, () => {
+test('yönetilen ayar: önceden var olan hazırlık dosyası da 0600 olur', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' || (process.platform === 'win32' && 'POSIX izinleri') }, () => {
   const home = tmpHome();
   const stage = path.join(home, MANAGED_STAGE_PATH);
   fs.mkdirSync(path.dirname(stage), { recursive: true });
@@ -956,7 +956,7 @@ test('yönetilen ayar: önceden var olan hazırlık dosyası da 0600 olur', { sk
   assert.equal(fs.statSync(stage).mode & 0o777, 0o600);
 });
 
-test('doctor: elle birleştirilmiş dosyadaki eski model-guard kaydını ve kurulum kaydı yokken de denetler', async () => {
+test('doctor: elle birleştirilmiş dosyadaki eski model-guard kaydını ve kurulum kaydı yokken de denetler', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, async () => {
   const { doctor } = await import('../doctor.mjs');
   const home = tmpHome();
   const managedFile = path.join(home, 'managed-settings.json');
@@ -968,7 +968,7 @@ test('doctor: elle birleştirilmiş dosyadaki eski model-guard kaydını ve kuru
   assert.equal(c && c.status, 'fail', 'kurulum kaydı olmasa da eski kayıt bulunmalı');
 });
 
-test('yönetilen ayar: kurulum betiği TMPDIR\'a güvenmez, geçici klasör adını kabukta yeniden ayrıştırmaz', { skip: process.platform !== 'linux' && 'betik Linux biçimiyle çalıştırılır' }, async () => {
+test('yönetilen ayar: kurulum betiği TMPDIR\'a güvenmez, geçici klasör adını kabukta yeniden ayrıştırmaz', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' || (process.platform !== 'linux' && 'betik Linux biçimiyle çalıştırılır') }, async () => {
   const { spawnSync } = await import('node:child_process');
   const home = tmpHome();
   const pwn = path.join(home, 'pwn');
@@ -993,7 +993,7 @@ test('yönetilen ayar: kurulum betiği TMPDIR\'a güvenmez, geçici klasör adı
   assert.deepEqual(fs.readdirSync(evil), [], 'geçici klasör TMPDIR altında açılmamalı');
 });
 
-test('doctor: yönetilen ayardaki kayıt başlatılamıyorsa ya da çözümlenemiyorsa bildirir, güvensiz ev yolunda çökmez', async () => {
+test('doctor: yönetilen ayardaki kayıt başlatılamıyorsa ya da çözümlenemiyorsa bildirir, güvensiz ev yolunda çökmez', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, async () => {
   const { doctor } = await import('../doctor.mjs');
   const run = () => ({ ok: true, output: '2.1.400 (Claude Code)' });
   const home = tmpHome();
@@ -1047,7 +1047,7 @@ test('doctor: yönetilen ayardaki kayıt başlatılamıyorsa ya da çözümlenem
   assert.equal(checks.find(x => x.id === 'managed-guard-path').status, 'fail');
 });
 
-test('yönetilen ayar: okunamayan klasördeki dosya "yok" sayılmaz, üzerine yazacak komut verilmez', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'POSIX izni ya da root' }, () => {
+test('yönetilen ayar: okunamayan klasördeki dosya "yok" sayılmaz, üzerine yazacak komut verilmez', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' || ((process.platform === 'win32' || process.getuid?.() === 0) && 'POSIX izni ya da root') }, () => {
   const home = tmpHome();
   const dir = path.join(home, 'etc');
   fs.mkdirSync(dir);
@@ -1059,7 +1059,7 @@ test('yönetilen ayar: okunamayan klasördeki dosya "yok" sayılmaz, üzerine ya
   } finally { fs.chmodSync(dir, 0o755); }
 });
 
-test('yönetilen ayar: hedef plandan sonra oluştuysa ya da değiştiyse komut hiçbir şey kurmadan durur', { skip: process.platform !== 'linux' && 'betik Linux biçimiyle çalıştırılır' }, async () => {
+test('yönetilen ayar: hedef plandan sonra oluştuysa ya da değiştiyse komut hiçbir şey kurmadan durur', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' || (process.platform !== 'linux' && 'betik Linux biçimiyle çalıştırılır') }, async () => {
   const { spawnSync } = await import('node:child_process');
   const home = tmpHome();
   const stage = path.join(home, 'stage.json');
@@ -1086,7 +1086,7 @@ test('yönetilen ayar: hedef plandan sonra oluştuysa ya da değiştiyse komut h
   if (process.getuid?.() === 0) assert.equal(fs.readFileSync(target.file, 'utf8'), '{}\n');
 });
 
-test('yönetilen ayar: kitin eski kaydı varsa komut onun özetini taşır', () => {
+test('yönetilen ayar: kitin eski kaydı varsa komut onun özetini taşır', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, () => {
   const home = tmpHome();
   const managedFile = path.join(home, 'managed-settings.json');
   const a = { ...base, managedGuard: true };
@@ -1097,7 +1097,7 @@ test('yönetilen ayar: kitin eski kaydı varsa komut onun özetini taşır', () 
   assert.ok(step.manual.endsWith(` '${crypto.createHash('sha256').update(old).digest('hex')}'`), step.manual);
 });
 
-test('doctor: seçildiyse elle birleştirilmiş dosyada etkili bir model-guard kaydı zorunlu', async () => {
+test('doctor: seçildiyse elle birleştirilmiş dosyada etkili bir model-guard kaydı zorunlu', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, async () => {
   const { doctor } = await import('../doctor.mjs');
   const run = () => ({ ok: true, output: '2.1.400 (Claude Code)' });
   const home = tmpHome();
@@ -1119,7 +1119,7 @@ test('doctor: seçildiyse elle birleştirilmiş dosyada etkili bir model-guard k
   for (const f of variants) { const v = structuredClone(good); f(v); assert.equal(status(v), 'fail', f.toString()); }
 });
 
-test('yönetilen ayar: sınıflandırma ve özet aynı okumadan çıkar (okumalar arasında değişen dosya)', () => {
+test('yönetilen ayar: sınıflandırma ve özet aynı okumadan çıkar (okumalar arasında değişen dosya)', { skip: process.platform === 'win32' && 'yönetilen ayar Windows\'ta ertelendi' }, () => {
   const home = tmpHome();
   const managedFile = path.join(home, 'managed-settings.json');
   fs.writeFileSync(managedFile, '{}');
@@ -1135,4 +1135,11 @@ test('yönetilen ayar: sınıflandırma ve özet aynı okumadan çıkar (okumala
   let m;
   try { m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka'), managedFile }); } finally { fs.readFileSync = real; }
   assert.equal(m.managedSum, crypto.createHash('sha256').update(m.managedText).digest('hex'), 'özet sınıflandırılan içeriğe ait olmalı');
+});
+
+test('yönetilen ayar: Windows\'ta desteklenmez, yol verilse de adım üretmez', () => {
+  const home = tmpHome();
+  const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka'), platform: 'win32', managedFile: path.join(home, 'managed-settings.json') });
+  assert.equal(m.managedSupported, false);
+  assert.deepEqual(managedSteps({ ...base, managedGuard: true }, m), []);
 });

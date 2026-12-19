@@ -128,7 +128,8 @@ export function inspectMachine({ home, kitRoot, platform = process.platform, env
   // yönetilen ayar bütün makineyi etkiler, deneme klasörüne giden bir komut göstermek yanlış olurdu.
   m.managedFile = managedFile !== undefined ? managedFile
     : m.commandsAllowed ? ((MANAGED_SETTINGS[platform] || {}).file || null) : null;
-  m.managedSupported = !!m.managedFile;
+  // Windows ertelendi: orada yönetilen ayar yolu ve kurulum komutu tanımlı değil.
+  m.managedSupported = !!m.managedFile && !!MANAGED_SETTINGS[platform];
   if (m.managedFile) {
     // Dosya bir kez okunur; sınıflandırma ve özet aynı baytlardan çıkar. Kurulum komutu hedefin plandan sonra
     // değişmediğini bu özetle denetler: ayrı okumalar arasında dosya değişirse özet onaylanmamış bir içeriği
