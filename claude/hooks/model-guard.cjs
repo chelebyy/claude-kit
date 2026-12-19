@@ -220,7 +220,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (s.includes(REDIR)) { beforeRedir = prev; wordRedir = true; redirAdds++; }
       if (s.length >= 2) { tail1 = s[s.length - 2]; tail2 = s[s.length - 1]; } else if (s.length === 1) { tail1 = tail2; tail2 = s; }
     };
-    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = ''; };
+    // lastCh sözcük sınırında sıfırlanır: $ ve { ayrı sözcüklerdeyse (true $ {) genişletme açılmaz.
+    const flushWord = () => { if (word !== null) words.push(word); word = null; wordRedir = false; redirAdds = 0; beforeRedir = null; tail1 = ''; tail2 = ''; lastCh = ''; };
     const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
 
     while (i < src.length) {
@@ -229,7 +230,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // okuyamaz ve gövde komut gibi taranırdı (gövdedeki kesme işareti sonrasını gizler): kalan metin belirsizdir.
       // bash $( … ) ve ( … ) içinde ${ … } ile $[ … ]'yi eşleşen çift olarak okur: açık genişletmedeki ) listeyi
       // kapatmaz, genişletmenin parçasıdır ($(echo ${x/)/<<EOF} …)).
-      if (endChar === ')' && c === ')' && paramStack.length) { add(c); i++; continue; }
+      // Yığın kabaca izlendiği için bu okuma da belirsiz sayılır.
+      if (endChar === ')' && c === ')' && paramStack.length) { unclear(i); add(c); i++; continue; }
       if (endChar && c === endChar) { if (pending.length) unclear(i); i++; flushCmd(); return; }
       if (c === '\n') { i++; flushCmd(); if (pending.length) skipHeredocs(pending, depth); continue; }
       if (c === esc) {

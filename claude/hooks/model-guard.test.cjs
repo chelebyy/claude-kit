@@ -1353,6 +1353,8 @@ test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak
     `echo $(echo \${x/)/<<EOF}\n${U}\nEOF}\n)`, `cat <(echo \${x/)/<<EOF}\n${U}\nEOF}\n)`, `(echo \${x/)/<<EOF}\n${U}\nEOF}\n)`,
     `echo "$(echo \${x/)/<<EOF}\n${U}\nEOF}\n)"`,
   ]) denied(bash(c), D);
+  // bash'te ölçüldü: ayrı sözcüklerdeki $ ve { genişletme açmaz; ) alt kabuğu kapatır, heredoc gerçektir.
+  allowed(bash(`x=$(true $ {) <<'EOF'\n${U}\nEOF`));
   // bash'te ölçüldü: boşa çıkan tırnaksız genişletme kaybolur, betik sonraki sözcüktür.
   for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), D);
   // Gövde düz metindir: ayırıcı güvenle okunur ve bitiş satırı bash'inkiyle aynıdır.
