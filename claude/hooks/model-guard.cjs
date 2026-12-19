@@ -425,18 +425,24 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   // bash ters tırnak ikamesini ham metinde ilk kaçışsız ` ile bitirir (içindeki tırnak, yorum ya da heredoc
   // ondan sonrasına taşamaz). Aradaki dilim \` \\ \$ (çift tırnak içinde \" de) kaçışları çözülerek ayrı bir betik
   // olarak taranır; tarama kapanıştan sonra sürer. Kapanmayan ` sözdizimi hatasıdır; kalan metin yine taranır.
+  // Çift tırnak içinde bash \" kaçışını çözer; ama ters tırnak "${x:-…}", ${x+…}, ${x[…]} gibi bir genişletmenin
+  // içindeyse çözmez. Lexer bunu izlemediği için \" içeren gövde belirsizdir.
   function backtick(depth, inDouble) {
+    const start = i;
+    let dq = false;
     let body = '';
     let j = i;
     while (j < src.length && src[j] !== '`') {
       if (src[j] === '\\' && j + 1 < src.length) {
         const n = src[j + 1];
+        if (inDouble && n === '"') dq = true;
         body += n === '`' || n === '\\' || n === '$' || (inDouble && n === '"') ? n : '\\' + n;
         j += 2; continue;
       }
       body += src[j]; j++;
     }
     i = Math.min(j + 1, src.length);
+    if (dq) unclear(start);
     if (depth >= MAX_DEPTH) tooDeep();
     for (const w of lexOnce(body, shell, comments, depth + 1)) out.push(w);
   }
