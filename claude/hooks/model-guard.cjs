@@ -200,8 +200,9 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     const pending = [];
     // Bu listede açık kalan ${ ve $[ genişletmelerinin kapanışları (yığın): içlerinde << heredoc değildir (bash
     // boşluk ve ; dahil hepsini genişletmenin parçası okur, bu yüzden sözcük bitince sıfırlanmaz). Yalnızca en
-    // içtekinin kapanışı yığından düşer (${x/]/…} içindeki ] bir şey kapatmaz); kaçışlı ve tırnaklı karakterler
-    // sayılmaz (\} kapatmaz, \${ açmaz).
+    // içtekinin kapanışı yığından düşer (${x/]/…} içindeki ] bir şey kapatmaz); bash $[ … ] içinde düz [ … ]
+    // çiftlerini de sayar ($[a[0] << 1]), ${ … } içinde düz { saymaz. Kaçışlı ve tırnaklı karakterler sayılmaz
+    // (\} kapatmaz, \${ açmaz).
     const paramStack = [];
     let lastCh = '';
     const inner = () => arith || paramStack.length > 0;
@@ -210,7 +211,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       for (let k = 0; !quotedPiece && k < s.length; k++) {
         const ch = s[k];
         if (ch === '{' && lastCh === '$') paramStack.push('}');
-        else if (ch === '[' && lastCh === '$') paramStack.push(']');
+        else if (ch === '[' && (lastCh === '$' || paramStack[paramStack.length - 1] === ']')) paramStack.push(']');
         else if (paramStack.length && ch === paramStack[paramStack.length - 1]) paramStack.pop();
         lastCh = ch;
       }

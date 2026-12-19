@@ -1345,6 +1345,8 @@ test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak
     `shopt -s extglob\ncat <<!(x)\nhi\n!(x)\n${U}\n!`, `shopt -s extglob\ncat <<a@(x)\nhi\na@(x)\n${U}\na`,
     // bash'te ölçüldü: ${ } içindeki ( alt kabuk açmaz; iç içe liste açık genişletmeyi bilmeden << okumamalı.
     `x=a; echo \${x/(/<<#}\n${U}\n#}`, `x=a; echo \${x/a@(/<<#}\n${U}\n#}`, `x=a; echo \${x/((/<<#}\n${U}\n#}`,
+    // bash'te ölçüldü: $[ … ] içinde dizi alt simgesinin ] karakteri genişletmeyi kapatmaz.
+    `a=(1); echo $[a[0] << 1]\n${U}\n1]`, `a=(1); echo $[a[a[0]] << 1]\n${U}\n1]`,
   ]) denied(bash(c), D);
   // bash'te ölçüldü: boşa çıkan tırnaksız genişletme kaybolur, betik sonraki sözcüktür.
   for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), D);
