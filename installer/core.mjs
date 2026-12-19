@@ -109,6 +109,10 @@ export const QUESTIONS = [
   { key: 'mcp', flag: 'mcp', type: 'multi', choices: Object.keys(MCP), text: 'Hangi MCP sunucuları eklensin?',
     help: 'Anahtar isteyenler (context7, exa) için çalıştıracağın komut gösterilir; anahtarı programa vermezsin.',
     def: () => ['context7', 'exa'] },
+  { key: 'managedGuard', flag: 'managed-guard', type: 'bool',
+    text: 'model-guard yönetilen ayarlara da (managed settings) yazılsın mı? Bir projenin "disableAllHooks" ayarı onu kapatamaz; dosyayı sudo ile senin kopyalaman gerekir.',
+    help: 'Kurulum dosyayı hazırlar ve çalıştıracağın tek sudo komutunu gösterir. Makinedeki bütün Claude oturumlarını etkiler; Node başka yere taşınırsa komut yeniden çalıştırılır.',
+    ask: (a, c) => !!c.managedSupported, skip: false, def: () => true, optional: true },
   { key: 'onConflict', flag: 'on-conflict', type: 'choice', choices: ['replace', 'keep'],
     text: 'Makinedeki CLAUDE.md / AGENTS.md kitten farklıysa: replace (yedek alıp değiştir) mi, keep (koru) mu?',
     ask: (a, c) => c.rulesConflict(a), skip: 'keep', def: () => 'replace' },
@@ -173,12 +177,110 @@ const slash = p => String(p).replace(/\\/g, '/').replace(/\/+$/, '');
 export const SAFE_PATH = /^[\p{L}\p{N} _.:\/()+@~,=-]+$/u;
 export const hookScriptPath = (home, script) => `${slash(home)}/.claude/hooks/${script}`;
 
+// Hook komutuna girecek yollar güvenli mi? Ters bölü yalnızca Windows'ta ayırıcıdır: POSIX'te adın bir
+// parçasıdır ve slash() onu '/' yapınca komut başka bir dosyayı gösterirdi.
+export function hookPathProblem(ctx) {
+  const raw = [ctx.nodePath, ctx.home];
+  if (!ctx.nodePath || raw.some(p => !SAFE_PATH.test(slash(p)))
+    || (ctx.platform !== 'win32' && raw.some(p => String(p).includes('\\')))) {
+    return `Node ya da ev dizini yolu hook komutunda güvenle kullanılamayacak karakterler içeriyor ($, \`, ", ', %, !, POSIX'te \\ ve benzeri): ${ctx.nodePath} / ${ctx.home}`;
+  }
+  return null;
+}
+
 // Hook komutu Node'un mutlak yoluyla yazılır, yalın `node` ile değil: hook proje klasöründe çalışır ve
 // Windows'ta cmd.exe yalın bir adı önce geçerli klasörde arar; projeye konmuş bir node.cmd gerçek
 // Node'un yerine geçip model-guard'ı atlatabilirdi. Node başka bir yere taşınırsa (sürüm yöneticisi)
 // komut çalışmaz; doctor bunu yakalar, kurulumu yeniden çalıştırmak düzeltir.
 export function hookCommand(home, script, nodePath) {
   return `"${slash(nodePath)}" "${hookScriptPath(home, script)}"`;
+}
+
+// Kitin bir hook için yazdığı kayıt. Kullanıcı ayarındaki ve yönetilen ayardaki model-guard kaydı bu
+// fonksiyondan gelir ve birebir aynıdır: Claude Code aynı kaydı birden çok ayar dosyasında görünce bir
+// kez çalıştırır (ölçüldü, 2026-12-19, Claude Code 2.1.353).
+export function kitHookHandler(h, ctx) {
+  return { type: 'command', command: hookCommand(ctx.home, h.script, ctx.nodePath), timeout: h.timeout, ...(h.onFailure ? { onFailure: h.onFailure } : {}) };
+}
+
+// Yönetilen ayarlar (managed settings): orada tanımlı hook'u bir projenin `disableAllHooks`'u kapatamaz
+// (ölçüldü, 2026-12-19, Claude Code 2.1.353). Dosya sistem klasöründedir, yazmak yönetici yetkisi
+// ister; kurulum sudo çalıştırmaz, dosyayı hazırlar ve kullanıcının çalıştıracağı komutu gösterir.
+// Windows ertelendi.
+export const MANAGED_SETTINGS = {
+  linux: { file: '/etc/claude-code/managed-settings.json', group: 'root' },
+  darwin: { file: '/Library/Application Support/ClaudeCode/managed-settings.json', group: 'wheel' },
+};
+export const MANAGED_STAGE_PATH = '.claude/kit/managed-settings.json';
+const GUARD_HOOK = () => HOOKS.find(h => h.script === 'model-guard.cjs');
+
+export function renderManagedSettings(ctx) {
+  const unsafe = hookPathProblem(ctx);
+  if (unsafe) throw new Error(unsafe);
+  const h = GUARD_HOOK();
+  return JSON.stringify({ hooks: { [h.event]: [{ matcher: h.matcher, hooks: [kitHookHandler(h, ctx)] }] } }, null, 2) + '\n';
+}
+
+// Makinedeki yönetilen ayar dosyası: absent (yok), same (kitin istediğiyle aynı), ours (kitin yazdığı
+// biçimin aynısı, yalnızca Node programı farklı: ör. Node taşındı), foreign (başka bir şey: elle
+// birleştirilir, üzerine yazılmaz), invalid (JSON değil).
+export function inspectManaged(text, ctx) {
+  if (text == null) return 'absent';
+  let v;
+  try { v = JSON.parse(text); } catch { return 'invalid'; }
+  const want = JSON.parse(renderManagedSettings(ctx));
+  if (JSON.stringify(v) === JSON.stringify(want)) return 'same';
+  // Yalnızca komuttaki Node programı farklıysa kitin eski kaydıdır; başka her fark yabancıdır.
+  const g = v && v.hooks && Array.isArray(v.hooks[GUARD_HOOK().event]) ? v.hooks[GUARD_HOOK().event] : null;
+  const x = g && g.length === 1 && g[0] && Array.isArray(g[0].hooks) && g[0].hooks.length === 1 ? g[0].hooks[0] : null;
+  const t = x && typeof x.command === 'string' ? twoTokens(x.command) : null;
+  if (!t || !isNodeProgram(t[0]) || t[1] !== hookScriptPath(ctx.home, GUARD_HOOK().script)) return 'foreign';
+  const wantHandler = want.hooks[GUARD_HOOK().event][0].hooks[0];
+  const probe = structuredClone(v);
+  probe.hooks[GUARD_HOOK().event][0].hooks[0] = { ...x, command: wantHandler.command };
+  return JSON.stringify(probe) === JSON.stringify(want) ? 'ours' : 'foreign';
+}
+
+// Elle birleştirilmiş bir dosyada model-guard'ı çağıran komutlar. parsed: [Node, betik] çiftleri; unparsed:
+// model-guard.cjs geçen ama iki parçaya ayrılamayan komutlar (ör. tek tırnaklı), elle denetlenmeli.
+export function managedGuardCommands(text) {
+  let v;
+  try { v = JSON.parse(text); } catch { return { parsed: [], unparsed: [] }; }
+  const parsed = []; const unparsed = [];
+  const groups = v && v.hooks && Array.isArray(v.hooks.PreToolUse) ? v.hooks.PreToolUse : [];
+  for (const g of groups) for (const x of (g && Array.isArray(g.hooks) ? g.hooks : [])) {
+    if (!x || typeof x.command !== 'string' || !x.command.includes('model-guard.cjs')) continue;
+    const t = twoTokens(x.command);
+    if (t && isNodeProgram(t[0]) && /\/model-guard\.cjs$/.test(slash(t[1]))) parsed.push(t);
+    else unparsed.push(x.command);
+  }
+  return { parsed, unparsed };
+}
+
+// Kullanıcının çalıştıracağı komut. Tek bir root kabuğu hazırlanan dosyayı bir kez root'a ait geçici bir
+// klasöre kopyalar, özeti o kopyada denetler ve aynı kopyayı kurar: hazırlanan dosya denetimden sonra
+// değiştirilse de kurulan içerik denetlenen içeriktir. Yollar betiğe argüman olarak verilir, betiğin içine
+// yazılmaz. Klasör 0755 açılır: root'un umask'ı ile okunamayan bir klasör "politika yok" demektir. Betik
+// yalnızca çift tırnak ve $ içerir; tek tırnak içinde bash, zsh ve fish'te aynı okunur.
+// `target` yalnızca hedefi değiştirmek içindir (testler gerçek /etc'ye değil geçici bir klasöre kurar).
+// `expect`: hedefin plan anındaki hali, 'absent' ya da dosyanın SHA-256'sı. Komut root olarak bunu yeniden
+// denetler; hedef o arada değiştiyse (ör. bir yönetici başka ayarlar yazdıysa) hiçbir şey kurmadan durur.
+export function managedInstallCommand(stage, sum, platform, expect, target = MANAGED_SETTINGS[platform]) {
+  const t = target;
+  const dir = t.file.slice(0, t.file.lastIndexOf('/'));
+  for (const p of [stage, dir, t.file]) {
+    if (!SAFE_PATH.test(p) || /['"$`\\\n]/.test(p)) throw new Error(`yol komutta güvenle kullanılamaz: ${p}`);
+  }
+  if (!/^[0-9a-f]{64}$/.test(sum)) throw new Error('geçersiz özet');
+  if (!/^(absent|[0-9a-f]{64})$/.test(String(expect))) throw new Error('hedefin beklenen hali geçersiz');
+  const check = platform === 'darwin' ? 'shasum -a 256 -c -' : 'sha256sum -c -';
+  // Geçici klasör /tmp altında açılır, TMPDIR'a bakılmaz (sudo ortamı koruyabilir); trap sabit bir işlevi
+  // çağırır, klasör adı kabukta yeniden ayrıştırılmaz.
+  // Kabuk mutlak yolla çağrılır ve araçlar sabit bir PATH'te aranır: sudo kullanıcının PATH'ini koruyorsa
+  // (secure_path yoksa) oradaki sahte bir mktemp ya da install root olarak çalışırdı.
+  const script = `PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; set -e; t=$(mktemp -d /tmp/claude-kit.XXXXXXXXXX); cleanup() { rm -rf -- "$t"; }; trap cleanup EXIT; cp -- "$1" "$t/m.json"; echo "$2  $t/m.json" | ${check} >/dev/null; if [ "$5" = absent ]; then if [ -e "$4" ] || [ -L "$4" ]; then echo "claude-kit: $4 plandan sonra oluşmuş; kurulmadı, kurulumu yeniden çalıştır" >&2; exit 1; fi; else cp -- "$4" "$t/old.json"; echo "$5  $t/old.json" | ${check} >/dev/null || { echo "claude-kit: $4 plandan sonra değişmiş; kurulmadı, kurulumu yeniden çalıştır" >&2; exit 1; }; fi; install -d -m 755 "$3"; install -m 644 -o root -g ${t.group} "$t/m.json" "$4"`;
+  const q = s => `'${s}'`;
+  return `sudo /bin/sh -c ${q(script)} sh ${[stage, sum, dir, t.file, expect].map(q).join(' ')}`;
 }
 
 // Komutu tam iki parçaya ayırır (program ve betik). Yalnızca yatay boşluk: satır sonu kabukta komutu
@@ -252,9 +354,8 @@ export function mergeSettings(current, a, ctx, prev) {
   if (current && current.hooks) {
     for (const [ev, groups] of Object.entries(current.hooks)) if (!Array.isArray(groups)) throw new Error(`settings.json: "hooks.${ev}" bir dizi değil; elle düzelt`);
   }
-  if (!ctx.nodePath || !SAFE_PATH.test(slash(ctx.nodePath)) || !SAFE_PATH.test(slash(ctx.home))) {
-    throw new Error(`Node ya da ev dizini yolu hook komutunda güvenle kullanılamayacak karakterler içeriyor ($, \`, ", %, ! ve benzeri): ${ctx.nodePath} / ${ctx.home}`);
-  }
+  const unsafe = hookPathProblem(ctx);
+  if (unsafe) throw new Error(unsafe);
   const s = structuredClone(current || {});
   const notes = [];
   const added = { allow: [] };
@@ -301,7 +402,7 @@ export function mergeSettings(current, a, ctx, prev) {
     }
     let g = kept.find(x => x && x.matcher === h.matcher && Array.isArray(x.hooks));
     if (!g) { g = { matcher: h.matcher, hooks: [] }; kept.push(g); }
-    g.hooks.push({ type: 'command', command: hookCommand(ctx.home, h.script, ctx.nodePath), timeout: h.timeout, ...(h.onFailure ? { onFailure: h.onFailure } : {}) });
+    g.hooks.push(kitHookHandler(h, ctx));
     s.hooks[h.event] = kept;
     notes.push(`hook ${replaced ? 'güncellendi' : 'eklendi'}: ${h.event} → ${h.script}`);
   }

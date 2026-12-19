@@ -16,7 +16,7 @@ claude-kit'i kur. Adımlar:
    - Hangi MCP sunucuları eklensin: context7, exa, figma (ya da none)?
 3. `node ~/claude-kit/install.mjs --no-tui` komutunu cevaplarımın bayraklarıyla çalıştır
    (bayrak listesi: `node ~/claude-kit/install.mjs --help`). Program eksik bir bayrak isterse
-   (ör. --on-conflict, --install-codex-cli, --fix-codex-tier) bunu da bana sor.
+   (ör. --on-conflict, --install-codex-cli, --fix-codex-tier, --managed-guard) bunu da bana sor.
    Bu ilk çalıştırma yalnızca plan gösterir. Planı bana göster ve onayımı bekle.
 4. Onaylarsam aynı komutu `--yes` ile çalıştır.
 5. `node ~/claude-kit/install.mjs doctor` çalıştır ve sonucu göster.

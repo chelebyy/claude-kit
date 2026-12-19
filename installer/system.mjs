@@ -8,6 +8,7 @@ import {
   FILES, PLUGINS, SKILLS, MCP, SKILLS_CLI, PROFILE_PATH, MANIFEST_PATH,
   renderProfile, mergeSettings, inspectCodexTier, fixCodexTier, normalizeText,
   marketplaceMatches, installedForUser,
+  MANAGED_SETTINGS, MANAGED_STAGE_PATH, renderManagedSettings, inspectManaged, managedInstallCommand, hookPathProblem,
 } from './core.mjs';
 
 export const readText = f => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
@@ -94,7 +95,7 @@ export function stableNodePath(env = process.env, platform = process.platform, e
 }
 
 // Plan ve doctor'ın ortak bakışı: makinede ne var.
-export function inspectMachine({ home, kitRoot, platform = process.platform, env = process.env, realHome = os.homedir() }) {
+export function inspectMachine({ home, kitRoot, platform = process.platform, env = process.env, realHome = os.homedir(), managedFile }) {
   const claudeDir = path.join(home, '.claude');
   const settingsFile = path.join(claudeDir, 'settings.json');
   const settings = readJson(settingsFile);
@@ -122,6 +123,23 @@ export function inspectMachine({ home, kitRoot, platform = process.platform, env
     // (deneme ya da test) komutlar çalıştırılmaz, yalnızca dosyalar o klasöre yazılır.
     commandsAllowed: path.resolve(home) === path.resolve(realHome),
   };
+  // Yönetilen ayar dosyası (Windows ertelendi). Var ama okunamıyorsa Claude Code de okuyamaz.
+  // Ev klasörü gerçek değilse (--home ile deneme) makinenin politika dosyasına bakılmaz ve komut verilmez:
+  // yönetilen ayar bütün makineyi etkiler, deneme klasörüne giden bir komut göstermek yanlış olurdu.
+  m.managedFile = managedFile !== undefined ? managedFile
+    : m.commandsAllowed ? ((MANAGED_SETTINGS[platform] || {}).file || null) : null;
+  // Windows ertelendi: orada yönetilen ayar yolu ve kurulum komutu tanımlı değil.
+  m.managedSupported = !!m.managedFile && !!MANAGED_SETTINGS[platform];
+  if (m.managedFile) {
+    // Dosya bir kez okunur; sınıflandırma ve özet aynı baytlardan çıkar. Kurulum komutu hedefin plandan sonra
+    // değişmediğini bu özetle denetler: ayrı okumalar arasında dosya değişirse özet onaylanmamış bir içeriği
+    // gösterebilirdi. Yalnızca "yok" (ENOENT) yok sayılır: okunamayan bir dosyanın üzerine yazacak komut verilmez.
+    let buf = null; let missing = false;
+    try { buf = fs.readFileSync(m.managedFile); } catch (err) { missing = !!err && err.code === 'ENOENT'; }
+    m.managedText = buf ? buf.toString('utf8') : null;
+    m.managedSum = buf ? crypto.createHash('sha256').update(buf).digest('hex') : null;
+    m.managedUnreadable = !buf && !missing;
+  }
   m.rulesConflict = a => FILES.filter(f => f.kind === 'rules' && (!f.when || a[f.when])).some(f => {
     const cur = readText(path.join(home, f.dest));
     if (cur == null) return false;
@@ -202,6 +220,8 @@ export function buildPlan(a, m) {
     }
   }
 
+  for (const st of managedSteps(a, m)) steps.push(st);
+
   if (a.codex) {
     const t = m.codexTier;
     if (t.ambiguous) {
@@ -262,6 +282,40 @@ export function buildPlan(a, m) {
     for (const st of steps) if (st.status === 'run') { st.status = 'skip'; st.detail = 'ev dizini gerçek değil (--home), komut çalıştırılmadı'; }
   }
   return steps;
+}
+
+// model-guard'ın yönetilen ayardaki kopyası. Kurulum sudo çalıştırmaz: dosyayı ev klasörüne hazırlar ve
+// kullanıcının çalıştıracağı komutu gösterir. Komut hazırlanan dosyanın SHA-256'sını denetler; dosya
+// hazırlandıktan sonra değiştiyse kopyalanmaz.
+export function managedSteps(a, m) {
+  if (!m.managedSupported) return [];
+  const ctx = { home: m.home, platform: m.platform, nodePath: m.nodePath };
+  const label = m.managedFile;
+  const unsafe = hookPathProblem(ctx);
+  if (unsafe) return a.managedGuard ? [{ group: 'yönetim', label, status: 'error', detail: unsafe }] : [];
+  const state = m.managedUnreadable ? 'unreadable' : inspectManaged(m.managedText, ctx);
+  if (!a.managedGuard) {
+    return state === 'same' || state === 'ours'
+      ? [{ group: 'yönetim', label, status: 'manual', manual: `model-guard yönetilen ayarda duruyor; kaldırmak istersen dosyayı sil: ${m.managedFile}` }]
+      : [];
+  }
+  if (state === 'same') return [{ group: 'yönetim', label, status: 'same' }];
+  if (state === 'unreadable') {
+    return [{ group: 'yönetim', label, status: 'manual', manual: `dosya var ama okunamıyor; Claude Code de okuyamaz ve içindeki ayarlar uygulanmaz: izni 644 yap (${m.managedFile})` }];
+  }
+  const stage = path.join(m.home, MANAGED_STAGE_PATH);
+  const content = renderManagedSettings(ctx);
+  const sum = crypto.createHash('sha256').update(content).digest('hex');
+  let manual;
+  if (state === 'foreign' || state === 'invalid') {
+    manual = `dosyada kitin olmayan ayarlar var${state === 'invalid' ? ' (geçerli JSON değil)' : ''}; ${stage} içindeki hooks.PreToolUse kaydını elle ekle (${m.managedFile})`;
+  } else {
+    const expect = state === 'absent' ? 'absent' : m.managedSum;
+    try { manual = managedInstallCommand(stage, sum, m.platform, expect); } catch (err) {
+      return [{ group: 'yönetim', label, status: 'error', detail: String(err.message || err) }];
+    }
+  }
+  return [{ group: 'yönetim', label, status: 'manual', manual, stage: { file: stage, content } }];
 }
 
 // Var olan dosyanın izinleri korunur (ör. 0600 bir settings.json 0644 olmamalı). Yeni dosyalar
@@ -335,16 +389,24 @@ export function applyPlan(steps, a, m, { run = runCommand, log = () => {}, kitCo
   let settingsFailed = false;
   for (const st of steps) {
     if (fileFailed && st.group !== 'dosya') {
-      results.push(st.status === 'manual' ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'bir kit dosyası yazılamadığı için uygulanmadı' });
+      results.push(st.status === 'manual' && !st.stage ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'bir kit dosyası yazılamadığı için uygulanmadı' });
       continue;
     }
     // Ön denetimden sonra yine de ayar adımı başarısız olursa (dar bir yarış) sonraki komutlar
     // çalışmaz ve manifest yazılmaz.
     if (settingsFailed) {
-      results.push(st.status === 'manual' ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'ayar adımı başarısız olduğu için uygulanmadı' });
+      results.push(st.status === 'manual' && !st.stage ? { ...st, result: 'manual' } : { ...st, result: 'fail', output: 'ayar adımı başarısız olduğu için uygulanmadı' });
       continue;
     }
     try {
+      if (st.stage) {
+        // Hazırlanan dosya yalnızca kullanıcının: kurulum komutu onu root olarak okur.
+        atomicWrite(st.stage.file, st.stage.content, PRIVATE);
+        // atomicWrite var olan dosyanın iznini korur; hazırlanan dosya her zaman yalnızca kullanıcınındır.
+        fs.chmodSync(st.stage.file, PRIVATE);
+        results.push({ ...st, result: 'manual' });
+        continue;
+      }
       if (st.group === 'dosya' && st.file && st.status !== 'keep' && st.status !== 'manual') {
         // Planda "güncel" görünen dosya da yeniden denetlenir: plan ile onay arasında silinmiş ya da
         // değiştirilmiş bir model-guard.cjs ile ayarlar uygulanmamalı. Yalnızca normal bir dosya
