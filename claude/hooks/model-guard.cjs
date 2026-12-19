@@ -196,15 +196,19 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     let beforeRedir = null; // son yönlendirme parçası eklenmeden önceki sözcük (kopyalamadan öneki geri almak için)
     let tail1 = '', tail2 = ''; // sözcüğün sondan ikinci ve son karakteri (metin kurmadan)
     const pending = [];
-    // Bu listede açık kalan ${ ve $[ sayısı: içlerinde << heredoc değildir (bash boşluk ve ; dahil hepsini
-    // genişletmenin parçası okur, bu yüzden sözcük bitince sıfırlanmaz). Yanlış sayım yalnızca fazla tarama üretir.
-    let paramOpen = 0;
+    // Bu listede açık kalan ${ ve $[ genişletmelerinin kapanışları (yığın): içlerinde << heredoc değildir (bash
+    // boşluk ve ; dahil hepsini genişletmenin parçası okur, bu yüzden sözcük bitince sıfırlanmaz). Yalnızca en
+    // içtekinin kapanışı yığından düşer (${x/]/…} içindeki ] bir şey kapatmaz); kaçışlı ve tırnaklı karakterler
+    // sayılmaz (\} kapatmaz, \${ açmaz).
+    const paramStack = [];
     let lastCh = '';
     const add = (s, quotedPiece = false) => {
+      if (quotedPiece) lastCh = '';
       for (let k = 0; !quotedPiece && k < s.length; k++) {
         const ch = s[k];
-        if ((ch === '{' || ch === '[') && lastCh === '$') paramOpen++;
-        else if ((ch === '}' || ch === ']') && paramOpen > 0) paramOpen--;
+        if (ch === '{' && lastCh === '$') paramStack.push('}');
+        else if (ch === '[' && lastCh === '$') paramStack.push(']');
+        else if (paramStack.length && ch === paramStack[paramStack.length - 1]) paramStack.pop();
         lastCh = ch;
       }
       const prev = word;
@@ -222,7 +226,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (c === esc) {
         if (src[i + 1] === '\n') { i += 2; continue; } // satır devamı
         if (src[i + 1] === '\r' && src[i + 2] === '\n') { i += 3; continue; }
-        if (i + 1 < src.length) add(escaped(src[i + 1]));
+        if (i + 1 < src.length) add(escaped(src[i + 1]), true);
         i += 2; continue;
       }
       // Yorumlar (yalnızca comments taramasında; bkz. lex): bash ve PowerShell'de sözcük başındaki #
@@ -237,8 +241,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         while (i < src.length && src[i] !== '\n' && !(endChar === '`' && src[i] === '`')) i++;
         continue;
       }
-      if (c === "'") { i++; add(single(), true); lastCh = ''; continue; }
-      if (c === '"') { i++; add(double(depth), true); lastCh = ''; continue; }
+      if (c === "'") { i++; add(single(), true); continue; }
+      if (c === '"') { i++; add(double(depth), true); continue; }
       if (c === '$' && src[i + 1] === '(' && shell !== 'cmd') {
         const ar = arith || src[i + 2] === '(';
         i += 2; add('$(…)');
@@ -254,8 +258,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (shell === 'bash' && c === '<' && src[i + 1] === '<' && src[i + 2] === '<') { i += 3; flushWord(); words.push(REDIR + '<' + REDIR + '<' + REDIR + '<'); continue; } // here-string <<<: sonraki sözcük stdin
       // ${ … }, $[ … ], $(( … )), (( … )) içinde << kaydırma ya da genişletmenin parçasıdır, heredoc değildir; bu
       // bağlam yalnızca kabaca izlendiği için (kaçışlar, iç içe listeler) belirsiz sayılır.
-      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && (arith || paramOpen > 0)) unclear(i);
-      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && !arith && paramOpen === 0) {
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && (arith || paramStack.length)) unclear(i);
+      if (shell === 'bash' && c === '<' && src[i + 1] === '<' && !arith && !paramStack.length) {
         // bash ayırıcı olarak sözcüğün tamamını alır (boşluğa ya da ; & | < > ( ) karakterine kadar); tırnaklar ve
         // ters bölüler kaldırılır, biri varsa gövde genişletilmez: <<x/cat → x/cat, <<EOF"x" → EOFx, <<x\cat → xcat.
         // Kısa okunan ayırıcı gövdeyi bash'in bitirdiği satırdan sonra da sürdürüp sonraki komutları gizliyordu.
@@ -274,7 +278,9 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
         while (ok && j < src.length) {
           let d = src[j];
           if (d === '\\' && src[j + 1] === '\n') { j += 2; continue; }
-          if (/[ \t\n;&|<>()]/.test(d)) break;
+          // extglob açıkken @( *( +( ?( !( ayırıcının parçasıdır; kapalıyken ( sözdizimi hatasıdır: ikisinde de okunamaz.
+          if (d === '(') { ok = false; break; }
+          if (/[ \t\n;&|<>)]/.test(d)) break;
           if (d === '$' && src[j + 1] === "'") {
             quoted = true; j += 2;
             let closed = false;

@@ -1339,11 +1339,16 @@ test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak
     `cat <<1\nit's\n1\n${U}`, `cat <<-1\nit's\n1\n${U}`, `cat <</x\nit's\n/x\n${U}`, `cat <<a <<1\na\nit's\n1\n${U}`,
     `cat <<x\nx\r\nit's\nx\n${U}`, `echo \\\${ ; cat <<E\nit's\nE\n${U}`, `cat <<$'\\x61'\nit's\na\n${U}`,
     `cat <<a$(x)\nit's\na$(x)\n${U}`, `cat <<"a$(echo ")")"\nit's\na$(echo ")")\n${U}`,
+    // bash'te ölçüldü: ${ } içinde kaçışlı } ve ] kapatmaz, << heredoc değildir; extglob ayırıcısı @(x) bütündür.
+    `x=a; echo \${x/\\}/<<#}\n${U}\n#}`, `x=a; echo \${x/]/<<#}\n${U}\n#}`, `x=a; echo \${x/\\]/<<#}\n${U}\n#}`,
+    `shopt -s extglob\ncat <<@(x)\nhi\n@(x)\n${U}\n@`, `shopt -s extglob\ncat <<*(x)\nhi\n*(x)\n${U}\n*`,
+    `shopt -s extglob\ncat <<!(x)\nhi\n!(x)\n${U}\n!`, `shopt -s extglob\ncat <<a@(x)\nhi\na@(x)\n${U}\na`,
   ]) denied(bash(c), D);
   // bash'te ölçüldü: boşa çıkan tırnaksız genişletme kaybolur, betik sonraki sözcüktür.
   for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), D);
   // Gövde düz metindir: ayırıcı güvenle okunur ve bitiş satırı bash'inkiyle aynıdır.
-  for (const c of [`cat <<'EOF'\n${U}\nEOF`, `echo '\${' <<'EOF'\n${U}\nEOF`, `echo $((1+2)) <<'EOF'\n${U}\nEOF`, `cat <<1\n${U}\n1`, `cat <<$x\n${U}\n$x`, `cat <<'EOF'\r\n${U}\r\nEOF\r`]) allowed(bash(c));
+  for (const c of [`cat <<'EOF'\n${U}\nEOF`, `echo '\${' <<'EOF'\n${U}\nEOF`, `echo $((1+2)) <<'EOF'\n${U}\nEOF`, `cat <<1\n${U}\n1`, `cat <<$x\n${U}\n$x`, `cat <<'EOF'\r\n${U}\r\nEOF\r`,
+    `echo \\\${x <<'EOF'\n${U}\nEOF`, `x=a; echo \${x/\\}/y} <<'EOF'\n${U}\nEOF`]) allowed(bash(c));
   // Kapanmayan heredoc her satırda yeniden aranınca karesel olmaz: bütçe denetim başınadır (iç içe gövdeler dahil).
   for (const many of [('cat <<a\n' + 'y\n'.repeat(50)).repeat(20000) + U, U + '\n' + ('cat <<E\n$(\n' + '<<a\n'.repeat(1950) + ')\nE\n').repeat(70)]) {
     const t0 = Date.now();
