@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { HOOKS, PLUGINS, SKILLS, MCP, MIN_NODE, MIN_CLAUDE, PROFILE_PATH, compareVersions, normalizeText, findHook, marketplaceMatches, LEGACY_SKILL_ALLOWS, inspectManaged, managedGuardCommands, hookPathProblem } from './core.mjs';
-import { inspectMachine, desiredFiles, readText, claudeVersion, runCommand, rulesInstallSkillsUnasked, resolveExe } from './system.mjs';
+import { inspectMachine, desiredFiles, readText, claudeVersion, runCommand, rulesInstallSkillsUnasked } from './system.mjs';
 
 function runHook(file, input, env = {}, nodeExe = process.execPath) {
   const r = spawnSync(nodeExe, [file], { input: JSON.stringify(input), encoding: 'utf8', timeout: 20000, env: { ...process.env, ...env } });
@@ -158,8 +158,12 @@ export function formatChecks(checks) {
 // Hook'un programı ve betiği başlatılabilir mi: Node çalıştırılabilir bir dosya, betik okunabilir bir dosya.
 // Yalın bir ad (ör. node) PATH'te aranır; bir projenin env'i PATH'i değiştirebildiği için ayrıca uyarılır.
 function hookFilesProblem(node, script) {
-  const prog = path.isAbsolute(node) ? node : resolveExe(node);
   const isFile = (f, mode) => { try { return fs.statSync(f).isFile() && (fs.accessSync(f, mode), true); } catch { return false; } };
+  // Göreli betik yolu, hook'un çalıştığı proje klasörüne göre çözülür: proje kendi betiğini koyabilir.
+  if (!path.isAbsolute(script)) return `${script} mutlak bir yol değil (proje klasörüne göre çözülür)`;
+  // Yalın ad: kabuk gibi PATH'teki ilk çalıştırılabilir dosya aranır.
+  const prog = path.isAbsolute(node) ? node
+    : (process.env.PATH || '').split(path.delimiter).filter(d => path.isAbsolute(d)).map(d => path.join(d, node)).find(f => isFile(f, fs.constants.X_OK));
   if (!prog || !isFile(prog, fs.constants.X_OK)) return `${node} çalıştırılabilir bir dosya değil`;
   if (!isFile(script, fs.constants.R_OK)) return `${script} okunabilir bir dosya değil`;
   return null;

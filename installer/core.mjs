@@ -262,8 +262,9 @@ export function managedGuardCommands(text) {
 // değiştirilse de kurulan içerik denetlenen içeriktir. Yollar betiğe argüman olarak verilir, betiğin içine
 // yazılmaz. Klasör 0755 açılır: root'un umask'ı ile okunamayan bir klasör "politika yok" demektir. Betik
 // yalnızca çift tırnak ve $ içerir; tek tırnak içinde bash, zsh ve fish'te aynı okunur.
-export function managedInstallCommand(stage, sum, platform) {
-  const t = MANAGED_SETTINGS[platform];
+// `target` yalnızca hedefi değiştirmek içindir (testler gerçek /etc'ye değil geçici bir klasöre kurar).
+export function managedInstallCommand(stage, sum, platform, target = MANAGED_SETTINGS[platform]) {
+  const t = target;
   const dir = t.file.slice(0, t.file.lastIndexOf('/'));
   for (const p of [stage, dir, t.file]) {
     if (!SAFE_PATH.test(p) || /['"$`\\\n]/.test(p)) throw new Error(`yol komutta güvenle kullanılamaz: ${p}`);
@@ -272,9 +273,11 @@ export function managedInstallCommand(stage, sum, platform) {
   const check = platform === 'darwin' ? 'shasum -a 256 -c -' : 'sha256sum -c -';
   // Geçici klasör /tmp altında açılır, TMPDIR'a bakılmaz (sudo ortamı koruyabilir); trap sabit bir işlevi
   // çağırır, klasör adı kabukta yeniden ayrıştırılmaz.
-  const script = `set -e; t=$(mktemp -d /tmp/claude-kit.XXXXXXXXXX); cleanup() { rm -rf -- "$t"; }; trap cleanup EXIT; cp -- "$1" "$t/m.json"; echo "$2  $t/m.json" | ${check} >/dev/null; install -d -m 755 "$3"; install -m 644 -o root -g ${t.group} "$t/m.json" "$4"`;
+  // Kabuk mutlak yolla çağrılır ve araçlar sabit bir PATH'te aranır: sudo kullanıcının PATH'ini koruyorsa
+  // (secure_path yoksa) oradaki sahte bir mktemp ya da install root olarak çalışırdı.
+  const script = `PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; set -e; t=$(mktemp -d /tmp/claude-kit.XXXXXXXXXX); cleanup() { rm -rf -- "$t"; }; trap cleanup EXIT; cp -- "$1" "$t/m.json"; echo "$2  $t/m.json" | ${check} >/dev/null; install -d -m 755 "$3"; install -m 644 -o root -g ${t.group} "$t/m.json" "$4"`;
   const q = s => `'${s}'`;
-  return `sudo sh -c ${q(script)} sh ${[stage, sum, dir, t.file].map(q).join(' ')}`;
+  return `sudo /bin/sh -c ${q(script)} sh ${[stage, sum, dir, t.file].map(q).join(' ')}`;
 }
 
 // Komutu tam iki parçaya ayırır (program ve betik). Yalnızca yatay boşluk: satır sonu kabukta komutu

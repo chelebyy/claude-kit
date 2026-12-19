@@ -813,7 +813,7 @@ test('yönetilen ayar: dosyanın durumu ayırt edilir', () => {
   assert.equal(inspectManaged('{', ctx), 'invalid');
   const sum = 'a'.repeat(64);
   const linux = managedInstallCommand('/home/ayse/.claude/kit/managed-settings.json', sum, 'linux');
-  assert.ok(linux.startsWith("sudo sh -c 'set -e; "), linux);
+  assert.ok(linux.startsWith("sudo /bin/sh -c 'PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; set -e; "), linux);
   assert.ok(linux.endsWith(` sh '/home/ayse/.claude/kit/managed-settings.json' '${sum}' '/etc/claude-code' '/etc/claude-code/managed-settings.json'`), linux);
   assert.match(linux, /sha256sum -c -/);
   assert.match(managedInstallCommand('/Users/ayse/.claude/kit/managed-settings.json', sum, 'darwin'), /shasum -a 256 -c - .*-g wheel .*'\/Library\/Application Support\/ClaudeCode\/managed-settings\.json'$/);
@@ -869,7 +869,7 @@ test('yönetilen ayar: kurulum dosyayı hazırlar, sudo çalıştırmaz; komut h
   moved.m.nodePath = path.join(home, 'node-yeni', 'node');
   const again = buildPlan(a, moved.m).find(s => s.group === 'yönetim');
   assert.equal(again.status, 'manual');
-  assert.ok(again.stage && again.manual.startsWith('sudo sh -c '));
+  assert.ok(again.stage && again.manual.startsWith('sudo /bin/sh -c '));
   // Dosyada kitin olmayan ayarlar varsa üzerine yazılacak komut verilmez, elle birleştirilir.
   fs.writeFileSync(managedFile, JSON.stringify({ permissions: { deny: ['Bash(rm:*)'] } }));
   const foreign = plan(home, a, managedFile).steps.find(s => s.group === 'yönetim');
@@ -975,11 +975,19 @@ test('yönetilen ayar: kurulum betiği TMPDIR\'a güvenmez, geçici klasör adı
   const stage = path.join(home, 'stage.json');
   fs.writeFileSync(stage, '{}\n');
   const sum = crypto.createHash('sha256').update('{}\n').digest('hex');
-  const cmd = managedInstallCommand(stage, sum, 'linux');
-  // sudo olmadan: install -o root kullanıcı olarak başarısız olur, set -e ile çıkılır ve trap çalışır.
-  const r = spawnSync('sh', ['-c', cmd.replace(/^sudo /, '')], { cwd: home, encoding: 'utf8', env: { ...process.env, TMPDIR: evil } });
-  assert.notEqual(r.status, 0);
+  // Hedef gerçek /etc değil, geçici bir klasör: test root olarak çalışsa da makinenin dosyasına dokunmaz.
+  const target = { file: path.join(home, 'etc', 'claude-code', 'managed-settings.json'), group: 'root' };
+  const cmd = managedInstallCommand(stage, sum, 'linux', target);
+  // PATH başına konmuş sahte araçlar root kabuğunda çalışmamalı.
+  const fake = path.join(home, 'fakebin');
+  fs.mkdirSync(fake);
+  for (const tool of ['mktemp', 'cp', 'install', 'sha256sum', 'rm', 'sh']) fs.writeFileSync(path.join(fake, tool), `#!/bin/sh\ntouch ${path.join(home, 'hijack')}\nexit 1\n`, { mode: 0o755 });
+  // sudo olmadan: root değilse install -o root başarısız olur, set -e ile çıkılır ve trap çalışır.
+  const r = spawnSync('/bin/sh', ['-c', cmd.replace(/^sudo /, '')], { cwd: home, encoding: 'utf8', env: { ...process.env, TMPDIR: evil, PATH: `${fake}:${process.env.PATH}` } });
+  if (process.getuid?.() === 0) assert.equal(fs.readFileSync(target.file, 'utf8'), '{}\n', r.stderr);
+  else assert.notEqual(r.status, 0);
   assert.ok(!fs.existsSync(pwn), 'TMPDIR içindeki komut çalışmamalı');
+  assert.ok(!fs.existsSync(path.join(home, 'hijack')), 'PATH\'teki sahte araç çalışmamalı');
   assert.deepEqual(fs.readdirSync(evil), [], 'geçici klasör TMPDIR altında açılmamalı');
 });
 
@@ -1013,6 +1021,22 @@ test('doctor: yönetilen ayardaki kayıt başlatılamıyorsa ya da çözümlenem
   fs.writeFileSync(managedFile, file(`node "${script}"`));
   assert.notEqual(status('managed-guard'), 'fail');
   assert.equal(status('managed-guard-path-node'), 'warn');
+  // Göreli betik yolu, doctor'ın çalışma klasöründe var olsa da reddedilir.
+  const rel = path.relative(process.cwd(), path.join(kitRoot, 'claude/hooks/model-guard.cjs'));
+  assert.ok(!path.isAbsolute(rel) && fs.existsSync(rel), 'ön koşul: göreli yol doctor\'ın klasöründe var');
+  fs.writeFileSync(managedFile, file(`"${process.execPath}" "${rel}"`));
+  assert.equal(status('managed-guard'), 'fail');
+  // PATH'teki ilk aday çalıştırılabilir değilse sonraki aranır (kabuk gibi).
+  if (process.platform !== 'win32') {
+    const first = path.join(home, 'p1'); const second = path.dirname(process.execPath);
+    fs.mkdirSync(first); fs.writeFileSync(path.join(first, 'node'), '', { mode: 0o644 });
+    const saved = process.env.PATH;
+    process.env.PATH = `${first}${path.delimiter}${second}`;
+    try {
+      fs.writeFileSync(managedFile, file(`node "${script}"`));
+      assert.notEqual(status('managed-guard'), 'fail');
+    } finally { process.env.PATH = saved; }
+  }
   // Güvensiz ev yolu: doctor çökmeden raporlar.
   const odd = path.join(home, "o'neil");
   fs.mkdirSync(odd);
