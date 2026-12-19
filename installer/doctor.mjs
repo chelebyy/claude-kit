@@ -194,5 +194,13 @@ function managedCheck(m, a, add) {
   if (bare.length) add('managed-guard-path-node', 'warn', `${f} içindeki model-guard kaydı Node'u PATH'te arıyor (${bare.map(t => t[0]).join(', ')}); bir projenin env'i PATH'i değiştirebilir, mutlak yol yaz`);
   if (st === 'same') add('managed-guard', 'ok', `model-guard yönetilen ayarda (${f}); bir projenin disableAllHooks'u onu kapatamaz`);
   else if (st === 'ours') add('managed-guard', 'warn', `${f} içindeki model-guard kaydı kullanıcı ayarındakinden farklı bir Node ile; kurulumu çalıştır ve gösterdiği sudo komutunu çalıştır`);
-  else add('managed-guard', 'info', `${f} kitin olmayan ayarlar içeriyor${parsed.length ? '; içindeki model-guard kaydının dosyaları var' : ''}`);
+  else {
+    // Elle birleştirilmiş dosya: kitin kullanıcı kaydıyla aynı anlamda etkili bir model-guard kaydı olmalı
+    // (matcher, type: command, ek alan yok, onFailure: block, yeterli timeout, mutlak Node, bu evin betiği).
+    let v = null; try { v = JSON.parse(m.managedText); } catch {}
+    const h = HOOKS.find(x => x.script === 'model-guard.cjs');
+    const effective = v && v.hooks && findHook(v.hooks[h.event], h, { home: m.home, platform: m.platform });
+    if (effective) add('managed-guard', 'ok', `${f} kitin olmayan ayarlar da içeriyor; içindeki model-guard kaydı etkili`);
+    else add('managed-guard', a && a.managedGuard ? 'fail' : 'info', `${f} içinde etkili bir model-guard kaydı yok (matcher ${h.matcher}, onFailure: block, mutlak Node ve ${h.script} gerekir); bir projenin disableAllHooks'u guard'ı kapatabilir`);
+  }
 }

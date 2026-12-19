@@ -263,21 +263,24 @@ export function managedGuardCommands(text) {
 // yazılmaz. Klasör 0755 açılır: root'un umask'ı ile okunamayan bir klasör "politika yok" demektir. Betik
 // yalnızca çift tırnak ve $ içerir; tek tırnak içinde bash, zsh ve fish'te aynı okunur.
 // `target` yalnızca hedefi değiştirmek içindir (testler gerçek /etc'ye değil geçici bir klasöre kurar).
-export function managedInstallCommand(stage, sum, platform, target = MANAGED_SETTINGS[platform]) {
+// `expect`: hedefin plan anındaki hali, 'absent' ya da dosyanın SHA-256'sı. Komut root olarak bunu yeniden
+// denetler; hedef o arada değiştiyse (ör. bir yönetici başka ayarlar yazdıysa) hiçbir şey kurmadan durur.
+export function managedInstallCommand(stage, sum, platform, expect, target = MANAGED_SETTINGS[platform]) {
   const t = target;
   const dir = t.file.slice(0, t.file.lastIndexOf('/'));
   for (const p of [stage, dir, t.file]) {
     if (!SAFE_PATH.test(p) || /['"$`\\\n]/.test(p)) throw new Error(`yol komutta güvenle kullanılamaz: ${p}`);
   }
   if (!/^[0-9a-f]{64}$/.test(sum)) throw new Error('geçersiz özet');
+  if (!/^(absent|[0-9a-f]{64})$/.test(String(expect))) throw new Error('hedefin beklenen hali geçersiz');
   const check = platform === 'darwin' ? 'shasum -a 256 -c -' : 'sha256sum -c -';
   // Geçici klasör /tmp altında açılır, TMPDIR'a bakılmaz (sudo ortamı koruyabilir); trap sabit bir işlevi
   // çağırır, klasör adı kabukta yeniden ayrıştırılmaz.
   // Kabuk mutlak yolla çağrılır ve araçlar sabit bir PATH'te aranır: sudo kullanıcının PATH'ini koruyorsa
   // (secure_path yoksa) oradaki sahte bir mktemp ya da install root olarak çalışırdı.
-  const script = `PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; set -e; t=$(mktemp -d /tmp/claude-kit.XXXXXXXXXX); cleanup() { rm -rf -- "$t"; }; trap cleanup EXIT; cp -- "$1" "$t/m.json"; echo "$2  $t/m.json" | ${check} >/dev/null; install -d -m 755 "$3"; install -m 644 -o root -g ${t.group} "$t/m.json" "$4"`;
+  const script = `PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; set -e; t=$(mktemp -d /tmp/claude-kit.XXXXXXXXXX); cleanup() { rm -rf -- "$t"; }; trap cleanup EXIT; cp -- "$1" "$t/m.json"; echo "$2  $t/m.json" | ${check} >/dev/null; if [ "$5" = absent ]; then if [ -e "$4" ] || [ -L "$4" ]; then echo "claude-kit: $4 plandan sonra oluşmuş; kurulmadı, kurulumu yeniden çalıştır" >&2; exit 1; fi; else cp -- "$4" "$t/old.json"; echo "$5  $t/old.json" | ${check} >/dev/null || { echo "claude-kit: $4 plandan sonra değişmiş; kurulmadı, kurulumu yeniden çalıştır" >&2; exit 1; }; fi; install -d -m 755 "$3"; install -m 644 -o root -g ${t.group} "$t/m.json" "$4"`;
   const q = s => `'${s}'`;
-  return `sudo /bin/sh -c ${q(script)} sh ${[stage, sum, dir, t.file].map(q).join(' ')}`;
+  return `sudo /bin/sh -c ${q(script)} sh ${[stage, sum, dir, t.file, expect].map(q).join(' ')}`;
 }
 
 // Komutu tam iki parçaya ayırır (program ve betik). Yalnızca yatay boşluk: satır sonu kabukta komutu

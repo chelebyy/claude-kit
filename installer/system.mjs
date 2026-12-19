@@ -131,6 +131,8 @@ export function inspectMachine({ home, kitRoot, platform = process.platform, env
   m.managedSupported = !!m.managedFile;
   if (m.managedFile) {
     m.managedText = readText(m.managedFile);
+    // Hedefin bayt düzeyindeki özeti: kurulum komutu hedefin plandan sonra değişmediğini bununla denetler.
+    try { m.managedSum = crypto.createHash('sha256').update(fs.readFileSync(m.managedFile)).digest('hex'); } catch { m.managedSum = null; }
     // Yalnızca "yok" (ENOENT) yok sayılır: root'a özel bir klasör ya da dosya okunamıyorsa üzerine yazılacak
     // bir komut verilmez.
     let missing = false;
@@ -307,7 +309,8 @@ export function managedSteps(a, m) {
   if (state === 'foreign' || state === 'invalid') {
     manual = `dosyada kitin olmayan ayarlar var${state === 'invalid' ? ' (geçerli JSON değil)' : ''}; ${stage} içindeki hooks.PreToolUse kaydını elle ekle (${m.managedFile})`;
   } else {
-    try { manual = managedInstallCommand(stage, sum, m.platform); } catch (err) {
+    const expect = state === 'absent' ? 'absent' : m.managedSum;
+    try { manual = managedInstallCommand(stage, sum, m.platform, expect); } catch (err) {
       return [{ group: 'yönetim', label, status: 'error', detail: String(err.message || err) }];
     }
   }
