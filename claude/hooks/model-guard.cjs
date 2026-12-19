@@ -227,6 +227,9 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       const c = src[i];
       // Liste aynı satırda kapanırsa ((cat <<EOF), $(cat <<EOF)) bash gövdeyi sonraki satırdan okur; bu liste onu
       // okuyamaz ve gövde komut gibi taranırdı (gövdedeki kesme işareti sonrasını gizler): kalan metin belirsizdir.
+      // bash $( … ) ve ( … ) içinde ${ … } ile $[ … ]'yi eşleşen çift olarak okur: açık genişletmedeki ) listeyi
+      // kapatmaz, genişletmenin parçasıdır ($(echo ${x/)/<<EOF} …)).
+      if (endChar === ')' && c === ')' && paramStack.length) { add(c); i++; continue; }
       if (endChar && c === endChar) { if (pending.length) unclear(i); i++; flushCmd(); return; }
       if (c === '\n') { i++; flushCmd(); if (pending.length) skipHeredocs(pending, depth); continue; }
       if (c === esc) {
