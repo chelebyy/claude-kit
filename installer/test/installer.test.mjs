@@ -1118,3 +1118,21 @@ test('doctor: seçildiyse elle birleştirilmiş dosyada etkili bir model-guard k
   ];
   for (const f of variants) { const v = structuredClone(good); f(v); assert.equal(status(v), 'fail', f.toString()); }
 });
+
+test('yönetilen ayar: sınıflandırma ve özet aynı okumadan çıkar (okumalar arasında değişen dosya)', () => {
+  const home = tmpHome();
+  const managedFile = path.join(home, 'managed-settings.json');
+  fs.writeFileSync(managedFile, '{}');
+  const old = renderManagedSettings({ home, platform: process.platform === 'win32' ? 'win32' : 'linux', nodePath: '/opt/eski/node' });
+  const admin = '{"permissions":{"deny":["Bash"]}}';
+  const real = fs.readFileSync;
+  let n = 0;
+  // Dosyanın ilk okunuşu kitin eski kaydını, sonraki okunuşu bir yöneticinin yazdığı politikayı görür.
+  fs.readFileSync = function (f, ...rest) {
+    if (f === managedFile) { const body = n++ === 0 ? old : admin; return rest[0] === 'utf8' || (rest[0] && rest[0].encoding) ? body : Buffer.from(body); }
+    return real.call(this, f, ...rest);
+  };
+  let m;
+  try { m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka'), managedFile }); } finally { fs.readFileSync = real; }
+  assert.equal(m.managedSum, crypto.createHash('sha256').update(m.managedText).digest('hex'), 'özet sınıflandırılan içeriğe ait olmalı');
+});

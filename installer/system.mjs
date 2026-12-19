@@ -130,14 +130,14 @@ export function inspectMachine({ home, kitRoot, platform = process.platform, env
     : m.commandsAllowed ? ((MANAGED_SETTINGS[platform] || {}).file || null) : null;
   m.managedSupported = !!m.managedFile;
   if (m.managedFile) {
-    m.managedText = readText(m.managedFile);
-    // Hedefin bayt düzeyindeki özeti: kurulum komutu hedefin plandan sonra değişmediğini bununla denetler.
-    try { m.managedSum = crypto.createHash('sha256').update(fs.readFileSync(m.managedFile)).digest('hex'); } catch { m.managedSum = null; }
-    // Yalnızca "yok" (ENOENT) yok sayılır: root'a özel bir klasör ya da dosya okunamıyorsa üzerine yazılacak
-    // bir komut verilmez.
-    let missing = false;
-    if (m.managedText == null) { try { fs.statSync(m.managedFile); } catch (err) { missing = err && err.code === 'ENOENT'; } }
-    m.managedUnreadable = m.managedText == null && !missing;
+    // Dosya bir kez okunur; sınıflandırma ve özet aynı baytlardan çıkar. Kurulum komutu hedefin plandan sonra
+    // değişmediğini bu özetle denetler: ayrı okumalar arasında dosya değişirse özet onaylanmamış bir içeriği
+    // gösterebilirdi. Yalnızca "yok" (ENOENT) yok sayılır: okunamayan bir dosyanın üzerine yazacak komut verilmez.
+    let buf = null; let missing = false;
+    try { buf = fs.readFileSync(m.managedFile); } catch (err) { missing = !!err && err.code === 'ENOENT'; }
+    m.managedText = buf ? buf.toString('utf8') : null;
+    m.managedSum = buf ? crypto.createHash('sha256').update(buf).digest('hex') : null;
+    m.managedUnreadable = !buf && !missing;
   }
   m.rulesConflict = a => FILES.filter(f => f.kind === 'rules' && (!f.when || a[f.when])).some(f => {
     const cur = readText(path.join(home, f.dest));
