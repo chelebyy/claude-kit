@@ -8,7 +8,7 @@ import {
   FILES, PLUGINS, SKILLS, MCP, SKILLS_CLI, PROFILE_PATH, MANIFEST_PATH,
   renderProfile, mergeSettings, inspectCodexTier, fixCodexTier, normalizeText,
   marketplaceMatches, installedForUser,
-  MANAGED_SETTINGS, MANAGED_STAGE_PATH, renderManagedSettings, inspectManaged, managedInstallCommand,
+  MANAGED_SETTINGS, MANAGED_STAGE_PATH, renderManagedSettings, inspectManaged, managedInstallCommand, hookPathProblem,
 } from './core.mjs';
 
 export const readText = f => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
@@ -124,7 +124,10 @@ export function inspectMachine({ home, kitRoot, platform = process.platform, env
     commandsAllowed: path.resolve(home) === path.resolve(realHome),
   };
   // Yönetilen ayar dosyası (Windows ertelendi). Var ama okunamıyorsa Claude Code de okuyamaz.
-  m.managedFile = managedFile !== undefined ? managedFile : (MANAGED_SETTINGS[platform] || {}).file || null;
+  // Ev klasörü gerçek değilse (--home ile deneme) makinenin politika dosyasına bakılmaz ve komut verilmez:
+  // yönetilen ayar bütün makineyi etkiler, deneme klasörüne giden bir komut göstermek yanlış olurdu.
+  m.managedFile = managedFile !== undefined ? managedFile
+    : m.commandsAllowed ? ((MANAGED_SETTINGS[platform] || {}).file || null) : null;
   m.managedSupported = !!m.managedFile;
   if (m.managedFile) {
     m.managedText = readText(m.managedFile);
@@ -281,25 +284,29 @@ export function managedSteps(a, m) {
   if (!m.managedSupported) return [];
   const ctx = { home: m.home, platform: m.platform, nodePath: m.nodePath };
   const label = m.managedFile;
+  const unsafe = hookPathProblem(ctx);
+  if (unsafe) return a.managedGuard ? [{ group: 'yönetim', label, status: 'error', detail: unsafe }] : [];
   const state = m.managedUnreadable ? 'unreadable' : inspectManaged(m.managedText, ctx);
-  const q = s => `'${s}'`;
   if (!a.managedGuard) {
     return state === 'same' || state === 'ours'
-      ? [{ group: 'yönetim', label, status: 'manual', manual: `model-guard yönetilen ayarda duruyor; kaldırmak istersen: sudo rm ${q(m.managedFile)}` }]
+      ? [{ group: 'yönetim', label, status: 'manual', manual: `model-guard yönetilen ayarda duruyor; kaldırmak istersen dosyayı sil: ${m.managedFile}` }]
       : [];
   }
   if (state === 'same') return [{ group: 'yönetim', label, status: 'same' }];
   if (state === 'unreadable') {
-    return [{ group: 'yönetim', label, status: 'manual', manual: `dosya var ama okunamıyor; Claude Code de okuyamaz ve içindeki ayarlar uygulanmaz: sudo chmod 644 ${q(m.managedFile)}` }];
+    return [{ group: 'yönetim', label, status: 'manual', manual: `dosya var ama okunamıyor; Claude Code de okuyamaz ve içindeki ayarlar uygulanmaz: izni 644 yap (${m.managedFile})` }];
   }
   const stage = path.join(m.home, MANAGED_STAGE_PATH);
   const content = renderManagedSettings(ctx);
   const sum = crypto.createHash('sha256').update(content).digest('hex');
-  const check = m.platform === 'darwin' ? 'shasum -a 256 -c' : 'sha256sum -c';
-  const verify = `echo ${q(`${sum}  ${stage}`)} | ${check} -`;
-  const manual = state === 'foreign' || state === 'invalid'
-    ? `dosyada kitin olmayan ayarlar var${state === 'invalid' ? ' (geçerli JSON değil)' : ''}; ${stage} içindeki hooks.PreToolUse kaydını elle ekle: sudoedit ${q(m.managedFile)}`
-    : `${verify} && ${managedInstallCommand(stage, m.platform)}`;
+  let manual;
+  if (state === 'foreign' || state === 'invalid') {
+    manual = `dosyada kitin olmayan ayarlar var${state === 'invalid' ? ' (geçerli JSON değil)' : ''}; ${stage} içindeki hooks.PreToolUse kaydını elle ekle (${m.managedFile})`;
+  } else {
+    try { manual = managedInstallCommand(stage, sum, m.platform); } catch (err) {
+      return [{ group: 'yönetim', label, status: 'error', detail: String(err.message || err) }];
+    }
+  }
   return [{ group: 'yönetim', label, status: 'manual', manual, stage: { file: stage, content } }];
 }
 
@@ -385,8 +392,10 @@ export function applyPlan(steps, a, m, { run = runCommand, log = () => {}, kitCo
     }
     try {
       if (st.stage) {
-        // Hazırlanan dosya herkesçe okunabilir olmalı değil, yalnızca kullanıcının: sudo install root olarak okur.
+        // Hazırlanan dosya yalnızca kullanıcının: kurulum komutu onu root olarak okur.
         atomicWrite(st.stage.file, st.stage.content, PRIVATE);
+        // atomicWrite var olan dosyanın iznini korur; hazırlanan dosya her zaman yalnızca kullanıcınındır.
+        fs.chmodSync(st.stage.file, PRIVATE);
         results.push({ ...st, result: 'manual' });
         continue;
       }

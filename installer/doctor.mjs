@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { HOOKS, PLUGINS, SKILLS, MCP, MIN_NODE, MIN_CLAUDE, PROFILE_PATH, compareVersions, normalizeText, findHook, marketplaceMatches, LEGACY_SKILL_ALLOWS, inspectManaged } from './core.mjs';
+import { HOOKS, PLUGINS, SKILLS, MCP, MIN_NODE, MIN_CLAUDE, PROFILE_PATH, compareVersions, normalizeText, findHook, marketplaceMatches, LEGACY_SKILL_ALLOWS, inspectManaged, managedGuardCommands } from './core.mjs';
 import { inspectMachine, desiredFiles, readText, claudeVersion, runCommand, rulesInstallSkillsUnasked } from './system.mjs';
 
 function runHook(file, input, env = {}, nodeExe = process.execPath) {
@@ -26,6 +26,11 @@ export function doctor({ home, kitRoot, run = runCommand, env = process.env, man
   else add('claude', compareVersions(cv, MIN_CLAUDE) >= 0 ? 'ok' : 'fail', `Claude Code ${cv} (en az ${MIN_CLAUDE})`);
   if (env.CLAUDE_CONFIG_DIR) add('config-dir', 'warn', `CLAUDE_CONFIG_DIR=${env.CLAUDE_CONFIG_DIR} ayarlı; kit ~/.claude'a kurar`);
   if (env.CODEX_HOME) add('codex-home', 'warn', `CODEX_HOME=${env.CODEX_HOME} ayarlı; kit ~/.codex'e kurar`);
+
+  // Yönetilen ayardaki model-guard, kurulum kaydından bağımsız denetlenir: kaydı eskiyse (Node taşındı) hook
+  // başlatılamaz ve onFailure: block yüzünden bütün oturumlarda her Bash/Agent çağrısı engellenir;
+  // düzeltmek sudo ister.
+  if (m.managedSupported) managedCheck(m, a, add);
 
   if (!a) {
     add('manifest', 'fail', 'kurulum kaydı yok (~/.claude/claude-kit.json); önce `node install.mjs` çalıştır');
@@ -71,20 +76,6 @@ export function doctor({ home, kitRoot, run = runCommand, env = process.env, man
     const legacy = allow.filter(x => LEGACY_SKILL_ALLOWS.includes(x));
     if (legacy.length) add('skill-allow', 'warn', `onaysız skill kurulumu izinleri duruyor (${legacy.join(', ')}); projedeki sahte bir npx/skills programı onaysız çalışabilir, kurulumu yeniden çalıştır`);
   }
-  // Yönetilen ayardaki model-guard: kaydı eskiyse (Node taşındı) hook başlatılamaz ve onFailure: block
-  // yüzünden bütün oturumlarda her Bash/Agent çağrısı engellenir; düzeltmek sudo ister.
-  if (m.managedSupported) {
-    const f = m.managedFile;
-    const st = m.managedUnreadable ? 'unreadable' : inspectManaged(m.managedText, { home, platform: m.platform, nodePath: m.nodePath });
-    if (st === 'same') add('managed-guard', 'ok', `model-guard yönetilen ayarda (${f}); bir projenin disableAllHooks'u onu kapatamaz`);
-    else if (st === 'ours') add('managed-guard', 'fail', `${f} içindeki model-guard kaydı eski (Node taşınmış olabilir; hook başlatılamazsa bütün oturumlarda araç çağrıları engellenir): kurulumu çalıştır ve gösterdiği sudo komutunu kendi terminalinde çalıştır`);
-    else if (st === 'unreadable') add('managed-guard', 'fail', `${f} okunamıyor; Claude Code de okuyamaz ve içindeki ayarlar uygulanmaz (sudo chmod 644)`);
-    else if (st === 'invalid') add('managed-guard', 'fail', `${f} geçerli JSON değil; Claude Code onu uygulamaz`);
-    else if (st === 'foreign') add('managed-guard', 'info', `${f} kitin olmayan ayarlar içeriyor; model-guard kaydı elle birleştirildiyse kontrol edilmedi`);
-    else if (a.managedGuard) add('managed-guard', 'warn', `model-guard'ın yönetilen ayara yazılması seçildi ama ${f} yok; kurulumun gösterdiği sudo komutu çalıştırılmamış`);
-    else add('managed-guard', 'info', 'model-guard yalnızca kullanıcı ayarında; bir projenin disableAllHooks ayarı onu kapatabilir');
-  }
-
   // AGENTS.md, Codex seçilmemiş olsa da bakılır: eski kurulumdan kalan dosya Codex'te geçerlidir.
   for (const rel of ['.claude/CLAUDE.md', '.codex/AGENTS.md']) {
     if (rulesInstallSkillsUnasked(readText(path.join(home, rel)))) add(`skill-ask:${rel}`, 'warn', `~/${rel} skill'leri hâlâ kullanıcıya sormadan kurdurtuyor; o cümleyi değiştir ya da kurulumu --on-conflict=replace ile yeniden çalıştır`);
@@ -162,4 +153,25 @@ export function formatChecks(checks) {
   const warns = checks.filter(c => c.status === 'warn').length;
   lines.push('', fails ? `${fails} hata, ${warns} uyarı.` : warns ? `Hata yok, ${warns} uyarı.` : 'Her şey yolunda.');
   return lines.join('\n');
+}
+
+function managedCheck(m, a, add) {
+  const f = m.managedFile;
+  if (m.managedUnreadable) { add('managed-guard', 'fail', `${f} okunamıyor; Claude Code de okuyamaz ve içindeki ayarlar uygulanmaz (izni 644 yap)`); return; }
+  const st = inspectManaged(m.managedText, { home: m.home, platform: m.platform, nodePath: m.nodePath });
+  if (st === 'invalid') { add('managed-guard', 'fail', `${f} geçerli JSON değil; Claude Code onu uygulamaz`); return; }
+  if (st === 'absent') {
+    if (a && a.managedGuard) add('managed-guard', 'warn', `model-guard'ın yönetilen ayara yazılması seçildi ama ${f} yok; kurulumun gösterdiği sudo komutu çalıştırılmamış`);
+    else add('managed-guard', 'info', 'model-guard yalnızca kullanıcı ayarında; bir projenin disableAllHooks ayarı onu kapatabilir');
+    return;
+  }
+  // Dosyadaki her model-guard komutu (elle birleştirilmiş dosyadakiler dahil): Node ve betik var mı?
+  const broken = managedGuardCommands(m.managedText).filter(([node, script]) => !fs.existsSync(node) || !fs.existsSync(script));
+  if (broken.length) {
+    add('managed-guard', 'fail', `${f} içindeki model-guard kaydı var olmayan bir dosyayı çağırıyor (${broken.map(t => t.join(' ')).join(', ')}); hook başlatılamaz ve bütün oturumlarda araç çağrıları engellenir: kurulumu çalıştır ve gösterdiği sudo komutunu Claude dışındaki bir terminalde çalıştır`);
+    return;
+  }
+  if (st === 'same') add('managed-guard', 'ok', `model-guard yönetilen ayarda (${f}); bir projenin disableAllHooks'u onu kapatamaz`);
+  else if (st === 'ours') add('managed-guard', 'warn', `${f} içindeki model-guard kaydı kullanıcı ayarındakinden farklı bir Node ile; kurulumu çalıştır ve gösterdiği sudo komutunu çalıştır`);
+  else add('managed-guard', 'info', `${f} kitin olmayan ayarlar içeriyor${managedGuardCommands(m.managedText).length ? '; içindeki model-guard kaydının dosyaları var' : ''}`);
 }

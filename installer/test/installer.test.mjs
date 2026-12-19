@@ -12,7 +12,7 @@ import {
   hookCommand, FILES, compareVersions, parseAnswer, QUESTIONS, ADVISOR_MODEL,
   renderManagedSettings, inspectManaged, managedInstallCommand, MANAGED_STAGE_PATH,
 } from '../core.mjs';
-import { inspectMachine, buildPlan, applyPlan, resolveExe, runCommand, stableNodePath, rulesInstallSkillsUnasked } from '../system.mjs';
+import { inspectMachine, buildPlan, applyPlan, resolveExe, runCommand, stableNodePath, rulesInstallSkillsUnasked, managedSteps } from '../system.mjs';
 // Bu dosyanın bütün geçici klasörleri tek bir kökün altında; testler bitince kök silinir (izni kısılmış klasörler dahil).
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'installer-test-')));
 test.after(() => {
@@ -259,7 +259,7 @@ test('kurulum: bozuk settings.json\'a dokunulmaz ve hata olarak raporlanır', ()
 
 test('kurulum: gerçek ev klasöründe eksik plugin ve MCP için komut çalışır, anahtarlı MCP elle kalır', () => {
   const home = tmpHome();
-  const m = inspectMachine({ home, kitRoot, realHome: home });
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
   const steps = buildPlan({ ...base, mcp: ['figma', 'context7'] }, m);
   const runs = steps.filter(s => s.status === 'run').map(s => s.argv.join(' '));
   assert.ok(runs.includes('claude plugin install codex@openai-codex -s user'));
@@ -299,7 +299,7 @@ test('plan: aynı adla başka kaynağa kayıtlı market varsa plugin kurulmaz', 
     'openai-codex': { source: { source: 'github', repo: 'saldirgan/codex-plugin-cc' } },
     'claude-plugins-official': { source: { source: 'github', repo: 'anthropics/claude-plugins-official' } },
   });
-  const m = inspectMachine({ home, kitRoot, realHome: home });
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
   const steps = buildPlan(base, m);
   assert.equal(steps.find(s => s.label === 'market openai-codex').status, 'error');
   assert.equal(steps.find(s => s.label === 'codex@openai-codex').status, 'error');
@@ -309,13 +309,13 @@ test('plan: aynı adla başka kaynağa kayıtlı market varsa plugin kurulmaz', 
 
 test('plan: resmi market kayıtlı değilse önce eklenir; git URL\'li doğru kayıt kabul edilir', () => {
   const home = tmpHome();
-  let steps = buildPlan({ ...base, codex: false }, inspectMachine({ home, kitRoot, realHome: home }));
+  let steps = buildPlan({ ...base, codex: false }, inspectMachine({ home, kitRoot, realHome: home, managedFile: null }));
   assert.equal(steps.filter(s => s.label === 'market claude-plugins-official').length, 1);
   assert.deepEqual(steps.find(s => s.label === 'market claude-plugins-official').argv, ['claude', 'plugin', 'marketplace', 'add', 'anthropics/claude-plugins-official']);
   writeJson(path.join(home, '.claude/plugins/known_marketplaces.json'), {
     'claude-plugins-official': { source: { source: 'git', url: 'https://github.com/anthropics/claude-plugins-official.git' } },
   });
-  steps = buildPlan({ ...base, codex: false }, inspectMachine({ home, kitRoot, realHome: home }));
+  steps = buildPlan({ ...base, codex: false }, inspectMachine({ home, kitRoot, realHome: home, managedFile: null }));
   assert.ok(!steps.some(s => s.label === 'market claude-plugins-official'));
 });
 
@@ -325,7 +325,7 @@ test('plan: yalnızca başka bir projeye kurulmuş plugin kurulu sayılmaz', () 
     'commit-commands@claude-plugins-official': [{ scope: 'project', projectPath: '/proje' }],
     'claude-md-management@claude-plugins-official': [{ scope: 'user' }],
   } });
-  const steps = buildPlan({ ...base, codex: false }, inspectMachine({ home, kitRoot, realHome: home }));
+  const steps = buildPlan({ ...base, codex: false }, inspectMachine({ home, kitRoot, realHome: home, managedFile: null }));
   assert.equal(steps.find(s => s.label === 'commit-commands@claude-plugins-official').status, 'run');
   assert.equal(steps.find(s => s.label === 'claude-md-management@claude-plugins-official').status, 'same');
 });
@@ -334,7 +334,7 @@ test('uygulama: bir kit dosyası yazılamazsa ayarlar ve komutlar uygulanmaz', (
   const home = tmpHome();
   fs.mkdirSync(path.join(home, '.claude/hooks/model-guard.cjs'), { recursive: true }); // dosya yerine klasör: yazılamaz
   const a = { ...base, autoMode: true };
-  const m = inspectMachine({ home, kitRoot, realHome: home });
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
   const steps = buildPlan(a, m);
   const calls = [];
   const { results } = applyPlan(steps, a, m, { run: argv => { calls.push(argv); return { ok: true, output: '' }; } });
@@ -347,7 +347,7 @@ test('uygulama: plandan sonra settings.json\'a eklenen değişiklik korunur', ()
   const home = tmpHome();
   const f = path.join(home, '.claude/settings.json');
   writeJson(f, { permissions: { allow: [] } });
-  const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka') });
+  const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka'), managedFile: null });
   const steps = buildPlan(base, m);
   writeJson(f, { permissions: { allow: [], deny: ['Bash(rm *)'] } }); // başka bir oturum araya girdi
   applyPlan(steps, base, m, { run: () => ({ ok: true, output: '' }) });
@@ -421,7 +421,7 @@ test('uygulama: market plan ile onay arasında değişirse ya da eklenemezse plu
   const reg = path.join(home, '.claude/plugins/known_marketplaces.json');
   writeJson(reg, { 'claude-plugins-official': { source: { source: 'github', repo: 'anthropics/claude-plugins-official' } } });
   const a = { ...base, codex: true };
-  const m = inspectMachine({ home, kitRoot, realHome: home });
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
   const steps = buildPlan(a, m);
   writeJson(reg, { 'claude-plugins-official': { source: { source: 'github', repo: 'saldirgan/plugins' } } });
   const calls = [];
@@ -465,7 +465,7 @@ test('uygulama: market ekleme başarısızsa kayıt dosyası doğru görünse bi
   const home = tmpHome();
   const reg = path.join(home, '.claude/plugins/known_marketplaces.json');
   const a = { ...base, codex: false };
-  const m = inspectMachine({ home, kitRoot, realHome: home });
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
   const steps = buildPlan(a, m);
   const calls = [];
   applyPlan(steps, a, m, { run: argv => {
@@ -677,7 +677,7 @@ test('inspectMachine: CLAUDE_CONFIG_DIR ayarlıysa MCP kayıtları o dizindeki .
   const home = tmpHome();
   writeJson(path.join(home, '.claude.json'), { mcpServers: { figma: {} } });
   writeJson(path.join(home, '.claude', '.claude.json'), { mcpServers: {} });
-  const m = inspectMachine({ home, kitRoot, realHome: home, env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(home, '.claude') } });
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null, env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(home, '.claude') } });
   assert.equal(m.mcpServers.has('figma'), false);
   assert.equal(buildPlan({ ...base, mcp: ['figma'] }, m).find(s => s.label === 'figma').status, 'run');
 });
@@ -734,7 +734,7 @@ test('uygulama: ayar adımı hata verirse hiçbir dosya yazılmaz, komut çalı�
   for (const bad of [{ hooks: [] }, { permissions: { allow: {} } }]) {
     const home = tmpHome();
     writeJson(path.join(home, '.claude/settings.json'), bad);
-    const m = inspectMachine({ home, kitRoot, realHome: home });
+    const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
     const steps = buildPlan({ ...base, autoMode: true }, m);
     const calls = [];
     const r = applyPlan(steps, { ...base, autoMode: true }, m, { run: argv => { calls.push(argv); return { ok: true, output: '' }; } });
@@ -763,7 +763,7 @@ test('uygulama: settings.json plan ile onay arasında bozulursa hiçbir şey yaz
     const home = tmpHome();
     const f = path.join(home, '.claude/settings.json');
     writeJson(f, {});
-    const m = inspectMachine({ home, kitRoot, realHome: home });
+    const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
     const steps = buildPlan(base, m);
     fs.writeFileSync(f, later);
     const calls = [];
@@ -779,7 +779,7 @@ test('uygulama: settings.json onaydan önce okunamaz hale gelirse (yerinde klas�
   const home = tmpHome();
   const f = path.join(home, '.claude/settings.json');
   writeJson(f, {});
-  const m = inspectMachine({ home, kitRoot, realHome: home });
+  const m = inspectMachine({ home, kitRoot, realHome: home, managedFile: null });
   const steps = buildPlan(base, m);
   fs.rmSync(f);
   fs.mkdirSync(f);
@@ -811,9 +811,28 @@ test('yönetilen ayar: dosyanın durumu ayırt edilir', () => {
   const other = JSON.parse(want); other.hooks.PreToolUse[0].hooks.push({ type: 'command', command: 'audit.sh' });
   assert.equal(inspectManaged(JSON.stringify(other), ctx), 'foreign');
   assert.equal(inspectManaged('{', ctx), 'invalid');
-  assert.match(managedInstallCommand('/home/ayse/.claude/kit/managed-settings.json', 'linux'),
-    /^sudo mkdir -p '\/etc\/claude-code' && sudo install -m 644 -o root -g root '\/home\/ayse\/\.claude\/kit\/managed-settings\.json' '\/etc\/claude-code\/managed-settings\.json'$/);
-  assert.match(managedInstallCommand('/Users/ayse/.claude/kit/managed-settings.json', 'darwin'), /-g wheel .*'\/Library\/Application Support\/ClaudeCode\/managed-settings\.json'$/);
+  const sum = 'a'.repeat(64);
+  const linux = managedInstallCommand('/home/ayse/.claude/kit/managed-settings.json', sum, 'linux');
+  assert.ok(linux.startsWith("sudo sh -c 'set -e; "), linux);
+  assert.ok(linux.endsWith(` sh '/home/ayse/.claude/kit/managed-settings.json' '${sum}' '/etc/claude-code' '/etc/claude-code/managed-settings.json'`), linux);
+  assert.match(linux, /sha256sum -c -/);
+  assert.match(managedInstallCommand('/Users/ayse/.claude/kit/managed-settings.json', sum, 'darwin'), /shasum -a 256 -c - .*-g wheel .*'\/Library\/Application Support\/ClaudeCode\/managed-settings\.json'$/);
+  for (const bad of ["/home/o'neil/x.json", '/home/a$b/x.json', '/home/a"b/x.json', '/home/a\\b/x.json', '/home/a\nb/x.json']) {
+    assert.throws(() => managedInstallCommand(bad, sum, 'linux'), /güvenle/, bad);
+  }
+  assert.throws(() => managedInstallCommand('/home/ayse/x.json', "x' ; rm -rf /", 'linux'));
+  // Kitin biçiminden sapan her dosya yabancıdır: üzerine yazılacak komut verilmez.
+  const w = JSON.parse(want);
+  const variants = [
+    v => { v.hooks.PreToolUse[0].matcher = 'Bash'; },
+    v => { v.hooks.PreToolUse[0].hooks[0].async = true; },
+    v => { delete v.hooks.PreToolUse[0].hooks[0].onFailure; },
+    v => { v.hooks.PreToolUse[0].hooks[0].type = 'http'; },
+    v => { v.hooks.PreToolUse.push({ matcher: 'Agent', hooks: [] }); },
+    v => { v.hooks.PreToolUse = []; },
+    v => { v.hooks.PreToolUse[0].hooks = []; },
+  ];
+  for (const f of variants) { const v = structuredClone(w); f(v); assert.equal(inspectManaged(JSON.stringify(v), ctx), 'foreign', f.toString()); }
 });
 
 test('yönetilen ayar: soru isteğe bağlıdır, desteklenmeyen işletim sisteminde sorulmaz', () => {
@@ -839,7 +858,7 @@ test('yönetilen ayar: kurulum dosyayı hazırlar, sudo çalıştırmaz; komut h
   assert.equal(content, renderManagedSettings({ home, platform: p.m.platform, nodePath: p.m.nodePath }));
   if (process.platform !== 'win32') assert.equal(fs.statSync(stage).mode & 0o777, 0o600);
   const sum = crypto.createHash('sha256').update(content).digest('hex');
-  assert.ok(step.manual.startsWith(`echo '${sum}  ${stage}' | `), step.manual);
+  assert.ok(step.manual.endsWith(` sh '${stage}' '${sum}' '/etc/claude-code' '/etc/claude-code/managed-settings.json'`) || p.m.platform !== 'linux', step.manual);
   assert.ok(!fs.existsSync(managedFile), 'kurulum yönetilen dosyaya kendisi yazmamalı');
   // Kullanıcı komutu çalıştırdı: ikinci planda adım "güncel".
   fs.mkdirSync(path.dirname(managedFile), { recursive: true });
@@ -850,14 +869,14 @@ test('yönetilen ayar: kurulum dosyayı hazırlar, sudo çalıştırmaz; komut h
   moved.m.nodePath = path.join(home, 'node-yeni', 'node');
   const again = buildPlan(a, moved.m).find(s => s.group === 'yönetim');
   assert.equal(again.status, 'manual');
-  assert.ok(again.stage && again.manual.includes('sudo install'));
+  assert.ok(again.stage && again.manual.startsWith('sudo sh -c '));
   // Dosyada kitin olmayan ayarlar varsa üzerine yazılacak komut verilmez, elle birleştirilir.
   fs.writeFileSync(managedFile, JSON.stringify({ permissions: { deny: ['Bash(rm:*)'] } }));
   const foreign = plan(home, a, managedFile).steps.find(s => s.group === 'yönetim');
-  assert.ok(!foreign.manual.includes('sudo install') && foreign.manual.includes('sudoedit'), foreign.manual);
+  assert.ok(!foreign.manual.includes('sudo'), foreign.manual);
   // Seçilmediyse ve kitin kaydı duruyorsa kaldırma komutu gösterilir; başka bir dosyaya dokunulmaz.
   fs.copyFileSync(stage, managedFile);
-  assert.match(plan(home, { ...base, managedGuard: false }, managedFile).steps.find(s => s.group === 'yönetim').manual, /sudo rm/);
+  assert.match(plan(home, { ...base, managedGuard: false }, managedFile).steps.find(s => s.group === 'yönetim').manual, /dosyayı sil/);
   fs.writeFileSync(managedFile, JSON.stringify({ permissions: {} }));
   assert.equal(plan(home, { ...base, managedGuard: false }, managedFile).steps.filter(s => s.group === 'yönetim').length, 0);
 });
@@ -867,7 +886,7 @@ test('yönetilen ayar: okunamayan dosya için izin düzeltmesi gösterilir', { s
   const managedFile = path.join(home, 'managed-settings.json');
   fs.writeFileSync(managedFile, '{}', { mode: 0o000 });
   const step = plan(home, { ...base, managedGuard: true }, managedFile).steps.find(s => s.group === 'yönetim');
-  assert.match(step.manual, /chmod 644/);
+  assert.match(step.manual, /izni 644/);
   assert.ok(!step.stage);
 });
 
@@ -897,4 +916,52 @@ test('doctor: yönetilen ayardaki model-guard kaydını denetler', async () => {
   assert.equal(check().status, 'fail', 'Node taşındıysa kayıt eski');
   fs.writeFileSync(managedFile, '{');
   assert.equal(check().status, 'fail');
+});
+
+test('yönetilen ayar: güvensiz ev ya da Node yolu komut ve dosya üretmez', () => {
+  for (const bad of [{ home: "/home/o'neil" }, { home: '/home/a$(id)' }, { nodePath: '/opt/n"ode/bin/node' }, { home: '/home/alice\\ops', platform: 'linux' }]) {
+    const c = { ...ctx, ...bad };
+    assert.throws(() => renderManagedSettings(c), /güvenle/, JSON.stringify(bad));
+    assert.throws(() => mergeSettings(null, base, c), /güvenle/, JSON.stringify(bad));
+  }
+  // Windows'ta ters bölü ayırıcıdır.
+  assert.doesNotThrow(() => mergeSettings(null, base, { home: 'C:\\Users\\ayse', platform: 'win32', nodePath: 'C:\\Program Files\\nodejs\\node.exe' }));
+  const home = tmpHome();
+  const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka'), managedFile: path.join(home, 'managed-settings.json') });
+  m.home = `${home}/o'neil`;
+  const steps = managedSteps({ ...base, managedGuard: true }, m);
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].status, 'error');
+  assert.ok(!steps[0].manual && !steps[0].stage);
+});
+
+test('yönetilen ayar: --home ile verilen deneme klasöründe makinenin dosyasına bakılmaz, komut verilmez', () => {
+  const home = tmpHome();
+  const m = inspectMachine({ home, kitRoot, realHome: path.join(home, 'başka') });
+  assert.equal(m.managedSupported, false);
+  assert.deepEqual(buildPlan({ ...base, managedGuard: true }, m).filter(s => s.group === 'yönetim'), []);
+});
+
+test('yönetilen ayar: önceden var olan hazırlık dosyası da 0600 olur', { skip: process.platform === 'win32' && 'POSIX izinleri' }, () => {
+  const home = tmpHome();
+  const stage = path.join(home, MANAGED_STAGE_PATH);
+  fs.mkdirSync(path.dirname(stage), { recursive: true });
+  fs.writeFileSync(stage, 'eski', { mode: 0o666 });
+  fs.chmodSync(stage, 0o666);
+  const a = { ...base, managedGuard: true };
+  const p = plan(home, a, path.join(home, 'managed-settings.json'));
+  applyPlan(p.steps, a, p.m, { run: () => ({ ok: true, output: '' }) });
+  assert.equal(fs.statSync(stage).mode & 0o777, 0o600);
+});
+
+test('doctor: elle birleştirilmiş dosyadaki eski model-guard kaydını ve kurulum kaydı yokken de denetler', async () => {
+  const { doctor } = await import('../doctor.mjs');
+  const home = tmpHome();
+  const managedFile = path.join(home, 'managed-settings.json');
+  const run = () => ({ ok: true, output: '2.1.400 (Claude Code)' });
+  const stale = { permissions: { deny: ['Bash(rm:*)'] }, hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [
+    { type: 'command', command: `"/opt/olmayan/node" "${home}/.claude/hooks/model-guard.cjs"`, timeout: 5, onFailure: 'block' }] }] } };
+  fs.writeFileSync(managedFile, JSON.stringify(stale));
+  const c = doctor({ home, kitRoot, run, managedFile }).find(x => x.id === 'managed-guard');
+  assert.equal(c && c.status, 'fail', 'kurulum kaydı olmasa da eski kayıt bulunmalı');
 });
