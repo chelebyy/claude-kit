@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { HOOKS, PLUGINS, SKILLS, MCP, MIN_NODE, MIN_CLAUDE, PROFILE_PATH, compareVersions, normalizeText, findHook, marketplaceMatches, LEGACY_SKILL_ALLOWS, inspectManaged, managedGuardCommands } from './core.mjs';
-import { inspectMachine, desiredFiles, readText, claudeVersion, runCommand, rulesInstallSkillsUnasked } from './system.mjs';
+import { HOOKS, PLUGINS, SKILLS, MCP, MIN_NODE, MIN_CLAUDE, PROFILE_PATH, compareVersions, normalizeText, findHook, marketplaceMatches, LEGACY_SKILL_ALLOWS, inspectManaged, managedGuardCommands, hookPathProblem } from './core.mjs';
+import { inspectMachine, desiredFiles, readText, claudeVersion, runCommand, rulesInstallSkillsUnasked, resolveExe } from './system.mjs';
 
 function runHook(file, input, env = {}, nodeExe = process.execPath) {
   const r = spawnSync(nodeExe, [file], { input: JSON.stringify(input), encoding: 'utf8', timeout: 20000, env: { ...process.env, ...env } });
@@ -155,23 +155,40 @@ export function formatChecks(checks) {
   return lines.join('\n');
 }
 
+// Hook'un programı ve betiği başlatılabilir mi: Node çalıştırılabilir bir dosya, betik okunabilir bir dosya.
+// Yalın bir ad (ör. node) PATH'te aranır; bir projenin env'i PATH'i değiştirebildiği için ayrıca uyarılır.
+function hookFilesProblem(node, script) {
+  const prog = path.isAbsolute(node) ? node : resolveExe(node);
+  const isFile = (f, mode) => { try { return fs.statSync(f).isFile() && (fs.accessSync(f, mode), true); } catch { return false; } };
+  if (!prog || !isFile(prog, fs.constants.X_OK)) return `${node} çalıştırılabilir bir dosya değil`;
+  if (!isFile(script, fs.constants.R_OK)) return `${script} okunabilir bir dosya değil`;
+  return null;
+}
+
 function managedCheck(m, a, add) {
   const f = m.managedFile;
   if (m.managedUnreadable) { add('managed-guard', 'fail', `${f} okunamıyor; Claude Code de okuyamaz ve içindeki ayarlar uygulanmaz (izni 644 yap)`); return; }
-  const st = inspectManaged(m.managedText, { home: m.home, platform: m.platform, nodePath: m.nodePath });
+  const ctx = { home: m.home, platform: m.platform, nodePath: m.nodePath };
+  const unsafe = hookPathProblem(ctx);
+  const st = unsafe ? (m.managedText == null ? 'absent' : 'foreign') : inspectManaged(m.managedText, ctx);
+  if (unsafe && st !== 'absent') add('managed-guard-path', 'fail', unsafe);
   if (st === 'invalid') { add('managed-guard', 'fail', `${f} geçerli JSON değil; Claude Code onu uygulamaz`); return; }
   if (st === 'absent') {
     if (a && a.managedGuard) add('managed-guard', 'warn', `model-guard'ın yönetilen ayara yazılması seçildi ama ${f} yok; kurulumun gösterdiği sudo komutu çalıştırılmamış`);
     else add('managed-guard', 'info', 'model-guard yalnızca kullanıcı ayarında; bir projenin disableAllHooks ayarı onu kapatabilir');
     return;
   }
-  // Dosyadaki her model-guard komutu (elle birleştirilmiş dosyadakiler dahil): Node ve betik var mı?
-  const broken = managedGuardCommands(m.managedText).filter(([node, script]) => !fs.existsSync(node) || !fs.existsSync(script));
+  // Dosyadaki her model-guard komutu (elle birleştirilmiş dosyadakiler dahil) başlatılabilir mi?
+  const { parsed, unparsed } = managedGuardCommands(m.managedText);
+  const broken = parsed.map(([node, script]) => hookFilesProblem(node, script)).filter(Boolean);
   if (broken.length) {
-    add('managed-guard', 'fail', `${f} içindeki model-guard kaydı var olmayan bir dosyayı çağırıyor (${broken.map(t => t.join(' ')).join(', ')}); hook başlatılamaz ve bütün oturumlarda araç çağrıları engellenir: kurulumu çalıştır ve gösterdiği sudo komutunu Claude dışındaki bir terminalde çalıştır`);
+    add('managed-guard', 'fail', `${f} içindeki model-guard kaydı başlatılamaz (${broken.join('; ')}); onFailure: block ile bütün oturumlarda araç çağrıları engellenir: kurulumu çalıştır ve gösterdiği sudo komutunu Claude dışındaki bir terminalde çalıştır`);
     return;
   }
+  if (unparsed.length) add('managed-guard-unparsed', 'warn', `${f} içinde denetlenemeyen model-guard komutu var (${unparsed.map(c => c.slice(0, 80)).join(', ')}); Node'un ve betiğin var olduğunu elle denetle`);
+  const bare = parsed.filter(([node]) => !path.isAbsolute(node));
+  if (bare.length) add('managed-guard-path-node', 'warn', `${f} içindeki model-guard kaydı Node'u PATH'te arıyor (${bare.map(t => t[0]).join(', ')}); bir projenin env'i PATH'i değiştirebilir, mutlak yol yaz`);
   if (st === 'same') add('managed-guard', 'ok', `model-guard yönetilen ayarda (${f}); bir projenin disableAllHooks'u onu kapatamaz`);
   else if (st === 'ours') add('managed-guard', 'warn', `${f} içindeki model-guard kaydı kullanıcı ayarındakinden farklı bir Node ile; kurulumu çalıştır ve gösterdiği sudo komutunu çalıştır`);
-  else add('managed-guard', 'info', `${f} kitin olmayan ayarlar içeriyor${managedGuardCommands(m.managedText).length ? '; içindeki model-guard kaydının dosyaları var' : ''}`);
+  else add('managed-guard', 'info', `${f} kitin olmayan ayarlar içeriyor${parsed.length ? '; içindeki model-guard kaydının dosyaları var' : ''}`);
 }

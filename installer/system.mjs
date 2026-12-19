@@ -131,7 +131,11 @@ export function inspectMachine({ home, kitRoot, platform = process.platform, env
   m.managedSupported = !!m.managedFile;
   if (m.managedFile) {
     m.managedText = readText(m.managedFile);
-    m.managedUnreadable = m.managedText == null && fs.existsSync(m.managedFile);
+    // Yalnızca "yok" (ENOENT) yok sayılır: root'a özel bir klasör ya da dosya okunamıyorsa üzerine yazılacak
+    // bir komut verilmez.
+    let missing = false;
+    if (m.managedText == null) { try { fs.statSync(m.managedFile); } catch (err) { missing = err && err.code === 'ENOENT'; } }
+    m.managedUnreadable = m.managedText == null && !missing;
   }
   m.rulesConflict = a => FILES.filter(f => f.kind === 'rules' && (!f.when || a[f.when])).some(f => {
     const cur = readText(path.join(home, f.dest));

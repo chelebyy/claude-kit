@@ -965,3 +965,70 @@ test('doctor: elle birleştirilmiş dosyadaki eski model-guard kaydını ve kuru
   const c = doctor({ home, kitRoot, run, managedFile }).find(x => x.id === 'managed-guard');
   assert.equal(c && c.status, 'fail', 'kurulum kaydı olmasa da eski kayıt bulunmalı');
 });
+
+test('yönetilen ayar: kurulum betiği TMPDIR\'a güvenmez, geçici klasör adını kabukta yeniden ayrıştırmaz', { skip: process.platform !== 'linux' && 'betik Linux biçimiyle çalıştırılır' }, async () => {
+  const { spawnSync } = await import('node:child_process');
+  const home = tmpHome();
+  const pwn = path.join(home, 'pwn');
+  const evil = path.join(home, 'kit;touch pwn;#');
+  fs.mkdirSync(evil);
+  const stage = path.join(home, 'stage.json');
+  fs.writeFileSync(stage, '{}\n');
+  const sum = crypto.createHash('sha256').update('{}\n').digest('hex');
+  const cmd = managedInstallCommand(stage, sum, 'linux');
+  // sudo olmadan: install -o root kullanıcı olarak başarısız olur, set -e ile çıkılır ve trap çalışır.
+  const r = spawnSync('sh', ['-c', cmd.replace(/^sudo /, '')], { cwd: home, encoding: 'utf8', env: { ...process.env, TMPDIR: evil } });
+  assert.notEqual(r.status, 0);
+  assert.ok(!fs.existsSync(pwn), 'TMPDIR içindeki komut çalışmamalı');
+  assert.deepEqual(fs.readdirSync(evil), [], 'geçici klasör TMPDIR altında açılmamalı');
+});
+
+test('doctor: yönetilen ayardaki kayıt başlatılamıyorsa ya da çözümlenemiyorsa bildirir, güvensiz ev yolunda çökmez', async () => {
+  const { doctor } = await import('../doctor.mjs');
+  const run = () => ({ ok: true, output: '2.1.400 (Claude Code)' });
+  const home = tmpHome();
+  const managedFile = path.join(home, 'managed-settings.json');
+  const script = path.join(home, '.claude/hooks/model-guard.cjs');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, '');
+  const file = cmd => JSON.stringify({ env: {}, hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: cmd, timeout: 5, onFailure: 'block' }] }] } });
+  const status = id => { const c = doctor({ home, kitRoot, run, managedFile }).find(x => x.id === id); return c && c.status; };
+  // Node bir klasör: var ama başlatılamaz.
+  const dirNode = path.join(home, 'node');
+  fs.mkdirSync(dirNode);
+  fs.writeFileSync(managedFile, file(`"${dirNode}" "${script}"`));
+  assert.equal(status('managed-guard'), 'fail');
+  // Çalıştırılabilir olmayan bir dosya.
+  if (process.platform !== 'win32') {
+    const plain = path.join(home, 'bin', 'node');
+    fs.mkdirSync(path.dirname(plain));
+    fs.writeFileSync(plain, '', { mode: 0o644 });
+    fs.writeFileSync(managedFile, file(`"${plain}" "${script}"`));
+    assert.equal(status('managed-guard'), 'fail');
+  }
+  // Tek tırnaklı komut ayrıştırılamaz: sessiz kalmaz.
+  fs.writeFileSync(managedFile, file(`'/opt/olmayan/node' '${script}'`));
+  assert.equal(status('managed-guard-unparsed'), 'warn');
+  // Yalın node: PATH'te bulunur (başlatılabilir), ama PATH'e güvenildiği için uyarılır.
+  fs.writeFileSync(managedFile, file(`node "${script}"`));
+  assert.notEqual(status('managed-guard'), 'fail');
+  assert.equal(status('managed-guard-path-node'), 'warn');
+  // Güvensiz ev yolu: doctor çökmeden raporlar.
+  const odd = path.join(home, "o'neil");
+  fs.mkdirSync(odd);
+  fs.writeFileSync(path.join(odd, 'managed-settings.json'), '{}');
+  const checks = doctor({ home: odd, kitRoot, run, managedFile: path.join(odd, 'managed-settings.json') });
+  assert.equal(checks.find(x => x.id === 'managed-guard-path').status, 'fail');
+});
+
+test('yönetilen ayar: okunamayan klasördeki dosya "yok" sayılmaz, üzerine yazacak komut verilmez', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'POSIX izni ya da root' }, () => {
+  const home = tmpHome();
+  const dir = path.join(home, 'etc');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'managed-settings.json'), '{"env":{}}');
+  fs.chmodSync(dir, 0o000);
+  try {
+    const step = plan(home, { ...base, managedGuard: true }, path.join(dir, 'managed-settings.json')).steps.find(s => s.group === 'yönetim');
+    assert.ok(!step.stage && !/sudo/.test(step.manual), step.manual);
+  } finally { fs.chmodSync(dir, 0o755); }
+});

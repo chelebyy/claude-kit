@@ -241,17 +241,20 @@ export function inspectManaged(text, ctx) {
   return JSON.stringify(probe) === JSON.stringify(want) ? 'ours' : 'foreign';
 }
 
-// Elle birleştirilmiş bir dosyada kitin model-guard kaydına benzeyen komutlar: [Node, betik] çiftleri.
+// Elle birleştirilmiş bir dosyada model-guard'ı çağıran komutlar. parsed: [Node, betik] çiftleri; unparsed:
+// model-guard.cjs geçen ama iki parçaya ayrılamayan komutlar (ör. tek tırnaklı), elle denetlenmeli.
 export function managedGuardCommands(text) {
   let v;
-  try { v = JSON.parse(text); } catch { return []; }
-  const out = [];
+  try { v = JSON.parse(text); } catch { return { parsed: [], unparsed: [] }; }
+  const parsed = []; const unparsed = [];
   const groups = v && v.hooks && Array.isArray(v.hooks.PreToolUse) ? v.hooks.PreToolUse : [];
   for (const g of groups) for (const x of (g && Array.isArray(g.hooks) ? g.hooks : [])) {
-    const t = x && typeof x.command === 'string' ? twoTokens(x.command) : null;
-    if (t && isNodeProgram(t[0]) && /\/model-guard\.cjs$/.test(slash(t[1]))) out.push(t);
+    if (!x || typeof x.command !== 'string' || !x.command.includes('model-guard.cjs')) continue;
+    const t = twoTokens(x.command);
+    if (t && isNodeProgram(t[0]) && /\/model-guard\.cjs$/.test(slash(t[1]))) parsed.push(t);
+    else unparsed.push(x.command);
   }
-  return out;
+  return { parsed, unparsed };
 }
 
 // Kullanıcının çalıştıracağı komut. Tek bir root kabuğu hazırlanan dosyayı bir kez root'a ait geçici bir
@@ -267,7 +270,9 @@ export function managedInstallCommand(stage, sum, platform) {
   }
   if (!/^[0-9a-f]{64}$/.test(sum)) throw new Error('geçersiz özet');
   const check = platform === 'darwin' ? 'shasum -a 256 -c -' : 'sha256sum -c -';
-  const script = `set -e; t=$(mktemp -d); trap "rm -rf $t" EXIT; cp -- "$1" "$t/m.json"; echo "$2  $t/m.json" | ${check} >/dev/null; install -d -m 755 "$3"; install -m 644 -o root -g ${t.group} "$t/m.json" "$4"`;
+  // Geçici klasör /tmp altında açılır, TMPDIR'a bakılmaz (sudo ortamı koruyabilir); trap sabit bir işlevi
+  // çağırır, klasör adı kabukta yeniden ayrıştırılmaz.
+  const script = `set -e; t=$(mktemp -d /tmp/claude-kit.XXXXXXXXXX); cleanup() { rm -rf -- "$t"; }; trap cleanup EXIT; cp -- "$1" "$t/m.json"; echo "$2  $t/m.json" | ${check} >/dev/null; install -d -m 755 "$3"; install -m 644 -o root -g ${t.group} "$t/m.json" "$4"`;
   const q = s => `'${s}'`;
   return `sudo sh -c ${q(script)} sh ${[stage, sum, dir, t.file].map(q).join(' ')}`;
 }
