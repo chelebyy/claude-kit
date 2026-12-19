@@ -1347,6 +1347,8 @@ test('okunamayan heredoc sonrası onaysız çağrı engellenir; akıllı tırnak
     `x=a; echo \${x/(/<<#}\n${U}\n#}`, `x=a; echo \${x/a@(/<<#}\n${U}\n#}`, `x=a; echo \${x/((/<<#}\n${U}\n#}`,
     // bash'te ölçüldü: $[ … ] içinde dizi alt simgesinin ] karakteri genişletmeyi kapatmaz.
     `a=(1); echo $[a[0] << 1]\n${U}\n1]`, `a=(1); echo $[a[a[0]] << 1]\n${U}\n1]`,
+    // bash'te ölçüldü: aynı satırda kapanan listedeki heredoc'un gövdesi sonraki satırdadır.
+    `(cat <<EOF)\nit's\nEOF\n${U}`, `(cat <<'EOF')\nit's\nEOF\n${U}`, `cat <(cat <<EOF)\nit's\nEOF\n${U}`, `echo $(cat <<EOF)\nit's\nEOF\n${U}`,
   ]) denied(bash(c), D);
   // bash'te ölçüldü: boşa çıkan tırnaksız genişletme kaybolur, betik sonraki sözcüktür.
   for (const c of [`bash -c $x '${U}'`, `bash -c \${x/<<x} '${U}'`, `sh -c $(true) '${U}'`, `bash -c -e \${x} '${U}'`, `bash $x -c '${U}'`, `bash $x \${x/<<x} +c '${U}'`, `sh $(true) -c '${U}'`]) denied(bash(c), D);
