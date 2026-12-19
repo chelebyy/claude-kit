@@ -1405,6 +1405,13 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
     `cat <<E; (( 1 +\n 2 ))\nbody '\nE\npwsh -enc ZQBjAGgAbwA=\n'`, `cat <<E; echo \${x:-a\nb}\nbody '\nE\npwsh -enc ZQBjAGgAbwA=\n'`,
     `cat <<E; [[ x =~ (a|\nb) ]]\nbody '\nE\ncmd /c co^dex exec -m gpt-0-unapproved\n'`,
     `echo "\${x:-\`echo \\"; pwsh -enc ZQBjAGgAbwA=; echo \\"\`}"`, `echo "\${x[\`echo \\"; cmd /c co^dex exec -m gpt-0-unapproved; echo \\"\`]}"`,
+    // $( … ) içinde EOF) satırı heredoc'u bitirir: sonrası komuttur, gövde sayılmaz.
+    `x=$(cat <<'E'\nbody\nE)\ncmd /c co^dex exec -m gpt-0-unapproved -\nE\n)`, `x=$(cat <<E\nbody\nE\\\n)\ncmd /c co^dex exec -m gpt-0-unapproved -\nE\n)`,
+    `x=$(cat <<-E\nbody\n\tE)\npwsh -enc ZQBjAGgAbwA=\nE\n)`, `echo "$(cat <<'E'\nmsg\nE)"\ncmd /c co^dex exec -m gpt-0-unapproved -\nE`,
+    // İki okuma birlikte: alt kabukta erken okunan dış heredoc (ham okuma) ve !( içindeki ya da $${ sonrasındaki
+    // heredoc (ana okuma).
+    `cat <<EOF; (\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n)\n'\nEOF`, `cat <<EOF; !(\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n)`,
+    `echo start\n!(cat <<EOF\nit's\nEOF\npwsh -enc ZQBjAGgAbwA=\n)`, `cat <<EOF $\$\{\n'\nEOF\npwsh -enc ZQBjAGgAbwA=\n: "'"`,
   ]) denied(bash(c), /EncodedCommand|unapproved/);
   for (const c of [
     `git commit -m "$(cat <<'EOF'\n${U}\nEOF\n)"`, `gh pr create --body "$(cat <<'EOF'\nnotes ${U}\nit's\nEOF\n)"`, `x=$(cat <<'EOF'\n${U}\nEOF\n); echo "$x"`,
@@ -1415,8 +1422,11 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
     // Markdown ters tırnağında \" geçen commit mesajı (Claude imzalı) yanlış alarm vermez.
     `git commit -m "guard: handle \`\\"\` in backtick bodies\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`, `echo \`cat <<EOF\nEOF)\n${U}\nEOF\n\``,
   ]) allowed(bash(c));
-  // Ters tırnak dilimleri iç içe olsa da doğrusal taranır.
-  for (const many of ['echo ' + '`a`'.repeat(200000) + '; ' + U, 'echo `' + 'x\\`'.repeat(30) + '`; ' + U]) {
+  // Ters tırnak dilimleri iç içe olsa da doğrusal taranır; \" içeren gövdenin iki okuması iç içe katlanmaz.
+  const esc = t => t.replace(/[\\`$]/g, x => '\\' + x);
+  let dqNest = ': ' + 'a '.repeat(6000);
+  for (let k = 0; k < 12; k++) dqNest = ': "`' + esc(dqNest) + ' \\"\\"`"';
+  for (const many of ['echo ' + '`a`'.repeat(200000) + '; ' + U, 'echo `' + 'x\\`'.repeat(30) + '`; ' + U, dqNest + '\n' + U]) {
     const t0 = Date.now();
     denied(bash(many), /unapproved|too large|too deep|cannot be read/);
     assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
