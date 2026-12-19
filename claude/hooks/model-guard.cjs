@@ -195,7 +195,8 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   // outer: dıştaki listenin bekleyen heredoc'ları. bash komut konumundaki düz bir ( … ) alt kabuğunda onların
   // gövdesini alt kabuğun içindeki ilk satır sonundan okur (cat <<EOF; ( ⏎ gövde ⏎ EOF ⏎ …); ((, ${x/( , $[( ,
   // [[ =~ ( ve a[( içinde ( eşleşen çift olarak okunur ve gövde kapanış satırından sonra gelir. Komut konumunu
-  // lexer güvenle bilemez ([[ x =~ a|( , a[1|( ): outer beklerken iç listede biten satır her zaman belirsizdir.
+  // lexer güvenle bilemez ([[ x =~ a|( , a[1|( ): outer beklerken iç listede biten satır her zaman belirsizdir;
+  // outer dıştaki listede kalır ve kapanış satırından sonra okunur (bash'in eşleşen çift okuması).
   // $( … ) ve <( … ) outer almaz (bash orada okumaz).
   // csub: liste bir $( … ) ya da <( … ) içindedir (skipHeredocs'a bak); düz ( … ) bunu dıştaki listeden alır.
   function list(endChar, depth, arith = false, outer = null, csub = endChar === ')') {
@@ -245,11 +246,11 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       if (endChar && c === endChar) { if (pending.length) unclear(i); i++; flushCmd(); return; }
       if (c === '\n') {
         i++; flushCmd();
-        if (outer && outer.length) { outer.length = 0; unclear(i); }
+        if (outer && outer.length) unclear(i);
         const all = pending;
         // Açık bir ${ … } ya da $[ … ] satırlara yayılırsa bash gövdeyi genişletme kapandıktan sonraki satırdan okur.
-        if (all.length && paramStack.length) { all.length = 0; unclear(i); }
-        if (all.length) skipHeredocs(all, depth, csub);
+        if (all.length && paramStack.length) unclear(i);
+        else if (all.length) skipHeredocs(all, depth, csub);
         continue;
       }
       if (c === esc) {
@@ -426,25 +427,26 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   // ondan sonrasına taşamaz). Aradaki dilim \` \\ \$ (çift tırnak içinde \" de) kaçışları çözülerek ayrı bir betik
   // olarak taranır; tarama kapanıştan sonra sürer. Kapanmayan ` sözdizimi hatasıdır; kalan metin yine taranır.
   // Çift tırnak içinde bash \" kaçışını çözer; ama ters tırnak "${x:-…}", ${x+…}, ${x[…]} gibi bir genişletmenin
-  // içindeyse çözmez. Lexer bunu izlemediği için \" içeren gövde belirsizdir.
+  // içindeyse çözmez. Lexer bunu izlemediği için \" içeren gövde iki okumayla taranır (\" çözülmüş ve korunmuş);
+  // gövdenin sınırı ikisinde de aynıdır ve bash hangisini okursa okusun çağrı sözcüklerde görünür.
   function backtick(depth, inDouble) {
-    const start = i;
     let dq = false;
-    let body = '';
+    let body = '', raw = '';
     let j = i;
     while (j < src.length && src[j] !== '`') {
       if (src[j] === '\\' && j + 1 < src.length) {
         const n = src[j + 1];
         if (inDouble && n === '"') dq = true;
         body += n === '`' || n === '\\' || n === '$' || (inDouble && n === '"') ? n : '\\' + n;
+        raw += n === '`' || n === '\\' || n === '$' ? n : '\\' + n;
         j += 2; continue;
       }
-      body += src[j]; j++;
+      body += src[j]; raw += src[j]; j++;
     }
     i = Math.min(j + 1, src.length);
-    if (dq) unclear(start);
     if (depth >= MAX_DEPTH) tooDeep();
     for (const w of lexOnce(body, shell, comments, depth + 1)) out.push(w);
+    if (dq) for (const w of lexOnce(raw, shell, comments, depth + 1)) out.push(w);
   }
 
   function single() {

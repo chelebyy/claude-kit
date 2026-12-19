@@ -1399,12 +1399,21 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
     // extglob grubu bir desendir: içindeki << heredoc değildir.
     `shopt -s extglob\n: @(<<x\n)\n${U}\nx`,
   ]) denied(bash(c), D);
+  // Belirsiz sayılan yerde heredoc atılmaz: gövde bash gibi kapanış satırından sonra okunur, böylece adı gizli
+  // çağrılar (pwsh -enc, cmd /c co^dex) da görünür kalır. Çift tırnaklı genişletmedeki ters tırnak iki okumayla taranır.
+  for (const c of [
+    `cat <<E; (( 1 +\n 2 ))\nbody '\nE\npwsh -enc ZQBjAGgAbwA=\n'`, `cat <<E; echo \${x:-a\nb}\nbody '\nE\npwsh -enc ZQBjAGgAbwA=\n'`,
+    `cat <<E; [[ x =~ (a|\nb) ]]\nbody '\nE\ncmd /c co^dex exec -m gpt-0-unapproved\n'`,
+    `echo "\${x:-\`echo \\"; pwsh -enc ZQBjAGgAbwA=; echo \\"\`}"`, `echo "\${x[\`echo \\"; cmd /c co^dex exec -m gpt-0-unapproved; echo \\"\`]}"`,
+  ]) denied(bash(c), /EncodedCommand|unapproved/);
   for (const c of [
     `git commit -m "$(cat <<'EOF'\n${U}\nEOF\n)"`, `gh pr create --body "$(cat <<'EOF'\nnotes ${U}\nit's\nEOF\n)"`, `x=$(cat <<'EOF'\n${U}\nEOF\n); echo "$x"`,
     `echo \`date\` <<'EOF'\n${U}\nEOF`, `cat <<'EOF'; (true)\n${U}\nEOF`,
     `echo \`echo \\\`echo hi\\\`\`; cat <<'EOF'\n${U}\nEOF`, `x=\`cat <<'EOF'\n${U}\nEOF\n\``,
     // En dıştaki düz ( … ) alt kabukta ve ters tırnak içinde EOF) satırı gövdedir (bash 5.3'te ölçüldü).
-    `(git commit -F - <<'EOF'\nEOF) ${U}\nEOF\n)`, `echo \`cat <<EOF\nEOF)\n${U}\nEOF\n\``,
+    `(git commit -F - <<'EOF'\nEOF) ${U}\nEOF\n)`,
+    // Markdown ters tırnağında \" geçen commit mesajı (Claude imzalı) yanlış alarm vermez.
+    `git commit -m "guard: handle \`\\"\` in backtick bodies\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`, `echo \`cat <<EOF\nEOF)\n${U}\nEOF\n\``,
   ]) allowed(bash(c));
   // Ters tırnak dilimleri iç içe olsa da doğrusal taranır.
   for (const many of ['echo ' + '`a`'.repeat(200000) + '; ' + U, 'echo `' + 'x\\`'.repeat(30) + '`; ' + U]) {
