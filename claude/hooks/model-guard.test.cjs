@@ -1388,6 +1388,8 @@ test('heredoc ve ters tırnak sınırları bash gibi bulunur', () => {
     `cat <<EOF; [[ x =~ a|(\nEOF\n) ]]\n'\nEOF\n${U} #'`, `cat <<EOF; a[1|(\nEOF\n)]=x\n'\nEOF\n${U} #'`,
     `cat <<EOF; [[ x =~ (a|(\nEOF\n)) ]]\n'\nEOF\n${U} #'`, `cat <<EOF; a=([1|(\nEOF\n)]=x)\n'\nEOF\n${U} #'`,
     `cat <<EOF; a[( (\n1\n) )]=x; ${U}\nEOF`, `cat <<EOF; [[ x =~ ( ( (\n) ) ) ]]; ${U}\nEOF`,
+    // extglob kapalıyken !( ayrılmış sözcük ! ve alt kabuktur; extglob grubu da iç içe ( … ) gibi belirsizdir.
+    `cat <<EOF; !(\n'\nEOF\n${U}\n)`, `cat <<EOF && !(\n'\nEOF\n${U}\n)`, `cat <<EOF; { !(\n'\nEOF\n${U}\n) }`, `echo $(cat <<EOF; !(\n'\nEOF\n${U}\n))`,
     `cat <<EOF; ((\n1\n)); ${U}\nEOF`, `cat <<'EOF'; for ((\ni=0;i<1;i++\n)); do ${U}; done\nEOF`, `cat <<EOF; ( ((\n1\n)); ${U}\nEOF\n)`,
     `cat <<EOF \${x/(\n)/}; ${U}\nEOF`, `cat <<EOF; x=\${y:-(\n)}; ${U}\nEOF`, `cat <<EOF; echo $[(\n1)]; ${U}\nEOF`,
     `cat <<EOF; [[ x =~ (\n) ]]; ${U}\nEOF`, `cat <<EOF; a[(\n1)]=x; ${U}\nEOF`,

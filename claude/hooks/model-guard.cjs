@@ -385,7 +385,14 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
       // yine komut olarak taranır. Gruptan sonra sözcük bölünür: ?(x)codex içindeki codex program adı olarak
       // görünür kalsın (yoksa program adı gizlenir ve çağrı denetlenmez). Grup bir desendir: içindeki << heredoc
       // değildir, belirsiz sayılır.
-      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) { i++; add('$(…)'); if (depth < MAX_DEPTH) list(')', depth + 1, true); else tooDeep(); flushWord(); continue; }
+      // extglob kapalıyken (bash -c varsayılanı) !( ayrılmış sözcük ! ve alt kabuktur: dıştaki heredoc'lar outer olarak
+      // geçer, grupta biten satır belirsizdir.
+      if (c === '(' && shell === 'bash' && word !== null && /[+@!?*]$/.test(word)) {
+        i++; add('$(…)');
+        if (pending.length && outer && outer.length) unclear(i);
+        if (depth < MAX_DEPTH) list(')', depth + 1, true, pending.length ? pending : outer, csub); else tooDeep();
+        flushWord(); continue;
+      }
       if (c === '(') {
         i++; flushCmd();
         // Hem bu listenin hem dıştakinin bekleyen heredoc'u varsa sıra belirsizdir.
