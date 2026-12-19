@@ -77,7 +77,11 @@ export function doctor({ home, kitRoot, run = runCommand, env = process.env, man
     if (a.credDeny) {
       const deny = Array.isArray(s.permissions && s.permissions.deny) ? s.permissions.deny : [];
       const missing = CREDENTIAL_DENY.filter(r => !deny.includes(r));
-      add('cred-deny', missing.length ? 'warn' : 'ok', missing.length
+      // CLAUDE_CONFIG_DIR başka bir dizini gösteriyorsa Claude Code kullanıcı ayarını oradan okur; buradaki
+      // kurallar o oturumlarda etkin değildir, bu yüzden "ok" denmez.
+      const otherDir = env.CLAUDE_CONFIG_DIR && path.resolve(env.CLAUDE_CONFIG_DIR) !== path.resolve(home, '.claude');
+      if (otherDir) add('cred-deny', 'warn', `CLAUDE_CONFIG_DIR=${env.CLAUDE_CONFIG_DIR} ayarlı: Claude Code ayarı oradan okur, ~/.claude/settings.json'daki kimlik dosyası deny kuralları bu oturumlarda etkin değil`);
+      else add('cred-deny', missing.length ? 'warn' : 'ok', missing.length
         ? `kimlik dosyası deny kuralları eksik (${missing.join(', ')}); Claude bu dosyaları okuyabilir, kurulumu yeniden çalıştır`
         : `${CREDENTIAL_DENY.length} kimlik dosyası deny kuralı kayıtlı`);
     }

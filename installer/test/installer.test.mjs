@@ -166,6 +166,17 @@ test('kurulum ve doctor: kimlik dosyası deny kuralları yazılır, ikinci plan 
   assert.equal(warned.status, 'warn', 'eksik kural kurulumu bozmaz: hata değil uyarı');
   assert.ok(warned.msg.includes('Read(~/.ssh/**)') && warned.msg.includes('Read(~/.codex/auth.json)'), warned.msg);
   assert.ok(!warned.msg.includes('Read(~/.aws/**)'), 'yalnızca eksik kurallar listelenir');
+  // CLAUDE_CONFIG_DIR başka bir dizini gösteriyorsa Claude Code ayarı oradan okur: ~/.claude'daki kurallar
+  // etkin değildir ve doctor onlara bakarak "ok" dememelidir. Aynı dizini gösteriyorsa sonuç değişmez.
+  const before = JSON.parse(fs.readFileSync(file, 'utf8'));
+  before.permissions.deny = [...CREDENTIAL_DENY];
+  writeJson(file, before);
+  assert.equal(check().status, 'ok');
+  const elsewhere = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(home, 'baska-ayar') } }).find(c => c.id === 'cred-deny');
+  assert.equal(elsewhere.status, 'warn');
+  assert.ok(elsewhere.msg.includes('CLAUDE_CONFIG_DIR'), elsewhere.msg);
+  const sameDir = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(home, '.claude') + path.sep } }).find(c => c.id === 'cred-deny');
+  assert.equal(sameDir.status, 'ok');
   s.permissions.deny = 'bozuk';
   writeJson(file, s);
   assert.equal(check().status, 'warn', 'dizi olmayan deny doctor\'ı çökertmez');
