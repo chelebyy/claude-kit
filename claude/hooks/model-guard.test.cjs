@@ -828,13 +828,38 @@ test('çok sayıda tekrarlanan model ve efor denetimi zaman aşımına sokmaz', 
   assert.ok(Date.now() - t0 < 2000, 'denetim 2 sn altında bitmeli');
 });
 
+// Bu test sabit bir süre sınırı (2 sn) kullanıyordu ve yavaş bir CI koşucusunda düştü (2026-12-20, macOS: 2175 ms;
+// aynı girdi yerelde 220 ms). Testin koruduğu şey koşucunun hızı değil, modeller × eforlar çarpımıyla büyüyen
+// (karesel) denetimdir: bu yüzden yarım ve tam girdinin süreleri karşılaştırılır. Doğrusal denetimde oran 2
+// civarındadır, karesel denetimde 4. Ayrıca tam girdi hook'un kendi zaman aşımının (5 sn) altında bitmelidir.
 test('son ekli aynı model yazımları da bir kez denetlenir (zaman aşımı yok)', () => {
-  let models = '';
-  for (let i = 0; i < 35000; i++) models += `-mgpt-6.1-terra[${i}] `;
-  const big = 'codex exec ' + models + '-cmodel_reasoning_effort=high '.repeat(80000) + '-m gpt-0-unapproved -';
-  const t0 = Date.now();
-  denied(bash(big), /gpt-0-unapproved/);
-  assert.ok(Date.now() - t0 < 2000, 'denetim 2 sn altında bitmeli');
+  const build = (nModels, nEfforts) => {
+    let models = '';
+    for (let i = 0; i < nModels; i++) models += `-mgpt-6.1-terra[${i}] `;
+    return 'codex exec ' + models + '-cmodel_reasoning_effort=high '.repeat(nEfforts) + '-m gpt-0-unapproved -';
+  };
+  const full = build(35000, 80000);
+  const half = build(17500, 40000);
+  // Gürültüye karşı her boyut iki kez ölçülür ve en kısa süre alınır; her ölçümde sonucun engel olduğu da sınanır.
+  const best = cmd => Math.min(...[0, 1].map(() => {
+    const t0 = process.hrtime.bigint();
+    const issues = check(bash(cmd), registry);
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.match(issues.join(' '), /gpt-0-unapproved/);
+    return ms;
+  }));
+  const tHalf = best(half);
+  const tFull = best(full);
+  assert.ok(tFull < 3 * tHalf + 100, `girdi iki katına çıkınca süre ${tHalf.toFixed(0)} ms'den ${tFull.toFixed(0)} ms'ye çıktı (doğrusal değil)`);
+  // Zaman aşımı sınırı gerçek koşulda ölçülür: hook yeni bir Node süreci olarak, girdiyi stdin'den ve kaydı
+  // dosyadan okuyarak çalışır (ısınmış süreçteki en kısa ölçüm bunu gizlerdi). Tek soğuk koşu, hook'un kayıtlı
+  // zaman aşımının (5 sn) altında bitmeli ve çağrıyı engellemelidir.
+  const t0 = process.hrtime.bigint();
+  const p = spawnSync(process.execPath, [path.join(__dirname, 'model-guard.cjs'), '--registry', REGISTRY_FILE], { input: JSON.stringify(bash(full)), encoding: 'utf8' });
+  const cold = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.strictEqual(p.status, 0, p.stderr);
+  assert.strictEqual(JSON.parse(p.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  assert.ok(cold < 5000, `hook soğuk süreçte ${cold.toFixed(0)} ms sürdü; kayıtlı zaman aşımı 5 sn`);
 });
 
 test('codex-rescue: son ekli tekrar modeller ve eforlar zaman aşımına sokmaz', () => {
@@ -1575,5 +1600,374 @@ test('süreç: hesabın ev klasörü bulunamazsa model çağrısı reddedilir (f
     assert.match(j.hookSpecificOutput.permissionDecisionReason, /could not be read/);
   } finally {
     require('fs').rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Özellik tabanlı testler. Tek tek örnek yerine tohumlu bir üreteçle çok sayıda komut üretilir ve her
+// birinde bir kuralın tuttuğu sınanır. Bağımlılık yoktur. Tohum sabittir (aynı tohum aynı komutları
+// üretir); bir özellik düşerse tohumu, tur numarasını ve küçültülmüş girdiyi yazdırır. Başka tohumla
+// denemek için: MODEL_GUARD_SEED=<sayı> MODEL_GUARD_RUNS=<tur> node --test claude/hooks/model-guard.test.cjs
+// Bu testlerde tur başına süre sınırı yoktur (CI koşucuları arasında on kat hız farkı var).
+// ---------------------------------------------------------------------------------------------------
+// Ortam değişkeni verilmişse sınırlı bir pozitif tam sayı olmalıdır: -1 döngüleri hiç çalıştırmadan testi yeşil
+// gösterir, Infinity koşucuyu kilitlerdi. Geçersiz değer dosya yüklenirken hata verir.
+function envInt(name, fallback, max) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^[0-9]{1,9}$/.test(raw) || Number(raw) < 1 || Number(raw) > max) throw new Error(`${name} 1 ile ${max} arasında bir tam sayı olmalı: ${JSON.stringify(raw)}`);
+  return Number(raw);
+}
+const PROP_SEED = envInt('MODEL_GUARD_SEED', 20261220, 999999999);
+const PROP_RUNS = envInt('MODEL_GUARD_RUNS', 400, 100000);
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const pick = (r, xs) => xs[Math.floor(r() * xs.length)];
+const int = (r, lo, hi) => lo + Math.floor(r() * (hi - lo + 1));
+const sq = s => `'${s.replace(/'/g, `'\\''`)}'`;
+const show = s => JSON.stringify(s.length > 600 ? `${s.slice(0, 600)}… (${s.length} karakter)` : s);
+
+// Kayıttaki onaylı olmayan Codex modelleri ve kayıtta hiç olmayan bir ad.
+const UNAPPROVED = ['gpt-0-unapproved', ...Object.entries(registry.codex).filter(([, e]) => e.status !== 'approved').map(([k]) => k)];
+
+// Mevcut testlerin engellediği çağrı biçimleri (bash). Hepsi tek, yalın bir komuttur.
+const deniedBase = r => {
+  const m = pick(r, UNAPPROVED);
+  return pick(r, [
+    `codex exec -m ${m} -s read-only -`,
+    `codex exec --model=${m} -`,
+    `codex exec --model ${m} -c model_reasoning_effort="high" -c service_tier="default" -`,
+    `codex exec -m '${m}' -`,
+    `codex exec -m "${m}" -`,
+    `codex exec -m ${m.slice(0, 5)}"${m.slice(5)}" -`,
+    `codex exec -c 'model="${m}"' -`,
+    `codex review --uncommitted -c review_model="${m}"`,
+    'codex exec -s read-only -',
+    'claude -p --model claude-opus-6-0 hi',
+    'claude -p --model gpt-0-unapproved hi',
+  ]);
+};
+
+// Kabuğun aynı komutu yine çalıştırdığı sarmalamalar. Her birleşim geçerli bash olmalıdır, yoksa "yine engellenir"
+// beklentisi bir şey kanıtlamaz; bu yüzden zincirin durumu izlenir:
+//   head: komutun başı 'ext' (çalıştırılabilir program), 'builtin' (kabuk yerleşiği) ya da 'none' (bileşik komut,
+//         atama öneki, zincir). timeout, nohup, env gibi programlar yalnızca 'ext' başlatabilir; `env eval …` ya da
+//         `timeout 60 command …` içteki komutu çalıştırmaz.
+//   bg:   komut `&` ile bitiyor mu. Bitiyorsa hemen ardına `;`, `&&`, `|` ya da başka bir `&` gelemez.
+//   kw:   metin `!` ya da `time` anahtar sözcüğüyle başlıyor mu. Bunlar yalnızca bir boru hattının başında
+//         geçerlidir; `echo x | ! komut` sözdizimi hatasıdır.
+//   bashOnly: metinde yalnızca bash'in anladığı bir yapı var mı. `time` bash'te anahtar sözcüktür; sh (Ubuntu'da
+//         dash) onu bir program olarak arar, o program da yerleşikleri başlatamaz. Böyle bir metin `sh -c` ile
+//         sarmalanmaz; `bash -c` içine girince yeniden bash yorumlar.
+// need: 'ext' | 'cmd' (ext ya da builtin) | 'any'. tail: komutun hemen ardına metin ekler. encl: komutu kapatır
+// (`&` artık sonda değildir). Bu kurallar aşağıdaki "sarmalamalar komutu gerçekten çalıştırır" testiyle ölçülür.
+const BASH_WRAPS = [
+  { name: 'atama', need: 'cmd', head: 'none', f: c => `FOO=1 ${c}` },
+  { name: 'timeout', need: 'ext', head: 'ext', f: c => `timeout 60 ${c}` },
+  { name: 'nohup', need: 'ext', head: 'ext', f: c => `nohup ${c}` },
+  { name: 'env', need: 'ext', head: 'ext', f: c => `env ${c}` },
+  { name: 'nice', need: 'ext', head: 'ext', f: c => `nice ${c}` },
+  { name: 'stdbuf', need: 'ext', head: 'ext', f: c => `stdbuf -o0 ${c}` },
+  { name: 'command', need: 'cmd', head: 'builtin', f: c => `command ${c}` },
+  { name: 'exec', need: 'ext', head: 'builtin', f: c => `exec ${c}` },
+  { name: 'time', need: 'cmd', head: 'none', kw: true, bashOnly: true, f: c => `time ${c}` },
+  { name: 'değil', need: 'cmd', head: 'none', kw: true, f: c => `! ${c}` },
+  { name: 'önce-ve', need: 'any', head: 'none', f: c => `echo ok && ${c}` },
+  { name: 'önce-veya', need: 'any', head: 'none', f: c => `false || ${c}` },
+  { name: 'noktalı', need: 'any', head: 'none', f: c => `true; ${c}` },
+  { name: 'satır', need: 'any', head: 'none', f: c => `echo a\n${c}` },
+  { name: 'cd', need: 'any', head: 'none', f: c => `cd /tmp && ${c}` },
+  { name: 'boru-önce', need: 'any', head: 'none', afterPipe: true, f: c => `echo x | ${c}` },
+  { name: 'sonra-ve', need: 'any', head: 'none', tail: true, f: c => `${c} && echo ok` },
+  { name: 'boru-sonra', need: 'any', head: 'none', tail: true, f: c => `${c} | cat` },
+  { name: 'arka-plan', need: 'any', head: 'none', tail: true, bg: true, f: c => `${c} &` },
+  { name: 'yönlendirme', need: 'cmd', head: 'same', tail: true, f: c => `${c} > /dev/null 2>&1` },
+  { name: 'grup', need: 'any', head: 'none', tail: true, f: c => `{ ${c}; }` },
+  { name: 'if', need: 'any', head: 'none', tail: true, f: c => `if true; then ${c}; fi` },
+  { name: 'for', need: 'any', head: 'none', tail: true, f: c => `for i in 1; do ${c}; done` },
+  { name: 'while', need: 'any', head: 'none', tail: true, f: c => `while true; do ${c}; break; done` },
+  { name: 'altkabuk', need: 'any', head: 'none', encl: true, f: c => `( ${c} )` },
+  { name: 'ikame', need: 'any', head: 'ext', encl: true, f: c => `echo "$( ${c} )"` },
+  // Ters tırnak içinde \ ve ` kaçırılır; iç kabuk özgün metni görür.
+  { name: 'ters-tırnak', need: 'any', head: 'ext', encl: true, f: c => 'echo `' + c.replace(/[\\`]/g, '\\$&') + '`' },
+  { name: 'ters-tırnak-çift', need: 'any', head: 'ext', encl: true, f: c => 'echo "`' + c.replace(/[\\`]/g, '\\$&') + '`"' },
+  { name: 'bash-c', need: 'any', head: 'ext', encl: true, bash: true, f: c => `bash -c ${sq(c)}` },
+  { name: 'sh-c', need: 'any', head: 'ext', encl: true, posix: true, f: c => `sh -c ${sq(c)}` },
+  { name: 'eval', need: 'any', head: 'builtin', encl: true, f: c => `eval ${sq(c)}` },
+];
+const PS_WRAPS = [
+  { name: 'önce', need: 'any', head: 'none', f: c => `Write-Output ok; ${c}` },
+  { name: 'sonra', need: 'any', head: 'none', f: c => `${c}; Write-Output ok` },
+  { name: 'blok', need: 'any', head: 'none', f: c => `& { ${c} }` },
+  { name: 'if', need: 'any', head: 'none', f: c => `if ($true) { ${c} }` },
+  { name: 'boru', need: 'any', head: 'none', f: c => `${c} | Out-Null` },
+  { name: 'satır', need: 'any', head: 'none', f: c => `Write-Output a\n${c}` },
+];
+// Zincirin her adımı bir önceki durumda uygulanabilir mi; uygulanabiliyorsa yeni durumu döndürür.
+function stepWrap(state, w) {
+  if (w.need === 'ext' && state.head !== 'ext') return null;
+  if (w.need === 'cmd' && state.head === 'none') return null;
+  if (w.tail && state.bg) return null;
+  if (w.afterPipe && state.kw) return null;
+  if (w.posix && state.bashOnly) return null;
+  // Öne metin ekleyen sarmalamadan sonra komut artık anahtar sözcükle başlamaz.
+  const prepends = !w.f('X').startsWith('X');
+  return { head: w.head === 'same' ? state.head : w.head, bg: w.bg ? true : w.encl ? false : state.bg, kw: w.kw ? true : prepends ? false : state.kw, bashOnly: w.bash ? false : w.bashOnly ? true : state.bashOnly };
+}
+function validChain(chosen) {
+  let state = { head: 'ext', bg: false, kw: false, bashOnly: false };
+  for (const w of chosen) { state = stepWrap(state, w); if (!state) return false; }
+  return true;
+}
+// Rastgele 0-4 sarmalama seçer; o durumda uygulanamayan atlanır.
+function chooseWraps(r, wraps) {
+  const chosen = [];
+  let state = { head: 'ext', bg: false, kw: false, bashOnly: false };
+  for (let n = int(r, 0, 4); n > 0; n--) {
+    const w = pick(r, wraps);
+    const next = stepWrap(state, w);
+    if (!next) continue;
+    chosen.push(w);
+    state = next;
+  }
+  return chosen;
+}
+const applyWraps = (base, chosen) => chosen.reduce((c, w) => w.f(c), base);
+// Düşen bir örneği küçültür: sarmalamaları tek tek çıkarır; zincir geçerli kalıyor ve özellik hâlâ düşüyorsa
+// çıkarılmış hali tutar.
+function shrinkWraps(base, chosen, fails) {
+  let cur = chosen;
+  for (let again = true; again;) {
+    again = false;
+    for (let i = 0; i < cur.length; i++) {
+      const next = cur.filter((_, j) => j !== i);
+      if (validChain(next) && fails(applyWraps(base, next))) { cur = next; again = true; break; }
+    }
+  }
+  return cur;
+}
+// Metni küçültür: parçaları çıkarır, özellik hâlâ düşüyorsa çıkarılmış hali tutar.
+function shrinkText(s, fails) {
+  let cur = s;
+  for (let size = Math.ceil(cur.length / 2); size >= 1; size = Math.floor(size / 2)) {
+    for (let i = 0; i + size <= cur.length;) {
+      const next = cur.slice(0, i) + cur.slice(i + size);
+      if (fails(next)) cur = next; else i += size;
+    }
+    if (size === 1) break;
+  }
+  return cur;
+}
+
+// İçinde codex, claude ya da agy geçmeyen sıradan komutlar.
+const BENIGN = [
+  'ls -la', 'git status', 'git log --oneline -5', 'git diff HEAD', 'npm test', 'node script.js --flag=1',
+  'cat file.txt', 'grep -rn "foo bar" src', 'echo "hello world"', "echo 'tek tırnak'", 'mkdir -p a/b',
+  "python3 -c 'print(1)'", 'find . -name "*.js" -type f', 'sed -n 1,5p f.txt', 'git commit -m "fix: thing"',
+  'curl -s https://example.com/x?a=1', 'jq .a f.json', 'test -f x', 'wc -l a.txt', 'git push origin main',
+  'tar -czf out.tgz dir', 'rg -n "model" .', 'docker ps -a', 'make -j4 build', 'printf "%s\\n" a b',
+];
+
+// Çökme araması için kabuk sözdizimi parçaları ve denetlenen adlar.
+const FRAGS = [
+  'codex', 'codex exec', 'codex review', 'claude', 'claude -p', '-m', '--model', '--model=', '-c', '-p', '--profile',
+  'model_reasoning_effort=', 'service_tier=', 'review_model=', 'model=', 'gpt-0-unapproved', 'gpt-6-astra',
+  'gpt-6.1-terra', 'gpt-5.6-sol', 'fable', 'opus', 'high', 'default', '--cyber-access-program', 'daybreak_blue',
+  "'", '"', '`', '\\', '$', '$(', ')', '(', '((', '))', '$((', '${', '}', '{', '[', ']', '$[', ';', '&&', '||', '|', '|&',
+  '&', '>', '<', '>>', '2>&1', '<<', '<<-', '<<<', "<<'EOF'", '<<EOF', 'EOF', '\n', '\r\n', '\t', ' ', '  ', '#', '=',
+  'bash -c', 'sh -c', 'eval', 'exec', 'env', 'xargs', 'timeout 5', 'nohup', 'command', 'time', '!', 'if', 'then', 'fi',
+  'for', 'do', 'done', 'while', 'case', 'esac', 'function', 'pwsh -Command', 'powershell -EncodedCommand', 'iex',
+  'Invoke-Expression', '&', '@\'', '\'@', '@"', '"@', '$env:X', '%X%', '^', '*', '?', '~', '-', '--', 'é', 'ş', '𝓍', '\u00a0',
+  '\u200b', '\\\n', "$'", '\\x41', '$X', '${X:-', 'A=1', '[0]', '[1m]', '-s read-only', '-C /tmp/x', '-', 'hi',
+];
+const CORPUS = [
+  'codex exec -m gpt-6-astra -c model_reasoning_effort="high" -c service_tier="default" -s read-only --skip-git-repo-check -',
+  'codex review --uncommitted -c review_model="gpt-6-astra" -c model_reasoning_effort="high" -c service_tier="default"',
+  'codex exec -m gpt-0-unapproved -s read-only -',
+  "codex exec -c 'model=\"gpt-0-unapproved\"' -",
+  'claude -p --model fable --effort high --permission-mode plan',
+  "bash -c 'cd /tmp && codex exec -m gpt-0-unapproved -'",
+  'echo "$(codex exec -m gpt-0-unapproved -)"',
+  "cat <<'EOF' | codex exec -m gpt-6-astra -c model_reasoning_effort=\"high\" -c service_tier=\"default\" -\nhello\nEOF",
+  'F=-m; codex exec $F gpt-0-unapproved -',
+  'git commit -m "mention codex and gpt-6-astra"',
+  '& codex exec --model gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -s read-only -',
+];
+function fuzzText(r) {
+  if (r() < 0.5) {
+    let s = '';
+    for (let n = int(r, 1, 40); n > 0; n--) s += pick(r, FRAGS) + (r() < 0.6 ? ' ' : '');
+    return s;
+  }
+  let s = pick(r, CORPUS);
+  for (let n = int(r, 1, 6); n > 0; n--) {
+    const i = int(r, 0, s.length);
+    const j = Math.min(s.length, i + int(r, 0, 12));
+    const op = r();
+    if (op < 0.4) s = s.slice(0, i) + pick(r, FRAGS) + s.slice(i);
+    else if (op < 0.7) s = s.slice(0, i) + s.slice(j);
+    else if (op < 0.9) s = s.slice(0, j) + s.slice(i, j) + s.slice(j);
+    else s = s.slice(0, i) + s.slice(i).split('').reverse().join('');
+  }
+  return s;
+}
+// check() bir karar döndürür: fırlatmaz ve sonuç bir dizgi dizisidir. Bozulursa nedenini döndürür.
+function crashReason(input) {
+  let out;
+  try { out = check(input, registry); } catch (e) { return `fırlattı: ${String(e && e.stack || e).split('\n').slice(0, 3).join(' | ')}`; }
+  if (!Array.isArray(out) || !out.every(x => typeof x === 'string')) return `dizgi dizisi değil: ${JSON.stringify(out)}`;
+  return null;
+}
+
+test('özellik: denetim hiçbir girdide çökmez (çöken hook çağrıyı geçirir)', () => {
+  const r = rng(PROP_SEED);
+  for (let i = 0; i < PROP_RUNS * 5; i++) {
+    const text = fuzzText(r);
+    const mk = pick(r, [
+      t => bash(t), t => ps(t),
+      t => agent({ subagent_type: 'codex:codex-rescue', prompt: t }),
+      t => agent({ subagent_type: 'general-purpose', model: t.slice(0, 40), prompt: 'x' }),
+    ]);
+    const why = crashReason(mk(text));
+    if (why) {
+      const small = shrinkText(text, t => crashReason(mk(t)) !== null);
+      assert.fail(`tohum ${PROP_SEED}, tur ${i}: ${why}\n  araç: ${mk(small).tool_name}\n  küçültülmüş girdi: ${show(small)}\n  özgün girdi: ${show(text)}`);
+    }
+  }
+});
+
+test('özellik: engellenen bir çağrı sarmalansa da engellenir', () => {
+  const r = rng(PROP_SEED + 1);
+  for (let i = 0; i < PROP_RUNS; i++) {
+    const base = deniedBase(r);
+    assert.ok(check(bash(base), registry).length > 0, `ön koşul: yalın hali engellenmeli: ${base}`);
+    const chosen = chooseWraps(r, BASH_WRAPS);
+    const passes = c => check(bash(c), registry).length === 0;
+    if (passes(applyWraps(base, chosen))) {
+      const small = shrinkWraps(base, chosen, passes);
+      assert.fail(`tohum ${PROP_SEED + 1}, tur ${i}: sarmalanmış çağrı geçti\n  sarmalamalar: ${small.map(w => w.name).join(' > ')}\n  komut: ${show(applyWraps(base, small))}`);
+    }
+  }
+  // PowerShell: aynı özellik, PowerShell'in kendi sarmalamalarıyla.
+  for (let i = 0; i < PROP_RUNS; i++) {
+    const m = pick(r, UNAPPROVED);
+    const base = pick(r, [`codex exec -m ${m} -s read-only -`, `codex exec --model ${m} -`, `& codex exec --model=${m} -`, 'claude -p --model claude-opus-6-0 hi']);
+    assert.ok(check(ps(base), registry).length > 0, `ön koşul: yalın hali engellenmeli: ${base}`);
+    const chosen = chooseWraps(r, PS_WRAPS);
+    const passes = c => check(ps(c), registry).length === 0;
+    if (passes(applyWraps(base, chosen))) {
+      const small = shrinkWraps(base, chosen, passes);
+      assert.fail(`tohum ${PROP_SEED + 1}, tur ${i} (PowerShell): sarmalanmış çağrı geçti\n  sarmalamalar: ${small.map(w => w.name).join(' > ')}\n  komut: ${show(applyWraps(base, small))}`);
+    }
+  }
+});
+
+test('özellik: codex, claude ya da agy geçmeyen sıradan komutlar engellenmez', () => {
+  const r = rng(PROP_SEED + 2);
+  for (let i = 0; i < PROP_RUNS; i++) {
+    const base = pick(r, BENIGN);
+    const chosen = chooseWraps(r, BASH_WRAPS);
+    const blocked = c => check(bash(c), registry).length > 0;
+    const cmd = applyWraps(base, chosen);
+    if (blocked(cmd)) {
+      const small = shrinkWraps(base, chosen, blocked);
+      const c = applyWraps(base, small);
+      assert.fail(`tohum ${PROP_SEED + 2}, tur ${i}: sıradan komut engellendi\n  sarmalamalar: ${small.map(w => w.name).join(' > ')}\n  komut: ${show(c)}\n  neden: ${check(bash(c), registry).join('; ')}`);
+    }
+  }
+});
+
+test('özellik: sonuç önceki çağrılara bağlı değildir (hook her çağrıda yeni süreçtir)', () => {
+  const r = rng(PROP_SEED + 3);
+  const inputs = [];
+  for (let i = 0; i < 24; i++) {
+    const kind = r();
+    if (kind < 0.35) inputs.push(bash(applyWraps(deniedBase(r), chooseWraps(r, BASH_WRAPS))));
+    else if (kind < 0.6) inputs.push(bash(applyWraps(pick(r, BENIGN), chooseWraps(r, BASH_WRAPS))));
+    else if (kind < 0.8) inputs.push(bash(pick(r, CORPUS)));
+    else inputs.push(pick(r, [bash, ps])(fuzzText(r)));
+  }
+  // Çağrılar arasında tutulan ayrıştırıcı durumu ters tırnak ve heredoc gövdelerinde kullanılır: bu biçimler
+  // her koşuda bulunur ve aynı gövde birden çok girdide geçer.
+  const TICK = BASH_WRAPS.filter(w => w.name.startsWith('ters-tırnak'));
+  for (let i = 0; i < 8; i++) {
+    const base = i % 2 ? deniedBase(r) : 'codex exec -m gpt-0-unapproved -s read-only -';
+    inputs.push(bash(applyWraps(base, [pick(r, TICK), ...chooseWraps(r, BASH_WRAPS)])));
+  }
+  for (const m of ['gpt-0-unapproved', 'gpt-6-astra']) {
+    inputs.push(bash(`cat <<EOF | bash\ncodex exec -m ${m} -\nEOF`));
+    inputs.push(bash(`bash <<'EOF'\ncodex exec -m ${m} -\nEOF\necho done`));
+  }
+  // Temel: her girdi kendi yeni Node sürecinde, tek başına denetlenir (gerçek hook böyle çalışır).
+  const script = 'const { check } = require(process.argv[1]); const registry = require(process.argv[2]);'
+    + 'let out; try { out = check(JSON.parse(process.argv[3]), registry); } catch (e) { out = { threw: String(e && e.message) }; }'
+    + 'process.stdout.write(JSON.stringify(out));';
+  const fresh = inputs.map(input => {
+    const p = spawnSync(process.execPath, ['-e', script, path.join(__dirname, 'model-guard.cjs'), REGISTRY_FILE, JSON.stringify(input)], { encoding: 'utf8' });
+    assert.strictEqual(p.status, 0, p.stderr);
+    return p.stdout;
+  });
+  const inProcess = input => { try { return JSON.stringify(check(input, registry)); } catch (e) { return JSON.stringify({ threw: String(e && e.message) }); } };
+  // Aynı süreçte, üç farklı sırada: her sonuç temel ile aynı olmalı.
+  for (let round = 0; round < 3; round++) {
+    const order = inputs.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) { const j = int(r, 0, i); [order[i], order[j]] = [order[j], order[i]]; }
+    let prev = null;
+    for (const i of order) {
+      assert.strictEqual(inProcess(inputs[i]), fresh[i],
+        `tohum ${PROP_SEED + 3}, sıra ${round}: sonuç önceki çağrıya göre değişti\n  girdi: ${show(inputs[i].tool_input.command)}\n  önceki: ${prev === null ? '(yok)' : show(inputs[prev].tool_input.command)}`);
+      prev = i;
+    }
+  }
+});
+
+// "Sarmalansa da engellenir" özelliği, sarmalamaların komutu gerçekten çalıştırdığı varsayımına dayanır. Bu test o
+// varsayımı ölçer: zararsız bir komut (boş bir işaret dosyası oluşturan touch) aynı üreteçle sarmalanır ve bash'te
+// çalıştırılır; her zincirden sonra işaret dosyası oluşmuş olmalıdır. İşaret dosyadır, çıktı değil: çıktıyı
+// /dev/null'a yönlendiren zincirler de aynı ölçüyle sınanır. Yalnızca Linux'ta çalışır (macOS'ta timeout ve stdbuf
+// yok, Windows'ta bash yok). Çalışan komutlar bu dosyadaki sabit parçalardan ve geçici klasörün yolundan oluşur.
+// Kabuk kalıtılan ortamla değil sabit bir ortamla başlatılır: BASH_ENV, ENV, dışa aktarılmış fonksiyonlar ya da öne
+// alınmış bir PATH testin çalıştırdığı programı ya da sonucunu değiştiremesin.
+const WRAP_BASH = '/bin/bash';
+const WRAP_SKIP = process.platform !== 'linux' ? 'yalnızca Linux' : !require('fs').existsSync(WRAP_BASH) ? `${WRAP_BASH} yok` : false;
+test('özellik: bash sarmalamaları komutu gerçekten çalıştırır', { skip: WRAP_SKIP }, () => {
+  const fs = require('fs');
+  const os = require('os');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mg-wrap-')));
+  try {
+    // Yol komut metnine tırnaksız girer: yalnızca kabukta özel anlamı olmayan karakterler taşımalıdır.
+    assert.match(dir, /^\/[A-Za-z0-9_.\/-]+$/, `geçici klasör yolu komut metnine güvenle yazılamaz: ${dir}`);
+    const mark = path.join(dir, 'ran');
+    const base = `touch ${mark}`;
+    const env = { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL: 'C', LANG: 'C', HOME: dir, TMPDIR: dir };
+    const r = rng(PROP_SEED + 4);
+    // Her sarmalama tek başına ve rastgele zincirler içinde denenir.
+    const chains = [[], ...BASH_WRAPS.map(w => [w])];
+    for (let i = 0; i < 150; i++) chains.push(chooseWraps(r, BASH_WRAPS));
+    for (const chosen of chains) {
+      const names = chosen.map(w => w.name).join(' > ') || '(yalın)';
+      assert.ok(validChain(chosen), names);
+      const cmd = applyWraps(base, chosen);
+      fs.rmSync(mark, { force: true });
+      const p = spawnSync(WRAP_BASH, ['-c', cmd], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env });
+      assert.ok(!p.error, `${names}: ${p.error}\n  ${show(cmd)}`);
+      // Arka plana atılan (&) komut kabuk çıktıktan sonra bitebilir: işaret kısa bir süre beklenir.
+      for (let waited = 0; waited < 5000 && !fs.existsSync(mark); waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      assert.ok(fs.existsSync(mark), `${names}: komut çalışmadı\n  ${show(cmd)}\n  çıkış: ${p.status}\n  stderr: ${show(String(p.stderr || ''))}`);
+    }
+    // Ölçünün kendisi: içteki komutu çalıştırmayan bir sarmalama (hatası /dev/null'a gitse bile) işaret bırakmaz.
+    fs.rmSync(mark, { force: true });
+    spawnSync(WRAP_BASH, ['-c', `nosuch-program-7f3k ${base} > /dev/null 2>&1`], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env });
+    assert.ok(!fs.existsSync(mark), 'çalışmayan sarmalama işaret bırakmamalı');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
