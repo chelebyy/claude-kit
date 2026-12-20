@@ -38,11 +38,21 @@ function setup({ listed = true } = {}) {
   fs.writeFileSync(fake, FAKE_SRC);
   const prompt = path.join(outDir, 'istek.txt');
   fs.writeFileSync(prompt, 'Review these files.\n');
-  const deps = { home, bin: [process.execPath, fake, log], env: { PATH: process.env.PATH, HOME: '/nowhere', GITHUB_TOKEN: 'x', OPENAI_API_KEY: 'y' },
+  // Başlatıcı, başkalarınca yazılabilen bir ikiliyi çalıştırmaz; bazı CI koşucularında node'un kendisi öyledir. POSIX'te
+  // sahte ikili bu yüzden hesaba ait küçük bir kabuk betiğiyle başlatılır (Windows'ta bu denetim yoktur).
+  let bin = [process.execPath, fake, log];
+  if (process.platform !== 'win32') {
+    const sh = path.join(root, 'sahte-ikili');
+    const q = v => "'" + v.replace(/'/g, "'\\''") + "'";
+    fs.writeFileSync(sh, `#!/bin/sh\nexec ${q(process.execPath)} ${q(fake)} ${q(log)} "$@"\n`);
+    fs.chmodSync(sh, 0o755);
+    bin = [sh];
+  }
+  const deps = { home, bin, env: { PATH: process.env.PATH, HOME: '/nowhere', GITHUB_TOKEN: 'x', OPENAI_API_KEY: 'y' },
     today: '2026-12-21', drivesFn: () => [], tmpRoot };
   const args = (over = {}) => ({ project, paths: ['src', 'index.ts'], prompt, out: path.join(outDir, 'cikti.md'), effort: 'xhigh', timeout: 600, dryRun: false, ...over });
   const calls = () => (fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : null);
-  return { root, home, project, tmpRoot, outDir, roles, deps, args, calls, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  return { root, home, project, tmpRoot, outDir, roles, fake, deps, args, calls, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 const withSetup = (opts, fn) => { const s = setup(opts); try { return fn(s); } finally { s.cleanup(); } };
 
@@ -220,7 +230,7 @@ test('çıktı dosyası varsa üzerine yazmaz; istek boşsa çalışmaz', () => 
 }));
 
 test('ikili hata verirse ya da boş dönerse ok false olur', () => withSetup({}, s => {
-  const fake = s.deps.bin[1];
+  const fake = s.fake;
   fs.writeFileSync(fake, 'process.exit(3);\n');
   const r1 = R.runReview(s.args(), s.deps);
   assert.strictEqual(r1.ok, false);
@@ -363,7 +373,7 @@ test('istek ve çıktı adı ajan talimat dosyası ya da gizli ad olamaz', () =>
 test('çıktı dosyası çalışma sırasında oluşturulmuşsa üzerine yazılmaz', () => withSetup({}, s => {
   // Sahte ikili çalışırken çıktı yolunda bir dosya belirir: başlatıcı onu ezmez, hata verir.
   const out = s.args().out;
-  fs.writeFileSync(s.deps.bin[1], `require('fs').writeFileSync(${JSON.stringify(out)}, 'baskasi\\n'); process.stdout.write('REVIEW\\n');`);
+  fs.writeFileSync(s.fake, `require('fs').writeFileSync(${JSON.stringify(out)}, 'baskasi\\n'); process.stdout.write('REVIEW\\n');`);
   assert.throws(() => R.runReview(s.args(), s.deps), /EEXIST/);
   assert.strictEqual(fs.readFileSync(out, 'utf8'), 'baskasi\n');
   assert.deepStrictEqual(fs.readdirSync(s.tmpRoot), []);
