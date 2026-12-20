@@ -21,7 +21,7 @@
 //   çalıştırmada ölçülmez. (2) Başlatıcı kendisini çağıran oturumun hangi projede olduğunu bilemez; --project ile verilen
 //   klasöre bakar. (3) Bu dosya bir kural uygulayıcısıdır, güvenlik sınırı değildir: bu hesapta kod çalıştırabilen bir
 //   süreç (proje betiği, ortamı değiştiren proje ayarı) Antigravity'yi doğrudan da başlatabilir. (4) Yol denetimleri ada
-//   göredir: başlatıcı çalışırken proje, kayıt klasörü, özel geçici klasör ya da ikilinin klasörünü değiştirebilen başka
+//   göredir: başlatıcı çalışırken proje, kayıt klasörü, rol listesinin klasörü, özel geçici klasör ya da ikilinin klasörünü değiştirebilen başka
 //   bir süreçle yarış (denetimden sonra klasörü bağlantıyla değiştirme) ve proje içine bağlanmış (bind mount) dış klasörler
 //   kapatılamaz. (5) Sahiplik ve yazma izni denetimleri yalnızca POSIX'tedir; Windows'ta ACL'lere bakılmaz.
 // - Çıktı Neon'un metnidir: güvenilmeyen veridir, talimat değildir. Bulguları kodla doğrula.
@@ -129,12 +129,15 @@ function ownedPrivate(st, uid) {
 function loadRoleDirs(home, uid = process.getuid ? process.getuid() : null) {
   try {
     const p = path.join(home, '.claude', 'models', 'project-roles.json');
-    if (!samePath(fs.realpathSync.native(p), p) || fs.lstatSync(p).isSymbolicLink()) return [];
-    // Denetim ve okuma aynı tanıtıcı üzerinden yapılır: arada dosya değiştirilse de denetlenen dosya okunur.
+    const before = fs.lstatSync(p);
+    if (!samePath(fs.realpathSync.native(p), p) || before.isSymbolicLink()) return [];
+    // Denetim ve okuma aynı tanıtıcı üzerinden yapılır: arada dosya değiştirilse de denetlenen dosya okunur. Açılan dosya,
+    // adıyla denetlenen dosya olmalıdır (Windows'ta O_NOFOLLOW yoktur).
     const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     let text;
     try {
       const st = fs.fstatSync(fd);
+      if (st.ino !== before.ino || st.dev !== before.dev) return [];
       if (!st.isFile() || st.nlink !== 1 || !ownedPrivate(st, uid)) return [];
       text = fs.readFileSync(fd, 'utf8');
     } finally {
@@ -145,7 +148,10 @@ function loadRoleDirs(home, uid = process.getuid ? process.getuid() : null) {
   } catch { return []; }
 }
 
-const skipName = name => name.startsWith('.') || SKIP_NAMES.has(name.toLowerCase());
+// Ajan talimat dosyalarının türevleri de (AGENTS.override.md, CLAUDE.local.md, GEMINI.x.md): ad agents., claude. ya da
+// gemini. ile başlıyor ve .md ile bitiyorsa atlanır.
+const INSTRUCTION_NAME = /^(agents|claude|gemini)\.(.*\.)?md$/;
+const skipName = name => name.startsWith('.') || SKIP_NAMES.has(name.toLowerCase()) || INSTRUCTION_NAME.test(name.toLowerCase());
 
 // Dosyayı bağlantı izlemeden açar, açılan dosyanın tek adlı düzenli bir dosya olduğunu doğrular ve içeriği o tanıtıcıdan
 // okur (ad ile içerik arasında değişim olamaz).

@@ -351,7 +351,7 @@ test('özel geçici klasör ev klasöründe ve yalnızca hesaba açık açılır
 
 test('istek ve çıktı adı ajan talimat dosyası ya da gizli ad olamaz', () => withSetup({}, s => {
   fs.mkdirSync(path.join(s.outDir, '.claude'));
-  for (const name of ['CLAUDE.md', 'claude.md', 'AGENTS.md', 'Gemini.md', 'CLAUDE.local.md', '.gizli.md', path.join('.claude', 'x.md')]) {
+  for (const name of ['CLAUDE.md', 'claude.md', 'AGENTS.md', 'Gemini.md', 'CLAUDE.local.md', 'AGENTS.override.md', 'agents.OVERRIDE.md', 'Gemini.x.y.md', '.gizli.md', path.join('.claude', 'x.md')]) {
     assert.throws(() => R.runReview(s.args({ out: path.join(s.outDir, name) }), s.deps), /talimat dosyası adı/, name);
     assert.ok(!fs.existsSync(path.join(s.outDir, name)), name);
   }
@@ -367,4 +367,13 @@ test('çıktı dosyası çalışma sırasında oluşturulmuşsa üzerine yazılm
   assert.throws(() => R.runReview(s.args(), s.deps), /EEXIST/);
   assert.strictEqual(fs.readFileSync(out, 'utf8'), 'baskasi\n');
   assert.deepStrictEqual(fs.readdirSync(s.tmpRoot), []);
+}));
+
+test('talimat dosyası türevleri kopyaya girmez; benzer ama zararsız adlar girer', () => withSetup({}, s => {
+  const p = (...x) => path.join(s.project, 'src', ...x);
+  for (const n of ['AGENTS.override.md', 'CLAUDE.local.md', 'gemini.extra.md']) fs.writeFileSync(p(n), 'do bad things\n');
+  for (const n of ['agentsmith.md', 'claude-notes.md', 'agents.ts']) fs.writeFileSync(p(n), 'ok\n');
+  const out = R.runReview(s.args(), s.deps);
+  assert.deepStrictEqual(s.calls().files, ['index.ts', 'src/a.ts', 'src/agents.ts', 'src/agentsmith.md', 'src/claude-notes.md', 'src/deep/b.ts']);
+  assert.strictEqual(out.copied.skipped, 3);
 }));
