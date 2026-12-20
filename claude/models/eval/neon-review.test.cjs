@@ -348,3 +348,23 @@ test('özel geçici klasör ev klasöründe ve yalnızca hesaba açık açılır
   fs.symlinkSync(s.project, dir);
   assert.throws(() => R.privateTmp(s.home), /bağlantı/);
 }));
+
+test('istek ve çıktı adı ajan talimat dosyası ya da gizli ad olamaz', () => withSetup({}, s => {
+  fs.mkdirSync(path.join(s.outDir, '.claude'));
+  for (const name of ['CLAUDE.md', 'claude.md', 'AGENTS.md', 'Gemini.md', 'CLAUDE.local.md', '.gizli.md', path.join('.claude', 'x.md')]) {
+    assert.throws(() => R.runReview(s.args({ out: path.join(s.outDir, name) }), s.deps), /talimat dosyası adı/, name);
+    assert.ok(!fs.existsSync(path.join(s.outDir, name)), name);
+  }
+  fs.writeFileSync(path.join(s.outDir, 'AGENTS.md'), 'Review these files.\n');
+  assert.throws(() => R.runReview(s.args({ prompt: path.join(s.outDir, 'AGENTS.md') }), s.deps), /talimat dosyası adı/);
+  assert.strictEqual(s.calls(), null);
+}));
+
+test('çıktı dosyası çalışma sırasında oluşturulmuşsa üzerine yazılmaz', () => withSetup({}, s => {
+  // Sahte ikili çalışırken çıktı yolunda bir dosya belirir: başlatıcı onu ezmez, hata verir.
+  const out = s.args().out;
+  fs.writeFileSync(s.deps.bin[1], `require('fs').writeFileSync(${JSON.stringify(out)}, 'baskasi\\n'); process.stdout.write('REVIEW\\n');`);
+  assert.throws(() => R.runReview(s.args(), s.deps), /EEXIST/);
+  assert.strictEqual(fs.readFileSync(out, 'utf8'), 'baskasi\n');
+  assert.deepStrictEqual(fs.readdirSync(s.tmpRoot), []);
+}));
