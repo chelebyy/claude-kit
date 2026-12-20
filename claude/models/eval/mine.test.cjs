@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const mineModule = require('./mine.cjs');
-const { MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
+const { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
 const { PRIVATE_AUTHOR_DIR } = require('./run.cjs');
 
 const has = cmd => { const r = spawnSync(cmd, ['--version'], { windowsHide: true }); return !r.error && r.status === 0; };
@@ -106,7 +106,8 @@ const K = (file, name, n) => JSON.stringify([file, name, n]);
 const P = n => ({ fullName: n, status: 'passed' }), F = n => ({ fullName: n, status: 'failed' }), S = n => ({ fullName: n, status: 'pending' });
 // Tek dosyalı bir çalıştırma: after/before = test sonuçları listesi ya da { status, list, exitCode }.
 const side = (x, exitCode) => {
-  const o = Array.isArray(x) ? { status: x.some(a => a.status === 'failed') ? 'failed' : 'passed', list: x } : x;
+  // Jest'in kendi kuralı: kalan test varsa 'failed', atlanan varsa 'focused', yoksa 'passed'.
+  const o = Array.isArray(x) ? { status: x.some(a => a.status === 'failed') ? 'failed' : x.some(a => a.status === 'pending') ? 'focused' : 'passed', list: x } : x;
   return { status: 'ok', exitCode: o.exitCode !== undefined ? o.exitCode : exitCode, ...parseJest({ testResults: [{ name: 'a.test.js', status: o.status, assertionResults: o.list }] }, '.') };
 };
 const run = (after, before) => ({ after: side(after, 0), before: side(before, 1) });
@@ -158,6 +159,20 @@ test('karar: önceki ağaçta atlanan test kalmış sayılmaz; yüklenemeyen dos
   assert.deepStrictEqual(loadFail, { verdict: 'valid', failToPass: 2, passToPass: 0, loadFailuresBefore: 1, notRunAfter: 0 });
   // PR ağacında atlanan test adayı düşürmez ama sayılır.
   assert.strictEqual(verdictOf([run([P('t'), S('u')], [F('t'), S('u')])]).notRunAfter, 1);
+});
+
+test('karar: atlanan test içeren ama geçen dosya (Jest durumu focused ya da skipped) başarısız sayılmaz', () => {
+  assert.deepStrictEqual(verdictOf([run([P('t'), S('u')], [F('t'), S('u')])]), { verdict: 'valid', failToPass: 1, passToPass: 0, loadFailuresBefore: 0, notRunAfter: 1 });
+  const r = parseJest({ testResults: [{ name: 'a.test.js', status: 'focused', assertionResults: [P('t'), S('u')] }, { name: 'b.test.js', status: 'skipped', assertionResults: [S('v')] },
+    { name: 'c.test.js', status: 'skipped', assertionResults: [] }] }, '.');
+  assert.strictEqual(r.failed, 0);
+  assert.strictEqual(r.loadFailures, 0);
+});
+
+test('karar: önceki ağaçta yüklenen ama kendisi kalan dosyada (afterAll hatası) eksik test kalmış sayılmaz', () => {
+  const v = verdictOf([run([P('old'), P('new')], { status: 'failed', list: [P('old')] })]);
+  assert.strictEqual(v.verdict, 'tests-pass-before');
+  assert.strictEqual(v.loadFailuresBefore, 0);
 });
 
 test('karar: PR ağacında çıkış kodu 0 değilse ya da süre dolduysa aday geçerli olmaz', () => {
@@ -425,6 +440,12 @@ test('candidates.json: biçimi bozuk girdi hiçbir klasör oluşturulmadan redde
     { code: { files: -1, added: 0, deleted: 0 } }, { code: null }, { tests: ['../x.test.js'] }, { tests: 'a.test.js' }, { support: [1] }, { depsChanged: 'no' }];
   for (const b of bads) assert.throws(() => checkCandidates([{ ...ok, ...b }]), MineError, JSON.stringify(b));
   assert.throws(() => checkCandidates({}), MineError);
+  // Aynı commit'in yinelenmesi ve sınırı aşan liste reddedilir (her kayıt süreç çalıştırır).
+  assert.throws(() => checkCandidates([ok, { ...ok, pr: 8 }]), MineError);
+  const many = n => Array.from({ length: n }, (_, i) => ({ ...ok, pr: i + 1, sha: i.toString(16).padStart(40, '0') }));
+  assert.strictEqual(checkCandidates(many(MAX_CANDIDATES)).length, MAX_CANDIDATES);
+  assert.throws(() => checkCandidates(many(MAX_CANDIDATES + 1)), MineError);
+  assert.throws(() => checkCandidates([{ ...ok, tests: Array.from({ length: 2001 }, (_, i) => `t${i}.test.js`) }]), MineError);
   assert.throws(() => checkCandidates([null]), MineError);
   // Uçtan uca: bozuk dosya özel kökün dışında ya da içinde iz bırakmaz, içeriği ekrana gitmez.
   const home = tmp('mine-home-');
@@ -457,4 +478,19 @@ test('hata iletileri: yol, girdi ya da dosya içeriği ekrana gitmez', async () 
   assert.strictEqual(msg, 'candidates.json okunamadı');
   assert.strictEqual(publicMessage(new Error(`x ${secret}`)), 'beklenmeyen hata (ayrıntı gösterilmez)');
   assert.strictEqual(publicMessage(Object.assign(new Error('x'), { code: `E\n${secret}` })), 'beklenmeyen hata (ayrıntı gösterilmez)');
+});
+
+test('çıktı klasörü: başkalarının yazabildiği bir klasör ya da üst klasör reddedilir', { skip: process.platform === 'win32' && 'sahiplik bitleri yok' }, () => {
+  const home = tmp('mine-home-');
+  const root = path.join(home, PRIVATE_AUTHOR_DIR);
+  fs.mkdirSync(root, { mode: 0o700 });
+  const shared = path.join(root, 'shared');
+  fs.mkdirSync(shared);
+  fs.chmodSync(shared, 0o777);
+  assert.throws(() => privateOut(path.join(shared, 'set'), home), /başkaları yazabiliyor/);
+  assert.throws(() => privateOut(shared, home), /başkaları yazabiliyor/);
+  fs.chmodSync(shared, 0o700);
+  assert.strictEqual(privateOut(path.join(shared, 'set'), home), path.join(shared, 'set'));
+  fs.chmodSync(root, 0o770);
+  assert.throws(() => privateOut(path.join(shared, 'set'), home), /başkaları yazabiliyor/);
 });

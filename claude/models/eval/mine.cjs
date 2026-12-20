@@ -76,6 +76,17 @@ function privateOut(out, home = os.homedir()) {
   fs.mkdirSync(planned, { recursive: true, mode: 0o700 });
   const real = fs.realpathSync.native(planned);
   if (!inside(real) || !fs.statSync(real).isDirectory()) throw new MineError(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
+  // Özel kökten --out'a kadar her klasör bu hesabın olmalı ve başkası yazamamalı: yoksa başka bir hesap, denetimden sonra
+  // bir klasörü dışarıyı gösteren bir bağlantıyla değiştirebilir. (Aynı hesabın başka bir süreci zaten her yere yazabilir;
+  // Node'da klasör tanıtıcısına bağlı yazma olmadığı için o yarış kapatılamaz.) Windows'ta sahiplik bitleri yoktur.
+  if (!IS_WIN) {
+    const uid = process.getuid();
+    for (let dir = real; ; dir = path.dirname(dir)) {
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o022)) throw new MineError('--out ya da bir üst klasörü bu hesabın değil ya da başkaları yazabiliyor');
+      if (dir === root) break;
+    }
+  }
   return real;
 }
 
@@ -188,31 +199,32 @@ function overlayTestSide(after, before, files) {
 }
 
 // Jest'in --json çıktısı → test başına durum. Anahtar dosya, test adı ve o adın sıra numarasıdır (aynı adlı testler
-// birbirinin üzerine yazmaz). Hiç test bildirmeyen dosya (yüklenemedi) ve testleri geçtiği halde kendisi kalan dosya
-// (ör. afterAll hatası) "<suite>" girdisiyle başarısız sayılır.
+// birbirinin üzerine yazmaz). Dosyanın durumu yalnızca 'failed' ise başarısızdır: Jest atlanan test içeren ama geçen
+// dosyaya 'focused', tümü atlanan dosyaya 'skipped' der. Başarısız dosya iki ayrı durumdur:
+//  - hiç test bildirmedi (yüklenemedi): loadFailed kümesine girer; önceki ağaçta bu dosyanın testleri "kalmış" sayılır.
+//  - testlerini bildirdi, hiçbiri kalmadı ama dosya kaldı (ör. afterAll hatası): yalnızca "<suite>" girdisi başarısızdır.
 const keyOf = (file, name, n) => JSON.stringify([file, name, n]);
 const SUITE = '<suite>';
 function parseJest(json, cwd) {
   const per = new Map();
-  let loadFailures = 0;
+  const loadFailed = new Set();
   for (const suite of json.testResults || []) {
     const file = path.relative(cwd, String(suite.name || '')).replace(/\\/g, '/');
     const list = suite.assertionResults || [];
-    const count = new Map();
+    const seen = new Map();
     for (const a of list) {
       const name = String(a.fullName || a.title || '');
-      const n = (count.get(name) || 0) + 1;
-      count.set(name, n);
+      const n = (seen.get(name) || 0) + 1;
+      seen.set(name, n);
       per.set(keyOf(file, name, n), String(a.status));
     }
-    // Hiç test bildirmeyen ama "geçti" denen dosya geçen test sayılmaz (girdi eklenmez).
-    if (!list.length) {
-      if (suite.status !== 'passed') { per.set(keyOf(file, SUITE, 0), 'failed'); loadFailures += 1; }
-    } else if (suite.status !== 'passed' && !list.some(a => a.status === 'failed')) per.set(keyOf(file, SUITE, 0), 'failed');
+    if (suite.status !== 'failed') continue;
+    if (!list.length) { per.set(keyOf(file, SUITE, 0), 'failed'); loadFailed.add(file); }
+    else if (!list.some(a => a.status === 'failed')) per.set(keyOf(file, SUITE, 0), 'failed');
   }
   const statuses = [...per.values()];
-  return { per, loadFailures, passed: statuses.filter(s => s === 'passed').length, failed: statuses.filter(s => s === 'failed').length,
-    notRun: statuses.filter(s => s !== 'passed' && s !== 'failed').length };
+  return { per, loadFailed, loadFailures: loadFailed.size, passed: statuses.filter(s => s === 'passed').length,
+    failed: statuses.filter(s => s === 'failed').length, notRun: statuses.filter(s => s !== 'passed' && s !== 'failed').length };
 }
 
 // Süre dolduysa ya da süreç bir sinyalle bittiyse rapor yazılmış olsa da sonuç sayılmaz (açık kalan bir tutamaç yüzünden
@@ -249,7 +261,7 @@ function verdictOf(runs) {
   const failedBefore = (r, key) => {
     const st = r.before.per.get(key);
     if (st !== undefined) return st === 'failed';
-    return r.before.per.get(keyOf(JSON.parse(key)[0], SUITE, 0)) === 'failed';
+    return r.before.loadFailed.has(JSON.parse(key)[0]);
   };
   const f2pOf = r => [...r.after.per].filter(([k, v]) => v === 'passed' && failedBefore(r, k)).map(([k]) => k).sort();
   const sets = runs.map(f2pOf);
@@ -302,19 +314,24 @@ async function validate(repo, candidates, { deps, work, repeats = 3, jobs = 4, t
 
 // candidates.json bu aracın kendi çıktısıdır ama diskten geri okunur: klasör ya da dosya adı ve ekran çıktısı olacak her
 // alan kullanılmadan önce biçimine göre denetlenir (PR numarası klasör adına ve ekrana gider).
+const MAX_CANDIDATES = 5000;
 const count = n => Number.isInteger(n) && n >= 0 && n <= 1e9;
 function checkCandidates(list) {
   const bad = () => new MineError('candidates.json beklenen biçimde değil; mine ile yeniden üret');
-  if (!Array.isArray(list) || list.length > 100000) throw bad();
+  // Aynı commit iki kez doğrulanmaz ve liste sınırlıdır: her kayıt ana makinede süreç çalıştırır.
+  if (!Array.isArray(list) || list.length > MAX_CANDIDATES) throw bad();
+  const seen = new Set();
   return list.map(c => {
     if (!c || typeof c !== 'object' || Array.isArray(c)) throw bad();
     const { pr, sha, parent, date, code, tests, support, depsChanged } = c;
     if (!Number.isInteger(pr) || pr < 1 || pr > 999999999) throw bad();
     if (typeof sha !== 'string' || !SHA_RE.test(sha) || typeof parent !== 'string' || !SHA_RE.test(parent)) throw bad();
+    if (seen.has(sha)) throw bad();
+    seen.add(sha);
     if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw bad();
     if (!code || typeof code !== 'object' || !count(code.files) || !count(code.added) || !count(code.deleted)) throw bad();
     for (const files of [tests, support]) {
-      if (!Array.isArray(files) || files.length > 20000 || files.some(f => typeof f !== 'string' || f.length > 4096 || !safeRel(f))) throw bad();
+      if (!Array.isArray(files) || files.length > 2000 || files.some(f => typeof f !== 'string' || f.length > 4096 || !safeRel(f))) throw bad();
     }
     if (typeof depsChanged !== 'boolean') throw bad();
     return { pr, sha, parent, date, code: { files: code.files, added: code.added, deleted: code.deleted }, tests: [...tests], support: [...support], depsChanged };
@@ -335,15 +352,20 @@ function writeOut(dir, name, text) {
   } catch (e) { fs.rmSync(tmpFile, { force: true }); throw e; }
 }
 
-// Geri okunan dosya normal bir dosya olmalı (bağlantı izlenmez) ve makul boyutta.
+// Geri okunan dosya normal bir dosya olmalı ve makul boyutta. Bağlantı izlenmeden açılır (O_NOFOLLOW) ve denetim açılan
+// tanıtıcı üzerinde yapılır: denetimle okuma arasında dosya değiştirilemez.
+const MAX_CANDIDATES_BYTES = 64 * 1024 * 1024;
 function readOut(dir, name) {
-  const file = path.join(dir, name);
-  let st = null;
-  try { st = fs.lstatSync(file); } catch {}
-  if (!st) throw new MineError('candidates.json yok; önce mine çalıştır');
-  if (!st.isFile() || st.size > 256 * 1024 * 1024) throw new MineError('candidates.json normal bir dosya değil');
+  let fd;
+  try { fd = fs.openSync(path.join(dir, name), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); } catch (e) {
+    throw new MineError(e && e.code === 'ENOENT' ? 'candidates.json yok; önce mine çalıştır' : 'candidates.json normal bir dosya değil');
+  }
   let json;
-  try { json = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw new MineError('candidates.json okunamadı'); }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_CANDIDATES_BYTES) throw new MineError('candidates.json normal bir dosya değil');
+    try { json = JSON.parse(fs.readFileSync(fd, 'utf8')); } catch { throw new MineError('candidates.json okunamadı'); }
+  } finally { fs.closeSync(fd); }
   return checkCandidates(json);
 }
 
@@ -379,6 +401,7 @@ async function main(argv, { home = os.homedir(), log = console.log } = {}) {
   const out = privateOut(a.out, home);
   if (a.cmd === 'mine') {
     const list = mine(repo, { skipHead: a.skipHead || null });
+    if (list.length > MAX_CANDIDATES) throw new MineError(`aday listesi sınırı (${MAX_CANDIDATES}) aşıldı; --skip-head ile daralt`);
     writeOut(out, 'candidates.json', JSON.stringify(list, null, 1));
     const cands = list.filter(isCandidate);
     log(`PR: ${list.length} | kod + test: ${cands.length} | yalnız kod: ${list.filter(c => c.code.files && !c.tests.length).length} | kod yok: ${list.filter(c => !c.code.files).length}`);
@@ -406,4 +429,4 @@ if (require.main === module) {
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${publicMessage(e)}`); process.exitCode = 2; });
 }
 
-module.exports = { MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
+module.exports = { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
