@@ -1930,35 +1930,43 @@ test('özellik: sonuç önceki çağrılara bağlı değildir (hook her çağrı
 });
 
 // "Sarmalansa da engellenir" özelliği, sarmalamaların komutu gerçekten çalıştırdığı varsayımına dayanır. Bu test o
-// varsayımı ölçer: zararsız bir komut (sabit bir işaret yazdıran printf) aynı üreteçle sarmalanır ve bash'te
-// çalıştırılır; işaret çıktıda görünmelidir. Yalnızca Linux'ta çalışır (macOS'ta timeout ve stdbuf yok, Windows'ta
-// bash yok); üretilen komutlar bu dosyadaki sabit parçalardan oluşur ve boş bir geçici klasörde çalışır.
-test('özellik: bash sarmalamaları komutu gerçekten çalıştırır', { skip: process.platform !== 'linux' && 'yalnızca Linux' }, () => {
+// varsayımı ölçer: zararsız bir komut (boş bir işaret dosyası oluşturan touch) aynı üreteçle sarmalanır ve bash'te
+// çalıştırılır; her zincirden sonra işaret dosyası oluşmuş olmalıdır. İşaret dosyadır, çıktı değil: çıktıyı
+// /dev/null'a yönlendiren zincirler de aynı ölçüyle sınanır. Yalnızca Linux'ta çalışır (macOS'ta timeout ve stdbuf
+// yok, Windows'ta bash yok). Çalışan komutlar bu dosyadaki sabit parçalardan ve geçici klasörün yolundan oluşur.
+// Kabuk kalıtılan ortamla değil sabit bir ortamla başlatılır: BASH_ENV, ENV, dışa aktarılmış fonksiyonlar ya da öne
+// alınmış bir PATH testin çalıştırdığı programı ya da sonucunu değiştiremesin.
+const WRAP_BASH = '/bin/bash';
+const WRAP_SKIP = process.platform !== 'linux' ? 'yalnızca Linux' : !require('fs').existsSync(WRAP_BASH) ? `${WRAP_BASH} yok` : false;
+test('özellik: bash sarmalamaları komutu gerçekten çalıştırır', { skip: WRAP_SKIP }, () => {
   const fs = require('fs');
   const os = require('os');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-wrap-'));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mg-wrap-')));
   try {
+    // Yol komut metnine tırnaksız girer: yalnızca kabukta özel anlamı olmayan karakterler taşımalıdır.
+    assert.match(dir, /^\/[A-Za-z0-9_.\/-]+$/, `geçici klasör yolu komut metnine güvenle yazılamaz: ${dir}`);
+    const mark = path.join(dir, 'ran');
+    const base = `touch ${mark}`;
+    const env = { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL: 'C', LANG: 'C', HOME: dir, TMPDIR: dir };
     const r = rng(PROP_SEED + 4);
-    const MARK = 'MG_RAN_7f3k';
-    const base = `printf ${MARK}`;
-    const runs = cmd => {
-      const p = spawnSync('bash', ['-c', cmd], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, LC_ALL: 'C', LANG: 'C' } });
-      // Çıktıyı /dev/null'a yönlendiren sarmalamada işaret görünmez; o zincirlerde yalnızca hatasız bitiş aranır.
-      return { out: `${p.stdout || ''}`, err: `${p.stderr || ''}`, status: p.status, error: p.error };
-    };
     // Her sarmalama tek başına ve rastgele zincirler içinde denenir.
-    const chains = BASH_WRAPS.map(w => [w]);
+    const chains = [[], ...BASH_WRAPS.map(w => [w])];
     for (let i = 0; i < 150; i++) chains.push(chooseWraps(r, BASH_WRAPS));
     for (const chosen of chains) {
-      assert.ok(validChain(chosen), chosen.map(w => w.name).join(' > '));
-      const cmd = applyWraps(base, chosen);
-      const res = runs(cmd);
       const names = chosen.map(w => w.name).join(' > ') || '(yalın)';
-      assert.ok(!res.error, `${names}: ${res.error}\n  ${show(cmd)}`);
-      assert.doesNotMatch(res.err, /syntax error|command not found|No such file|not found/i, `${names}\n  ${show(cmd)}\n  ${res.err}`);
-      if (chosen.some(w => w.name === 'yönlendirme')) continue;
-      assert.ok(res.out.includes(MARK), `${names}: komut çalışmadı\n  ${show(cmd)}\n  stdout: ${show(res.out)}\n  stderr: ${show(res.err)}`);
+      assert.ok(validChain(chosen), names);
+      const cmd = applyWraps(base, chosen);
+      fs.rmSync(mark, { force: true });
+      const p = spawnSync(WRAP_BASH, ['-c', cmd], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env });
+      assert.ok(!p.error, `${names}: ${p.error}\n  ${show(cmd)}`);
+      // Arka plana atılan (&) komut kabuk çıktıktan sonra bitebilir: işaret kısa bir süre beklenir.
+      for (let waited = 0; waited < 5000 && !fs.existsSync(mark); waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      assert.ok(fs.existsSync(mark), `${names}: komut çalışmadı\n  ${show(cmd)}\n  çıkış: ${p.status}\n  stderr: ${show(String(p.stderr || ''))}`);
     }
+    // Ölçünün kendisi: içteki komutu çalıştırmayan bir sarmalama (hatası /dev/null'a gitse bile) işaret bırakmaz.
+    fs.rmSync(mark, { force: true });
+    spawnSync(WRAP_BASH, ['-c', `nosuch-program-7f3k ${base} > /dev/null 2>&1`], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env });
+    assert.ok(!fs.existsSync(mark), 'çalışmayan sarmalama işaret bırakmamalı');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
