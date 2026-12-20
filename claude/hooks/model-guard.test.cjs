@@ -1640,74 +1640,96 @@ const deniedBase = r => {
   ]);
 };
 
-// Kabuğun aynı komutu yine çalıştırdığı sarmalamalar. `simple`: sonuç hâlâ tek yalın komut mu (önüne
-// timeout, nohup gibi bir sarmalayıcı konabilir mi).
+// Kabuğun aynı komutu yine çalıştırdığı sarmalamalar. Her birleşim geçerli bash olmalıdır, yoksa "yine engellenir"
+// beklentisi bir şey kanıtlamaz; bu yüzden zincirin durumu izlenir:
+//   head: komutun başı 'ext' (çalıştırılabilir program), 'builtin' (kabuk yerleşiği) ya da 'none' (bileşik komut,
+//         atama öneki, zincir). timeout, nohup, env gibi programlar yalnızca 'ext' başlatabilir; `env eval …` ya da
+//         `timeout 60 command …` içteki komutu çalıştırmaz.
+//   bg:   komut `&` ile bitiyor mu. Bitiyorsa hemen ardına `;`, `&&`, `|` ya da başka bir `&` gelemez.
+//   kw:   metin `!` ya da `time` anahtar sözcüğüyle başlıyor mu. Bunlar yalnızca bir boru hattının başında
+//         geçerlidir; `echo x | ! komut` sözdizimi hatasıdır.
+// need: 'ext' | 'cmd' (ext ya da builtin) | 'any'. tail: komutun hemen ardına metin ekler. encl: komutu kapatır
+// (`&` artık sonda değildir). Bu kurallar aşağıdaki "sarmalamalar komutu gerçekten çalıştırır" testiyle ölçülür.
 const BASH_WRAPS = [
-  { name: 'atama', need: true, simple: false, f: c => `FOO=1 ${c}` },
-  { name: 'timeout', need: true, simple: true, f: c => `timeout 60 ${c}` },
-  { name: 'nohup', need: true, simple: true, f: c => `nohup ${c}` },
-  { name: 'env', need: true, simple: true, f: c => `env ${c}` },
-  { name: 'command', need: true, simple: true, f: c => `command ${c}` },
-  { name: 'nice', need: true, simple: true, f: c => `nice ${c}` },
-  { name: 'stdbuf', need: true, simple: true, f: c => `stdbuf -o0 ${c}` },
-  { name: 'exec', need: true, simple: false, f: c => `exec ${c}` },
-  { name: 'time', need: true, simple: false, f: c => `time ${c}` },
-  { name: 'değil', need: true, simple: false, f: c => `! ${c}` },
-  { name: 'önce-ve', need: false, simple: false, f: c => `echo ok && ${c}` },
-  { name: 'sonra-ve', need: false, simple: false, f: c => `${c} && echo ok` },
-  { name: 'önce-veya', need: false, simple: false, f: c => `false || ${c}` },
-  { name: 'noktalı', need: false, simple: false, f: c => `true; ${c}` },
-  { name: 'satır', need: false, simple: false, f: c => `echo a\n${c}` },
-  { name: 'cd', need: false, simple: false, f: c => `cd /tmp && ${c}` },
-  { name: 'boru-sonra', need: false, simple: false, f: c => `${c} | cat` },
-  { name: 'boru-önce', need: false, simple: false, f: c => `echo x | ${c}` },
-  { name: 'arka-plan', need: false, simple: false, f: c => `${c} &` },
-  { name: 'yönlendirme', need: true, simple: false, f: c => `${c} > /dev/null 2>&1` },
-  { name: 'altkabuk', need: false, simple: false, f: c => `( ${c} )` },
-  { name: 'grup', need: false, simple: false, f: c => `{ ${c}; }` },
-  { name: 'if', need: false, simple: false, f: c => `if true; then ${c}; fi` },
-  { name: 'for', need: false, simple: false, f: c => `for i in 1; do ${c}; done` },
-  { name: 'while', need: false, simple: false, f: c => `while true; do ${c}; break; done` },
-  { name: 'ikame', need: false, simple: true, f: c => `echo "$( ${c} )"` },
-  // Ters tırnak içinde \\ ve ` kaçırılır; iç kabuk özgün metni görür.
-  { name: 'ters-tırnak', need: false, simple: true, f: c => 'echo `' + c.replace(/[\\`]/g, '\\$&') + '`' },
-  { name: 'ters-tırnak-çift', need: false, simple: true, f: c => 'echo "`' + c.replace(/[\\`]/g, '\\$&') + '`"' },
-  { name: 'bash-c', need: false, simple: true, f: c => `bash -c ${sq(c)}` },
-  { name: 'sh-c', need: false, simple: true, f: c => `sh -c ${sq(c)}` },
-  { name: 'eval', need: false, simple: true, f: c => `eval ${sq(c)}` },
+  { name: 'atama', need: 'cmd', head: 'none', f: c => `FOO=1 ${c}` },
+  { name: 'timeout', need: 'ext', head: 'ext', f: c => `timeout 60 ${c}` },
+  { name: 'nohup', need: 'ext', head: 'ext', f: c => `nohup ${c}` },
+  { name: 'env', need: 'ext', head: 'ext', f: c => `env ${c}` },
+  { name: 'nice', need: 'ext', head: 'ext', f: c => `nice ${c}` },
+  { name: 'stdbuf', need: 'ext', head: 'ext', f: c => `stdbuf -o0 ${c}` },
+  { name: 'command', need: 'cmd', head: 'builtin', f: c => `command ${c}` },
+  { name: 'exec', need: 'ext', head: 'builtin', f: c => `exec ${c}` },
+  { name: 'time', need: 'cmd', head: 'none', kw: true, f: c => `time ${c}` },
+  { name: 'değil', need: 'cmd', head: 'none', kw: true, f: c => `! ${c}` },
+  { name: 'önce-ve', need: 'any', head: 'none', f: c => `echo ok && ${c}` },
+  { name: 'önce-veya', need: 'any', head: 'none', f: c => `false || ${c}` },
+  { name: 'noktalı', need: 'any', head: 'none', f: c => `true; ${c}` },
+  { name: 'satır', need: 'any', head: 'none', f: c => `echo a\n${c}` },
+  { name: 'cd', need: 'any', head: 'none', f: c => `cd /tmp && ${c}` },
+  { name: 'boru-önce', need: 'any', head: 'none', afterPipe: true, f: c => `echo x | ${c}` },
+  { name: 'sonra-ve', need: 'any', head: 'none', tail: true, f: c => `${c} && echo ok` },
+  { name: 'boru-sonra', need: 'any', head: 'none', tail: true, f: c => `${c} | cat` },
+  { name: 'arka-plan', need: 'any', head: 'none', tail: true, bg: true, f: c => `${c} &` },
+  { name: 'yönlendirme', need: 'cmd', head: 'same', tail: true, f: c => `${c} > /dev/null 2>&1` },
+  { name: 'grup', need: 'any', head: 'none', tail: true, f: c => `{ ${c}; }` },
+  { name: 'if', need: 'any', head: 'none', tail: true, f: c => `if true; then ${c}; fi` },
+  { name: 'for', need: 'any', head: 'none', tail: true, f: c => `for i in 1; do ${c}; done` },
+  { name: 'while', need: 'any', head: 'none', tail: true, f: c => `while true; do ${c}; break; done` },
+  { name: 'altkabuk', need: 'any', head: 'none', encl: true, f: c => `( ${c} )` },
+  { name: 'ikame', need: 'any', head: 'ext', encl: true, f: c => `echo "$( ${c} )"` },
+  // Ters tırnak içinde \ ve ` kaçırılır; iç kabuk özgün metni görür.
+  { name: 'ters-tırnak', need: 'any', head: 'ext', encl: true, f: c => 'echo `' + c.replace(/[\\`]/g, '\\$&') + '`' },
+  { name: 'ters-tırnak-çift', need: 'any', head: 'ext', encl: true, f: c => 'echo "`' + c.replace(/[\\`]/g, '\\$&') + '`"' },
+  { name: 'bash-c', need: 'any', head: 'ext', encl: true, f: c => `bash -c ${sq(c)}` },
+  { name: 'sh-c', need: 'any', head: 'ext', encl: true, f: c => `sh -c ${sq(c)}` },
+  { name: 'eval', need: 'any', head: 'builtin', encl: true, f: c => `eval ${sq(c)}` },
 ];
 const PS_WRAPS = [
-  { name: 'önce', need: false, simple: false, f: c => `Write-Output ok; ${c}` },
-  { name: 'sonra', need: false, simple: false, f: c => `${c}; Write-Output ok` },
-  { name: 'blok', need: false, simple: false, f: c => `& { ${c} }` },
-  { name: 'if', need: false, simple: false, f: c => `if ($true) { ${c} }` },
-  { name: 'boru', need: false, simple: false, f: c => `${c} | Out-Null` },
-  { name: 'satır', need: false, simple: false, f: c => `Write-Output a\n${c}` },
+  { name: 'önce', need: 'any', head: 'none', f: c => `Write-Output ok; ${c}` },
+  { name: 'sonra', need: 'any', head: 'none', f: c => `${c}; Write-Output ok` },
+  { name: 'blok', need: 'any', head: 'none', f: c => `& { ${c} }` },
+  { name: 'if', need: 'any', head: 'none', f: c => `if ($true) { ${c} }` },
+  { name: 'boru', need: 'any', head: 'none', f: c => `${c} | Out-Null` },
+  { name: 'satır', need: 'any', head: 'none', f: c => `Write-Output a\n${c}` },
 ];
-// Rastgele 0-4 sarmalama seçer; uygulanamayan (yalın komut isteyen) atlanır.
+// Zincirin her adımı bir önceki durumda uygulanabilir mi; uygulanabiliyorsa yeni durumu döndürür.
+function stepWrap(state, w) {
+  if (w.need === 'ext' && state.head !== 'ext') return null;
+  if (w.need === 'cmd' && state.head === 'none') return null;
+  if (w.tail && state.bg) return null;
+  if (w.afterPipe && state.kw) return null;
+  // Öne metin ekleyen sarmalamadan sonra komut artık anahtar sözcükle başlamaz.
+  const prepends = !w.f('X').startsWith('X');
+  return { head: w.head === 'same' ? state.head : w.head, bg: w.bg ? true : w.encl ? false : state.bg, kw: w.kw ? true : prepends ? false : state.kw };
+}
+function validChain(chosen) {
+  let state = { head: 'ext', bg: false, kw: false };
+  for (const w of chosen) { state = stepWrap(state, w); if (!state) return false; }
+  return true;
+}
+// Rastgele 0-4 sarmalama seçer; o durumda uygulanamayan atlanır.
 function chooseWraps(r, wraps) {
   const chosen = [];
-  let simple = true;
+  let state = { head: 'ext', bg: false, kw: false };
   for (let n = int(r, 0, 4); n > 0; n--) {
     const w = pick(r, wraps);
-    if (w.need && !simple) continue;
+    const next = stepWrap(state, w);
+    if (!next) continue;
     chosen.push(w);
-    simple = w.simple;
+    state = next;
   }
   return chosen;
 }
 const applyWraps = (base, chosen) => chosen.reduce((c, w) => w.f(c), base);
-// Düşen bir örneği küçültür: sarmalamaları tek tek çıkarır, özellik hâlâ düşüyorsa çıkarılmış hali tutar.
+// Düşen bir örneği küçültür: sarmalamaları tek tek çıkarır; zincir geçerli kalıyor ve özellik hâlâ düşüyorsa
+// çıkarılmış hali tutar.
 function shrinkWraps(base, chosen, fails) {
   let cur = chosen;
   for (let again = true; again;) {
     again = false;
     for (let i = 0; i < cur.length; i++) {
       const next = cur.filter((_, j) => j !== i);
-      let ok = true; // sarmalama zinciri hâlâ geçerli mi (yalın komut koşulu)
-      let simple = true;
-      for (const w of next) { if (w.need && !simple) { ok = false; break; } simple = w.simple; }
-      if (ok && fails(applyWraps(base, next))) { cur = next; again = true; break; }
+      if (validChain(next) && fails(applyWraps(base, next))) { cur = next; again = true; break; }
     }
   }
   return cur;
@@ -1884,5 +1906,40 @@ test('özellik: sonuç önceki çağrılara bağlı değildir (hook her çağrı
         `tohum ${PROP_SEED + 3}, sıra ${round}: sonuç önceki çağrıya göre değişti\n  girdi: ${show(inputs[i].tool_input.command)}\n  önceki: ${prev === null ? '(yok)' : show(inputs[prev].tool_input.command)}`);
       prev = i;
     }
+  }
+});
+
+// "Sarmalansa da engellenir" özelliği, sarmalamaların komutu gerçekten çalıştırdığı varsayımına dayanır. Bu test o
+// varsayımı ölçer: zararsız bir komut (sabit bir işaret yazdıran printf) aynı üreteçle sarmalanır ve bash'te
+// çalıştırılır; işaret çıktıda görünmelidir. Yalnızca Linux'ta çalışır (macOS'ta timeout ve stdbuf yok, Windows'ta
+// bash yok); üretilen komutlar bu dosyadaki sabit parçalardan oluşur ve boş bir geçici klasörde çalışır.
+test('özellik: bash sarmalamaları komutu gerçekten çalıştırır', { skip: process.platform !== 'linux' && 'yalnızca Linux' }, () => {
+  const fs = require('fs');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-wrap-'));
+  try {
+    const r = rng(PROP_SEED + 4);
+    const MARK = 'MG_RAN_7f3k';
+    const base = `printf ${MARK}`;
+    const runs = cmd => {
+      const p = spawnSync('bash', ['-c', cmd], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, LC_ALL: 'C', LANG: 'C' } });
+      // Çıktıyı /dev/null'a yönlendiren sarmalamada işaret görünmez; o zincirlerde yalnızca hatasız bitiş aranır.
+      return { out: `${p.stdout || ''}`, err: `${p.stderr || ''}`, status: p.status, error: p.error };
+    };
+    // Her sarmalama tek başına ve rastgele zincirler içinde denenir.
+    const chains = BASH_WRAPS.map(w => [w]);
+    for (let i = 0; i < 150; i++) chains.push(chooseWraps(r, BASH_WRAPS));
+    for (const chosen of chains) {
+      assert.ok(validChain(chosen), chosen.map(w => w.name).join(' > '));
+      const cmd = applyWraps(base, chosen);
+      const res = runs(cmd);
+      const names = chosen.map(w => w.name).join(' > ') || '(yalın)';
+      assert.ok(!res.error, `${names}: ${res.error}\n  ${show(cmd)}`);
+      assert.doesNotMatch(res.err, /syntax error|command not found|No such file|not found/i, `${names}\n  ${show(cmd)}\n  ${res.err}`);
+      if (chosen.some(w => w.name === 'yönlendirme')) continue;
+      assert.ok(res.out.includes(MARK), `${names}: komut çalışmadı\n  ${show(cmd)}\n  stdout: ${show(res.out)}\n  stderr: ${show(res.err)}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
