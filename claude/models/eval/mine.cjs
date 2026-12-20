@@ -21,6 +21,10 @@ const { spawn, spawnSync } = require('child_process');
 const { PRIVATE_AUTHOR_DIR } = require('./run.cjs');
 
 const IS_WIN = process.platform === 'win32';
+// Ekrana yalnızca bu sınıfın sabit metinleri basılır. Öteki hataların iletisi yol, dosya içeriği ya da kullanıcı girdisi
+// taşıyabilir; onlardan yalnızca hata kodu (ENOENT gibi) gösterilir.
+class MineError extends Error {}
+const publicMessage = e => (e instanceof MineError ? e.message : `beklenmeyen hata (${/^[A-Z][A-Z0-9_]{1,30}$/.test(String(e && e.code)) ? e.code : 'ayrıntı gösterilmez'})`);
 const SHA_RE = /^[0-9a-f]{40,64}$/;
 const MERGE_RE = /^Merge pull request #(\d{1,9}) from (\S+)/;
 const CODE_EXT = /\.[cm]?[jt]sx?$/;
@@ -50,7 +54,7 @@ function safeRel(file) {
 function git(repo, args, opts = {}) {
   const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', repo, ...args],
     { encoding: opts.encoding === undefined ? 'utf8' : opts.encoding, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
-  if (r.error || r.status !== 0) throw new Error(`git ${args[0]} çalışmadı (${r.error ? r.error.code : r.status})`);
+  if (r.error || r.status !== 0) throw new MineError('git çalışmadı');
   return r.stdout;
 }
 
@@ -68,10 +72,10 @@ function privateOut(out, home = os.homedir()) {
     existing = up;
   }
   const planned = path.join(fs.realpathSync.native(existing), ...rest);
-  if (!inside(planned)) throw new Error(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
+  if (!inside(planned)) throw new MineError(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
   fs.mkdirSync(planned, { recursive: true, mode: 0o700 });
   const real = fs.realpathSync.native(planned);
-  if (!inside(real) || !fs.statSync(real).isDirectory()) throw new Error(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
+  if (!inside(real) || !fs.statSync(real).isDirectory()) throw new MineError(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
   return real;
 }
 
@@ -117,92 +121,143 @@ function sizeOf(c) {
   return 'xlarge';
 }
 
-function exportTree(repo, sha, dest, deps) {
-  if (!SHA_RE.test(sha)) throw new Error('geçersiz commit kimliği');
+function exportTree(repo, sha, dest) {
+  if (!SHA_RE.test(sha)) throw new MineError('geçersiz commit kimliği');
   fs.mkdirSync(dest, { recursive: true });
   const tar = dest + '.tar';
   git(repo, ['archive', '--format=tar', '-o', tar, sha]);
   const r = spawnSync('tar', ['-xf', tar, '-C', dest], { windowsHide: true });
   fs.rmSync(tar, { force: true });
-  if (r.error || r.status !== 0) throw new Error('ağaç açılamadı (tar)');
+  if (r.error || r.status !== 0) throw new MineError('ağaç açılamadı (tar)');
+}
+
+// Bağımlılık klasörü, test tarafı dosyaları taşındıktan SONRA bağlanır: taşıma hiçbir zaman bağlantının içine (--deps) yazamaz.
+function linkDeps(dest, deps) {
   const link = path.join(dest, 'node_modules');
   fs.rmSync(link, { recursive: true, force: true });
   fs.symlinkSync(deps, link, IS_WIN ? 'junction' : 'dir');
 }
 
+// Taşınabilecek yol: güvenli göreli yol ve hiçbir parçası node_modules değil.
+const overlayable = f => safeRel(f) && !f.split(/[\\/]/).includes('node_modules');
+
+// Kaynağın (PR ağacındaki dosyanın) üst klasörleri gerçek klasör olmalı; bağlantının arkasındaki dosya kopyalanmaz.
+function realAncestors(root, rel) {
+  let dir = root;
+  for (const part of rel.split(/[\\/]/).slice(0, -1)) {
+    dir = path.join(dir, part);
+    let st = null;
+    try { st = fs.lstatSync(dir); } catch { return true; }
+    if (!st.isDirectory()) return false;
+  }
+  return true;
+}
+
+// Hedefin üst klasörleri ağacın içinde gerçek klasör olmalı: önceki ağaçta o adda bir bağlantı ya da dosya varsa (PR onu
+// klasöre çevirmiş olabilir) kendisi silinir, izlenmez; yoksa kopya bağlantının gösterdiği yere, ağacın dışına yazılırdı.
+function realDirInside(root, rel) {
+  let dir = root;
+  for (const part of rel.split(/[\\/]/).slice(0, -1)) {
+    dir = path.join(dir, part);
+    let st = null;
+    try { st = fs.lstatSync(dir); } catch {}
+    if (st && !st.isDirectory()) { fs.rmSync(dir, { force: true }); st = null; }
+    if (!st) fs.mkdirSync(dir);
+  }
+  const r = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(dir));
+  if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) throw new MineError('hedef klasör ağacın dışında');
+}
+
 // Test tarafı dosyaları PR'ın ağacından önceki ağaca taşınır; PR'ın sildiği dosya önceki ağaçtan da silinir.
-// Yalnızca normal dosyalar kopyalanır (bağlantı izlenmez).
+// Yalnızca normal dosyalar kopyalanır (kaynakta bağlantı izlenmez); hedefte var olan girdi izlenmeden silinir.
 function overlayTestSide(after, before, files) {
   const present = [];
   for (const f of files) {
-    if (!safeRel(f)) continue;
+    if (!overlayable(f) || !realAncestors(after, f)) continue;
     const src = path.join(after, f), dst = path.join(before, f);
     let st = null;
     try { st = fs.lstatSync(src); } catch {}
-    if (st && st.isFile()) {
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.rmSync(dst, { recursive: true, force: true });
-      fs.copyFileSync(src, dst);
-      present.push(f);
-    } else if (!st) fs.rmSync(dst, { recursive: true, force: true });
+    if (st && !st.isFile()) continue;
+    realDirInside(before, f);
+    fs.rmSync(dst, { recursive: true, force: true });
+    if (!st) continue;
+    fs.copyFileSync(src, dst);
+    present.push(f);
   }
   return present;
 }
 
-// Jest'in --json çıktısı → test başına durum. Aynı adlı testler sıra numarasıyla ayrılır; hiç test bildirmeyen dosya
-// (yüklenemedi) tek bir "<suite>" girdisi olur.
+// Jest'in --json çıktısı → test başına durum. Anahtar dosya, test adı ve o adın sıra numarasıdır (aynı adlı testler
+// birbirinin üzerine yazmaz). Hiç test bildirmeyen dosya (yüklenemedi) ve testleri geçtiği halde kendisi kalan dosya
+// (ör. afterAll hatası) "<suite>" girdisiyle başarısız sayılır.
+const keyOf = (file, name, n) => JSON.stringify([file, name, n]);
+const SUITE = '<suite>';
 function parseJest(json, cwd) {
   const per = new Map();
   let loadFailures = 0;
   for (const suite of json.testResults || []) {
     const file = path.relative(cwd, String(suite.name || '')).replace(/\\/g, '/');
     const list = suite.assertionResults || [];
-    if (!list.length) {
-      per.set(`${file}::<suite>`, suite.status === 'passed' ? 'passed' : 'failed');
-      if (suite.status !== 'passed') loadFailures += 1;
-      continue;
-    }
     const count = new Map();
     for (const a of list) {
       const name = String(a.fullName || a.title || '');
       const n = (count.get(name) || 0) + 1;
       count.set(name, n);
-      per.set(`${file}::${name}${n > 1 ? `#${n}` : ''}`, a.status);
+      per.set(keyOf(file, name, n), String(a.status));
     }
+    // Hiç test bildirmeyen ama "geçti" denen dosya geçen test sayılmaz (girdi eklenmez).
+    if (!list.length) {
+      if (suite.status !== 'passed') { per.set(keyOf(file, SUITE, 0), 'failed'); loadFailures += 1; }
+    } else if (suite.status !== 'passed' && !list.some(a => a.status === 'failed')) per.set(keyOf(file, SUITE, 0), 'failed');
   }
-  const failed = [...per.values()].filter(s => s !== 'passed' && s !== 'pending' && s !== 'skipped' && s !== 'todo').length;
-  return { per, failed, passed: [...per.values()].filter(s => s === 'passed').length, loadFailures };
+  const statuses = [...per.values()];
+  return { per, loadFailures, passed: statuses.filter(s => s === 'passed').length, failed: statuses.filter(s => s === 'failed').length,
+    notRun: statuses.filter(s => s !== 'passed' && s !== 'failed').length };
 }
 
+// Süre dolduysa ya da süreç bir sinyalle bittiyse rapor yazılmış olsa da sonuç sayılmaz (açık kalan bir tutamaç yüzünden
+// bitmeyen çalıştırma "geçti" olmasın). Çıkış kodu da saklanır: PR'ın ağacında 0 olmalıdır.
 function runJest(cwd, deps, files, outFile, timeoutMs) {
   return new Promise(resolve => {
     const bin = path.join(deps, 'jest', 'bin', 'jest.js');
     const args = [bin, '--ci', '--silent', '--json', '--outputFile', outFile, '--runTestsByPath', ...files.map(f => `./${f}`)];
     const child = spawn(process.execPath, args, { cwd, env: { ...process.env, CI: '1' }, stdio: 'ignore', windowsHide: true });
-    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
     child.on('error', () => { clearTimeout(timer); resolve({ status: 'runner-error' }); });
-    child.on('close', () => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
-      let json;
-      try { json = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch { return resolve({ status: 'runner-error' }); }
-      finally { fs.rmSync(outFile, { force: true }); }
-      resolve({ status: 'ok', ...parseJest(json, cwd) });
+      let json = null;
+      try { json = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch {}
+      fs.rmSync(outFile, { force: true });
+      if (timedOut) return resolve({ status: 'timeout' });
+      if (signal || !json) return resolve({ status: 'runner-error' });
+      resolve({ status: 'ok', exitCode: code, ...parseJest(json, cwd) });
     });
   });
 }
 
-// Bir adayın kararı: PR ağacında her tekrarda hepsi geçmeli; önceki ağaçta en az biri kalmalı ve kalanlar her tekrarda aynı olmalı.
+// Bir adayın kararı. PR'ın ağacında her tekrarda: çıkış kodu 0, kalan test yok, en az bir test geçiyor. Önceki ağaçta
+// "kalan" test, orada gerçekten başarısız olan ya da dosyası yüklenemediği için hiç bildirilmeyen testtir; atlanan
+// (skipped, pending, todo) test kalmış sayılmaz. Kalanların kümesi her tekrarda aynı olmalıdır.
 function verdictOf(runs) {
+  if (runs.some(r => r.after.status === 'timeout' || r.before.status === 'timeout')) return { verdict: 'timeout' };
   if (runs.some(r => r.after.status !== 'ok' || r.before.status !== 'ok')) return { verdict: 'runner-error' };
-  const afterOk = runs.map(r => r.after.failed === 0 && r.after.passed > 0);
+  const afterOk = runs.map(r => r.after.exitCode === 0 && r.after.failed === 0 && r.after.passed > 0);
   if (afterOk.every(x => !x)) return { verdict: 'after-fails' };
   if (!afterOk.every(Boolean)) return { verdict: 'flaky' };
-  const f2pOf = r => [...r.after.per].filter(([k, v]) => v === 'passed' && r.before.per.get(k) !== 'passed').map(([k]) => k).sort();
+  const failedBefore = (r, key) => {
+    const st = r.before.per.get(key);
+    if (st !== undefined) return st === 'failed';
+    return r.before.per.get(keyOf(JSON.parse(key)[0], SUITE, 0)) === 'failed';
+  };
+  const f2pOf = r => [...r.after.per].filter(([k, v]) => v === 'passed' && failedBefore(r, k)).map(([k]) => k).sort();
   const sets = runs.map(f2pOf);
   if (sets.some(s => s.join('\n') !== sets[0].join('\n'))) return { verdict: 'flaky' };
   const first = runs[0];
   const passToPass = [...first.after.per].filter(([k, v]) => v === 'passed' && first.before.per.get(k) === 'passed').length;
-  return { verdict: sets[0].length ? 'valid' : 'tests-pass-before', failToPass: sets[0].length, passToPass, loadFailuresBefore: first.before.loadFailures };
+  return { verdict: sets[0].length ? 'valid' : 'tests-pass-before', failToPass: sets[0].length, passToPass,
+    loadFailuresBefore: first.before.loadFailures, notRunAfter: first.after.notRun };
 }
 
 async function validateOne(repo, c, { deps, work, repeats, timeoutMs }) {
@@ -212,10 +267,12 @@ async function validateOne(repo, c, { deps, work, repeats, timeoutMs }) {
   const done = extra => ({ ...res, ...extra, seconds: Math.round((Date.now() - started) / 1000) });
   try {
     const before = path.join(base, 'before'), after = path.join(base, 'after');
-    exportTree(repo, c.parent, before, deps);
-    exportTree(repo, c.sha, after, deps);
+    exportTree(repo, c.parent, before);
+    exportTree(repo, c.sha, after);
     const tests = overlayTestSide(after, before, c.tests);
     overlayTestSide(after, before, c.support);
+    linkDeps(before, deps);
+    linkDeps(after, deps);
     if (!tests.length) return done({ verdict: 'no-test-files' });
     const runs = [];
     for (let i = 0; i < repeats; i++) {
@@ -243,29 +300,76 @@ async function validate(repo, candidates, { deps, work, repeats = 3, jobs = 4, t
   return results;
 }
 
+// candidates.json bu aracın kendi çıktısıdır ama diskten geri okunur: klasör ya da dosya adı ve ekran çıktısı olacak her
+// alan kullanılmadan önce biçimine göre denetlenir (PR numarası klasör adına ve ekrana gider).
+const count = n => Number.isInteger(n) && n >= 0 && n <= 1e9;
+function checkCandidates(list) {
+  const bad = () => new MineError('candidates.json beklenen biçimde değil; mine ile yeniden üret');
+  if (!Array.isArray(list) || list.length > 100000) throw bad();
+  return list.map(c => {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) throw bad();
+    const { pr, sha, parent, date, code, tests, support, depsChanged } = c;
+    if (!Number.isInteger(pr) || pr < 1 || pr > 999999999) throw bad();
+    if (typeof sha !== 'string' || !SHA_RE.test(sha) || typeof parent !== 'string' || !SHA_RE.test(parent)) throw bad();
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw bad();
+    if (!code || typeof code !== 'object' || !count(code.files) || !count(code.added) || !count(code.deleted)) throw bad();
+    for (const files of [tests, support]) {
+      if (!Array.isArray(files) || files.length > 20000 || files.some(f => typeof f !== 'string' || f.length > 4096 || !safeRel(f))) throw bad();
+    }
+    if (typeof depsChanged !== 'boolean') throw bad();
+    return { pr, sha, parent, date, code: { files: code.files, added: code.added, deleted: code.deleted }, tests: [...tests], support: [...support], depsChanged };
+  });
+}
+
+// Çıktı dosyası: aynı klasörde yeni (wx: var olan hiçbir girdiyi, bağlantıyı da, açmaz) bir geçici dosyaya yazılır ve adı
+// değiştirilerek yerine konur. Yerinde bir bağlantı varsa bağlantının kendisi değişir, gösterdiği dosyaya yazılmaz.
+function writeOut(dir, name, text) {
+  const dest = path.join(dir, name);
+  let st = null;
+  try { st = fs.lstatSync(dest); } catch {}
+  if (st && st.isDirectory()) throw new MineError('çıktı dosyasının yerinde bir klasör var');
+  const tmpFile = path.join(dir, `.${name}.${process.pid}.${require('crypto').randomBytes(8).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmpFile, text, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmpFile, dest);
+  } catch (e) { fs.rmSync(tmpFile, { force: true }); throw e; }
+}
+
+// Geri okunan dosya normal bir dosya olmalı (bağlantı izlenmez) ve makul boyutta.
+function readOut(dir, name) {
+  const file = path.join(dir, name);
+  let st = null;
+  try { st = fs.lstatSync(file); } catch {}
+  if (!st) throw new MineError('candidates.json yok; önce mine çalıştır');
+  if (!st.isFile() || st.size > 256 * 1024 * 1024) throw new MineError('candidates.json normal bir dosya değil');
+  let json;
+  try { json = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw new MineError('candidates.json okunamadı'); }
+  return checkCandidates(json);
+}
+
 const countBy = (list, key) => list.reduce((acc, x) => { const k = key(x); acc[k] = (acc[k] || 0) + 1; return acc; }, {});
 
 function parseArgs(argv) {
   const a = { cmd: argv[0], repeats: 3, jobs: 4 };
   for (let i = 1; i < argv.length; i++) {
     const k = argv[i];
-    const val = () => { if (i + 1 >= argv.length) throw new Error(`${k} bir değer ister`); return argv[++i]; };
+    const val = () => { if (i + 1 >= argv.length) throw new MineError('bir seçeneğin değeri eksik'); return argv[++i]; };
     if (k === '--repo') a.repo = val();
     else if (k === '--out') a.out = val();
     else if (k === '--deps') a.deps = val();
-    else if (k === '--skip-head') a.skipHead = new RegExp(val());
+    else if (k === '--skip-head') { try { a.skipHead = new RegExp(val()); } catch (e) { if (e instanceof MineError) throw e; throw new MineError('--skip-head geçerli bir düzenli ifade değil'); } }
     else if (k === '--repeats') a.repeats = Number(val());
     else if (k === '--jobs') a.jobs = Number(val());
     else if (k === '--only') a.only = new Set(val().split(',').map(Number));
-    else throw new Error(`bilinmeyen seçenek: ${k}`);
+    else throw new MineError('bilinmeyen seçenek');
   }
-  if (a.cmd !== 'mine' && a.cmd !== 'validate') throw new Error('komut: mine ya da validate');
-  if (!a.repo || !a.out) throw new Error('--repo ve --out gerekir');
-  if (!Number.isInteger(a.repeats) || a.repeats < 1 || a.repeats > 5) throw new Error('--repeats 1-5 arasında bir tam sayı olmalı');
-  if (!Number.isInteger(a.jobs) || a.jobs < 1 || a.jobs > 8) throw new Error('--jobs 1-8 arasında bir tam sayı olmalı');
-  if (a.only && [...a.only].some(n => !Number.isInteger(n) || n < 1)) throw new Error('--only: virgülle ayrılmış PR numaraları');
-  if (a.cmd === 'validate' && !a.deps) throw new Error('validate için --deps (node_modules klasörü) gerekir');
-  if (a.cmd === 'mine' && a.deps) throw new Error('--deps yalnızca validate ile kullanılır');
+  if (a.cmd !== 'mine' && a.cmd !== 'validate') throw new MineError('komut: mine ya da validate');
+  if (!a.repo || !a.out) throw new MineError('--repo ve --out gerekir');
+  if (!Number.isInteger(a.repeats) || a.repeats < 1 || a.repeats > 5) throw new MineError('--repeats 1-5 arasında bir tam sayı olmalı');
+  if (!Number.isInteger(a.jobs) || a.jobs < 1 || a.jobs > 8) throw new MineError('--jobs 1-8 arasında bir tam sayı olmalı');
+  if (a.only && [...a.only].some(n => !Number.isInteger(n) || n < 1)) throw new MineError('--only: virgülle ayrılmış PR numaraları');
+  if (a.cmd === 'validate' && !a.deps) throw new MineError('validate için --deps (node_modules klasörü) gerekir');
+  if (a.cmd === 'mine' && a.deps) throw new MineError('--deps yalnızca validate ile kullanılır');
   return a;
 }
 
@@ -273,23 +377,24 @@ async function main(argv, { home = os.homedir(), log = console.log } = {}) {
   const a = parseArgs(argv);
   const repo = fs.realpathSync.native(a.repo);
   const out = privateOut(a.out, home);
-  const file = path.join(out, 'candidates.json');
   if (a.cmd === 'mine') {
     const list = mine(repo, { skipHead: a.skipHead || null });
-    fs.writeFileSync(file, JSON.stringify(list, null, 1), { mode: 0o600 });
+    writeOut(out, 'candidates.json', JSON.stringify(list, null, 1));
     const cands = list.filter(isCandidate);
     log(`PR: ${list.length} | kod + test: ${cands.length} | yalnız kod: ${list.filter(c => c.code.files && !c.tests.length).length} | kod yok: ${list.filter(c => !c.code.files).length}`);
     log(`boyut (kod + test): ${JSON.stringify(countBy(cands, sizeOf))} | bağımlılık değiştiren: ${cands.filter(c => c.depsChanged).length}`);
     return 0;
   }
   const deps = fs.realpathSync.native(a.deps);
-  if (!fs.statSync(path.join(deps, 'jest', 'bin', 'jest.js')).isFile()) throw new Error('--deps altında jest/bin/jest.js yok');
-  const list = JSON.parse(fs.readFileSync(file, 'utf8'));
+  let jest = null;
+  try { jest = fs.statSync(path.join(deps, 'jest', 'bin', 'jest.js')); } catch {}
+  if (!jest || !jest.isFile()) throw new MineError('--deps altında jest/bin/jest.js yok');
+  const list = readOut(out, 'candidates.json');
   const work = fs.mkdtempSync(path.join(out, 'work-'));
   let results;
   try { results = await validate(repo, list, { deps, work, repeats: a.repeats, jobs: a.jobs, only: a.only || null }); }
   finally { fs.rmSync(work, { recursive: true, force: true }); }
-  fs.writeFileSync(path.join(out, 'validation.json'), JSON.stringify(results, null, 1), { mode: 0o600 });
+  writeOut(out, 'validation.json', JSON.stringify(results, null, 1));
   const valid = results.filter(r => r.verdict === 'valid');
   log(`aday: ${results.length} | ${JSON.stringify(countBy(results, r => r.verdict))}`);
   log(`geçerli: ${valid.length} | boyut: ${JSON.stringify(countBy(valid, r => r.size))} | tek testle karar: ${valid.filter(r => r.failToPass === 1).length} | önceki ağaçta yüklenemeyen test dosyası olan: ${valid.filter(r => r.loadFailuresBefore > 0).length}`);
@@ -298,7 +403,7 @@ async function main(argv, { home = os.homedir(), log = console.log } = {}) {
 }
 
 if (require.main === module) {
-  main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${e.message}`); process.exitCode = 2; });
+  main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${publicMessage(e)}`); process.exitCode = 2; });
 }
 
-module.exports = { classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
+module.exports = { MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };

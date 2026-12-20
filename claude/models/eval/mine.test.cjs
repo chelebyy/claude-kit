@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const mineModule = require('./mine.cjs');
-const { classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
+const { MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
 const { PRIVATE_AUTHOR_DIR } = require('./run.cjs');
 
 const has = cmd => { const r = spawnSync(cmd, ['--version'], { windowsHide: true }); return !r.error && r.status === 0; };
@@ -102,23 +102,43 @@ test('boyut: dosya ve satır sayısına göre', () => {
   assert.strictEqual(sizeOf(c(16, 10, 0)), 'xlarge');
 });
 
+const K = (file, name, n) => JSON.stringify([file, name, n]);
+const P = n => ({ fullName: n, status: 'passed' }), F = n => ({ fullName: n, status: 'failed' }), S = n => ({ fullName: n, status: 'pending' });
+// Tek dosyalı bir çalıştırma: after/before = test sonuçları listesi ya da { status, list, exitCode }.
+const side = (x, exitCode) => {
+  const o = Array.isArray(x) ? { status: x.some(a => a.status === 'failed') ? 'failed' : 'passed', list: x } : x;
+  return { status: 'ok', exitCode: o.exitCode !== undefined ? o.exitCode : exitCode, ...parseJest({ testResults: [{ name: 'a.test.js', status: o.status, assertionResults: o.list }] }, '.') };
+};
+const run = (after, before) => ({ after: side(after, 0), before: side(before, 1) });
+
 test('Jest çıktısı: aynı adlı testler ayrılır, yüklenemeyen dosya tek bir başarısız girdidir', () => {
   const cwd = path.resolve('x');
   const r = parseJest({ testResults: [
-    { name: path.join(cwd, 'a.test.js'), status: 'failed', assertionResults: [{ fullName: 't', status: 'passed' }, { fullName: 't', status: 'failed' }, { fullName: 'u', status: 'pending' }] },
+    { name: path.join(cwd, 'a.test.js'), status: 'failed', assertionResults: [P('t'), F('t'), S('u')] },
     { name: path.join(cwd, 'b.test.js'), status: 'failed', assertionResults: [] },
   ] }, cwd);
-  assert.deepStrictEqual([...r.per], [['a.test.js::t', 'passed'], ['a.test.js::t#2', 'failed'], ['a.test.js::u', 'pending'], ['b.test.js::<suite>', 'failed']]);
+  assert.deepStrictEqual([...r.per], [[K('a.test.js', 't', 1), 'passed'], [K('a.test.js', 't', 2), 'failed'], [K('a.test.js', 'u', 1), 'pending'], [K('b.test.js', '<suite>', 0), 'failed']]);
   assert.strictEqual(r.passed, 1);
   assert.strictEqual(r.failed, 2);
+  assert.strictEqual(r.notRun, 1);
   assert.strictEqual(r.loadFailures, 1);
 });
 
+test('Jest çıktısı: adı başka bir testin sıra numaralı adına benzeyen test onun sonucunu örtmez', () => {
+  const r = parseJest({ testResults: [{ name: 'a.test.js', status: 'failed', assertionResults: [P('t'), F('t'), P('t#2'), P('t::2')] }] }, '.');
+  assert.strictEqual(r.per.size, 4);
+  assert.strictEqual(r.failed, 1);
+  assert.strictEqual(verdictOf([run([P('t'), F('t'), P('t#2')], [F('t'), F('t'), F('t#2')])]).verdict, 'after-fails');
+});
+
+test('Jest çıktısı: testleri geçtiği halde kendisi kalan dosya (ör. afterAll hatası) başarısızdır', () => {
+  const r = parseJest({ testResults: [{ name: 'a.test.js', status: 'failed', assertionResults: [P('t')] }] }, '.');
+  assert.strictEqual(r.failed, 1);
+  assert.strictEqual(verdictOf([run({ status: 'failed', list: [P('t')] }, [F('t')])]).verdict, 'after-fails');
+});
+
 test('karar: tekrarlar arasında değişen sonuç kararsızdır; PR ağacında kalan test adayı düşürür', () => {
-  const run = (after, before) => ({ after: { status: 'ok', ...parseJest({ testResults: [{ name: 'a', status: 'x', assertionResults: after }] }, '.') },
-    before: { status: 'ok', ...parseJest({ testResults: [{ name: 'a', status: 'x', assertionResults: before }] }, '.') } });
-  const P = n => ({ fullName: n, status: 'passed' }), F = n => ({ fullName: n, status: 'failed' });
-  assert.deepStrictEqual(verdictOf([run([P('t'), P('u')], [F('t'), P('u')])]), { verdict: 'valid', failToPass: 1, passToPass: 1, loadFailuresBefore: 0 });
+  assert.deepStrictEqual(verdictOf([run([P('t'), P('u')], [F('t'), P('u')])]), { verdict: 'valid', failToPass: 1, passToPass: 1, loadFailuresBefore: 0, notRunAfter: 0 });
   assert.strictEqual(verdictOf([run([P('t')], [P('t')])]).verdict, 'tests-pass-before');
   assert.strictEqual(verdictOf([run([F('t')], [F('t')])]).verdict, 'after-fails');
   assert.strictEqual(verdictOf([run([P('t')], [F('t')]), run([F('t')], [F('t')])]).verdict, 'flaky');
@@ -128,11 +148,29 @@ test('karar: tekrarlar arasında değişen sonuç kararsızdır; PR ağacında k
   assert.strictEqual(verdictOf([run([], [])]).verdict, 'after-fails');
 });
 
+test('karar: önceki ağaçta atlanan test kalmış sayılmaz; yüklenemeyen dosyanın testleri kalmış sayılır', () => {
+  assert.strictEqual(verdictOf([run([P('t')], [S('t')])]).verdict, 'tests-pass-before');
+  // Önceki ağaçta bir tekrarda kalan, ötekinde atlanan test: kalanların kümesi değişti.
+  assert.strictEqual(verdictOf([run([P('t')], [F('t')]), run([P('t')], [S('t')])]).verdict, 'flaky');
+  // Önceki ağaçta hiç bildirilmeyen test, dosya da yüklendiyse kalmış sayılmaz.
+  assert.strictEqual(verdictOf([run([P('t'), P('new')], [P('t')])]).verdict, 'tests-pass-before');
+  const loadFail = verdictOf([run([P('t'), P('u')], { status: 'failed', list: [] })]);
+  assert.deepStrictEqual(loadFail, { verdict: 'valid', failToPass: 2, passToPass: 0, loadFailuresBefore: 1, notRunAfter: 0 });
+  // PR ağacında atlanan test adayı düşürmez ama sayılır.
+  assert.strictEqual(verdictOf([run([P('t'), S('u')], [F('t'), S('u')])]).notRunAfter, 1);
+});
+
+test('karar: PR ağacında çıkış kodu 0 değilse ya da süre dolduysa aday geçerli olmaz', () => {
+  assert.strictEqual(verdictOf([run({ status: 'passed', list: [P('t')], exitCode: 1 }, [F('t')])]).verdict, 'after-fails');
+  assert.strictEqual(verdictOf([{ after: { status: 'timeout' }, before: side([F('t')], 1) }]).verdict, 'timeout');
+  assert.strictEqual(verdictOf([run([P('t')], [F('t')]), { after: side([P('t')], 0), before: { status: 'timeout' } }]).verdict, 'timeout');
+});
+
 test('seçenekler: bilinmeyen seçenek, eksik değer ve sınır dışı sayılar reddedilir', () => {
   assert.throws(() => parseArgs(['mine', '--repo', 'r']), /--repo ve --out/);
   assert.throws(() => parseArgs(['run', '--repo', 'r', '--out', 'o']), /komut/);
-  assert.throws(() => parseArgs(['mine', '--repo', 'r', '--out', 'o', '--x']), /bilinmeyen/);
-  assert.throws(() => parseArgs(['mine', '--repo', 'r', '--out']), /değer ister/);
+  assert.throws(() => parseArgs(['mine', '--repo', 'r', '--out', 'o', '--x']), /bilinmeyen seçenek$/);
+  assert.throws(() => parseArgs(['mine', '--repo', 'r', '--out']), /değeri eksik/);
   assert.throws(() => parseArgs(['validate', '--repo', 'r', '--out', 'o']), /--deps/);
   assert.throws(() => parseArgs(['mine', '--repo', 'r', '--out', 'o', '--deps', 'd']), /yalnızca validate/);
   assert.throws(() => parseArgs(['validate', '--repo', 'r', '--out', 'o', '--deps', 'd', '--repeats', '9']), /--repeats/);
@@ -179,6 +217,30 @@ test('test tarafı dosyaları: önceki ağaca taşınır, PR\'ın sildiği silin
   assert.strictEqual(fs.existsSync(path.join(before, 'd', 'gone.test.js')), false);
   if (linked) assert.strictEqual(fs.existsSync(path.join(before, 'd', 'link.test.js')), false);
   assert.strictEqual(fs.readFileSync(path.join(base, 'secret'), 'utf8'), 'secret');
+});
+
+test('test tarafı dosyaları: önceki ağaçta klasör yerine duran bağlantı izlenmez, ağacın dışına yazılmaz', () => {
+  const base = tmp('mine-ovl-');
+  const after = path.join(base, 'after'), before = path.join(base, 'before'), outside = path.join(base, 'outside');
+  fs.mkdirSync(path.join(after, 'tests', 'deep'), { recursive: true });
+  fs.mkdirSync(before);
+  fs.mkdirSync(path.join(outside, 'deep'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'a.test.js'), 'keep');
+  fs.writeFileSync(path.join(outside, 'deep', 'b.test.js'), 'keep');
+  fs.writeFileSync(path.join(after, 'tests', 'a.test.js'), 'new');
+  fs.writeFileSync(path.join(after, 'tests', 'deep', 'b.test.js'), 'new');
+  try { fs.symlinkSync(outside, path.join(before, 'tests'), process.platform === 'win32' ? 'junction' : 'dir'); } catch { return; }
+  const present = overlayTestSide(after, before, ['tests/a.test.js', 'tests/deep/b.test.js', 'tests/gone.test.js']);
+  assert.deepStrictEqual(present, ['tests/a.test.js', 'tests/deep/b.test.js']);
+  assert.strictEqual(fs.readFileSync(path.join(outside, 'a.test.js'), 'utf8'), 'keep');
+  assert.strictEqual(fs.readFileSync(path.join(outside, 'deep', 'b.test.js'), 'utf8'), 'keep');
+  assert.strictEqual(fs.lstatSync(path.join(before, 'tests')).isSymbolicLink(), false);
+  assert.strictEqual(fs.readFileSync(path.join(before, 'tests', 'deep', 'b.test.js'), 'utf8'), 'new');
+  // Üst klasör yerinde bir dosya varsa da klasöre çevrilir.
+  fs.writeFileSync(path.join(before, 'plain'), 'file');
+  fs.mkdirSync(path.join(after, 'plain'));
+  fs.writeFileSync(path.join(after, 'plain', 'c.test.js'), 'new');
+  assert.deepStrictEqual(overlayTestSide(after, before, ['plain/c.test.js']), ['plain/c.test.js']);
 });
 
 test('geçmişten adaylar ve doğrulama (gerçek git, sahte jest)', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
@@ -231,6 +293,7 @@ test('geçmişten adaylar ve doğrulama (gerçek git, sahte jest)', { skip: !TOO
   assert.strictEqual(by[8].verdict, 'flaky');
   assert.strictEqual(by[9].verdict, 'valid');
   assert.strictEqual(by[9].loadFailuresBefore, 1);
+  assert.strictEqual(by[1].notRunAfter, 0);
   assert.ok(Number.isInteger(by[1].seconds));
   assert.deepStrictEqual(fs.readdirSync(work), [], 'açılan ağaçlar silinmeli');
   // Depoya hiçbir şey yazılmadı.
@@ -238,6 +301,19 @@ test('geçmişten adaylar ve doğrulama (gerçek git, sahte jest)', { skip: !TOO
   assert.strictEqual(st.stdout, '');
   const wt = spawnSync('git', ['-C', repo, 'worktree', 'list'], { encoding: 'utf8' });
   assert.strictEqual(wt.stdout.trim().split('\n').length, 1);
+});
+
+test('süre: raporu yazıp bitmeyen çalıştırıcı geçerli sayılmaz', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
+  const { repo, pr } = makeRepo();
+  pr(1, 'o/fix', { 'src/lib.js': 'exports.value = () => 1;\nexports.add = (a, b) => a + b;\nexports.mul = (a, b) => a * b;\n',
+    'src/mul.test.js': "const l = require('./lib.js');\ntest('mul', () => { if (l.mul(2, 3) !== 6) throw new Error('x'); });\n" });
+  const deps = fakeDeps();
+  const bin = path.join(deps, 'jest', 'bin', 'jest.js');
+  fs.writeFileSync(bin, fs.readFileSync(bin, 'utf8').replace('process.exit(failed || suitesFailed ? 1 : 0);', 'setInterval(() => {}, 1000);'));
+  const work = tmp('mine-work-');
+  const results = await validate(repo, mine(repo), { deps, work, repeats: 1, jobs: 1, timeoutMs: 1500 });
+  assert.strictEqual(results[0].verdict, 'timeout');
+  assert.deepStrictEqual(fs.readdirSync(work), []);
 });
 
 test('komut satırı: dosyalar özel köke yazılır, ekrana dal adı ya da dosya adı basılmaz', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
@@ -260,4 +336,125 @@ test('komut satırı: dosyalar özel köke yazılır, ekrana dal adı ya da dosy
   assert.deepStrictEqual(fs.readdirSync(out).sort(), ['candidates.json', 'validation.json']);
   await assert.rejects(main(['mine', '--repo', repo, '--out', path.join(home, 'outside')], { home, log }), /altında bir klasör/);
   await assert.rejects(main(['validate', '--repo', repo, '--out', out, '--deps', tmp('mine-nodeps-')], { home, log }));
+});
+
+const link = (target, at, type) => { try { fs.symlinkSync(target, at, type); return true; } catch { return false; } };
+
+test('çıktı dosyası: yerinde duran bağlantı izlenmez, gösterdiği dosya değişmez', () => {
+  const base = tmp('mine-wo-');
+  const out = path.join(base, 'out');
+  fs.mkdirSync(out);
+  const sentinel = path.join(base, 'sentinel');
+  fs.writeFileSync(sentinel, 'keep');
+  writeOut(out, 'plain.json', 'one');
+  writeOut(out, 'plain.json', 'two');
+  assert.strictEqual(fs.readFileSync(path.join(out, 'plain.json'), 'utf8'), 'two');
+  if (link(sentinel, path.join(out, 'candidates.json'))) {
+    writeOut(out, 'candidates.json', 'new');
+    assert.strictEqual(fs.readFileSync(sentinel, 'utf8'), 'keep');
+    assert.strictEqual(fs.lstatSync(path.join(out, 'candidates.json')).isSymbolicLink(), false);
+    assert.strictEqual(fs.readFileSync(path.join(out, 'candidates.json'), 'utf8'), 'new');
+  }
+  assert.deepStrictEqual(fs.readdirSync(out).filter(n => n.endsWith('.tmp')), []);
+});
+
+test('komut satırı: çıktı dosyaları bağlantıysa hedefleri değişmez; bağlantı olan candidates.json okunmaz', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
+  const { repo, pr } = makeRepo();
+  pr(1, 'o/fix', { 'src/lib.js': 'exports.value = () => 1;\nexports.add = (a, b) => a + b;\nexports.mul = (a, b) => a * b;\n',
+    'src/mul.test.js': "const l = require('./lib.js');\ntest('mul', () => { if (l.mul(2, 3) !== 6) throw new Error('x'); });\n" });
+  const home = tmp('mine-home-');
+  const out = path.join(home, PRIVATE_AUTHOR_DIR, 'set');
+  fs.mkdirSync(out, { recursive: true });
+  const s1 = path.join(home, 's1'), s2 = path.join(home, 's2');
+  fs.writeFileSync(s1, 'keep'); fs.writeFileSync(s2, 'keep');
+  if (!link(s1, path.join(out, 'candidates.json')) || !link(s2, path.join(out, 'validation.json'))) return;
+  const log = () => {};
+  await assert.rejects(main(['validate', '--repo', repo, '--out', out, '--deps', fakeDeps()], { home, log }), /normal bir dosya değil/);
+  await main(['mine', '--repo', repo, '--out', out], { home, log });
+  await main(['validate', '--repo', repo, '--out', out, '--deps', fakeDeps(), '--repeats', '1'], { home, log });
+  assert.strictEqual(fs.readFileSync(s1, 'utf8'), 'keep');
+  assert.strictEqual(fs.readFileSync(s2, 'utf8'), 'keep');
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(out, 'validation.json'), 'utf8'))[0].verdict, 'valid');
+});
+
+test('test tarafı dosyaları: node_modules altındaki yol ve bağlantının arkasındaki kaynak taşınmaz', () => {
+  const base = tmp('mine-ovn-');
+  const after = path.join(base, 'after'), before = path.join(base, 'before'), deps = path.join(base, 'deps'), ext = path.join(base, 'ext');
+  for (const d of [after, before, deps, ext, path.join(after, 'node_modules', '__mocks__')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(deps, 'victim.js'), 'keep');
+  fs.writeFileSync(path.join(after, 'node_modules', '__mocks__', 'x.js'), 'new');
+  fs.writeFileSync(path.join(after, 'node_modules', 'victim.js'), 'new');
+  fs.writeFileSync(path.join(ext, 'secret.test.js'), 'secret');
+  const linked = link(deps, path.join(before, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  const viaLink = link(ext, path.join(after, 'lnk'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepStrictEqual(overlayTestSide(after, before, ['node_modules/victim.js', 'node_modules/__mocks__/x.js', 'a/node_modules/b.test.js', 'lnk/secret.test.js']), []);
+  if (linked) {
+    assert.strictEqual(fs.readFileSync(path.join(deps, 'victim.js'), 'utf8'), 'keep');
+    assert.deepStrictEqual(fs.readdirSync(deps), ['victim.js']);
+  }
+  if (viaLink) assert.strictEqual(fs.existsSync(path.join(before, 'lnk', 'secret.test.js')), false);
+});
+
+test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık klasörüne hiçbir şey yazılmaz', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
+  const { repo, pr, g, write } = makeRepo();
+  const outside = tmp('mine-outside-');
+  fs.writeFileSync(path.join(outside, 'data.js'), 'keep');
+  // Önceki ağaçta __fixtures__ dışarıyı gösteren bir bağlantı; PR onu gerçek bir klasöre çevirir.
+  if (!link(outside, path.join(repo, '__fixtures__'), process.platform === 'win32' ? 'junction' : 'dir')) return;
+  g('add', '-A'); g('commit', '-q', '-m', 'link');
+  g('checkout', '-q', '-b', 'b1');
+  g('rm', '-q', '--cached', '__fixtures__'); fs.rmSync(path.join(repo, '__fixtures__'), { recursive: true, force: true });
+  write('__fixtures__/data.js', 'exports.v = 2;\n');
+  write('src/lib.js', 'exports.value = () => 2;\nexports.add = (a, b) => a + b;\n');
+  write('src/v.test.js', "const l = require('./lib.js'), d = require('../__fixtures__/data.js');\ntest('v', () => { if (l.value() !== d.v) throw new Error('x'); });\n");
+  g('add', '-A'); g('commit', '-q', '-m', 'work'); g('checkout', '-q', 'main');
+  g('merge', '-q', '--no-ff', 'b1', '-m', 'Merge pull request #1 from o/b1');
+  const deps = fakeDeps();
+  const before = fs.readdirSync(deps);
+  const results = await validate(repo, mine(repo), { deps, work: tmp('mine-work-'), repeats: 1, jobs: 1 });
+  assert.strictEqual(fs.readFileSync(path.join(outside, 'data.js'), 'utf8'), 'keep');
+  assert.deepStrictEqual(fs.readdirSync(outside), ['data.js']);
+  assert.deepStrictEqual(fs.readdirSync(deps), before);
+  assert.strictEqual(results[0].verdict, 'valid');
+});
+
+test('candidates.json: biçimi bozuk girdi hiçbir klasör oluşturulmadan reddedilir', async () => {
+  const ok = { pr: 7, sha: 'a'.repeat(40), parent: 'b'.repeat(40), date: '2026-01-02', code: { files: 1, added: 2, deleted: 0 }, tests: ['a.test.js'], support: [], depsChanged: false };
+  assert.deepStrictEqual(checkCandidates([{ ...ok, extra: 'dropped' }]), [ok]);
+  const bads = [{ pr: '/../../../x' }, { pr: '7\n\u001b[31m' }, { pr: 1.5 }, { pr: -1 }, { pr: { a: 1 } }, { sha: '--output=x' }, { parent: 'HEAD' }, { date: 'x\ny' },
+    { code: { files: -1, added: 0, deleted: 0 } }, { code: null }, { tests: ['../x.test.js'] }, { tests: 'a.test.js' }, { support: [1] }, { depsChanged: 'no' }];
+  for (const b of bads) assert.throws(() => checkCandidates([{ ...ok, ...b }]), MineError, JSON.stringify(b));
+  assert.throws(() => checkCandidates({}), MineError);
+  assert.throws(() => checkCandidates([null]), MineError);
+  // Uçtan uca: bozuk dosya özel kökün dışında ya da içinde iz bırakmaz, içeriği ekrana gitmez.
+  const home = tmp('mine-home-');
+  const out = path.join(home, PRIVATE_AUTHOR_DIR, 'set');
+  fs.mkdirSync(out, { recursive: true });
+  fs.mkdirSync(path.join(home, 'victim'));
+  fs.writeFileSync(path.join(out, 'candidates.json'), JSON.stringify([{ ...ok, pr: '/../../../victim/x' }]));
+  const lines = [];
+  const err = await main(['validate', '--repo', home, '--out', out, '--deps', fakeDeps()], { home, log: s => lines.push(s) }).then(() => null, e => e);
+  assert.ok(err instanceof MineError);
+  assert.deepStrictEqual(fs.readdirSync(path.join(home, 'victim')), []);
+  assert.deepStrictEqual(fs.readdirSync(out), ['candidates.json']);
+  assert.deepStrictEqual(lines, []);
+});
+
+test('hata iletileri: yol, girdi ya da dosya içeriği ekrana gitmez', async () => {
+  const home = tmp('mine-home-');
+  fs.mkdirSync(path.join(home, PRIVATE_AUTHOR_DIR));
+  const out = path.join(home, PRIVATE_AUTHOR_DIR, 'set');
+  const shown = async argv => publicMessage(await main(argv, { home, log: () => {} }).then(() => new Error('hata bekleniyordu'), e => e));
+  const secret = 'private-project-name';
+  assert.strictEqual(await shown(['mine', '--repo', path.join(home, secret), '--out', out]), 'beklenmeyen hata (ENOENT)');
+  for (const argv of [['mine', '--repo', home, '--out', out, `--${secret}`], ['mine', '--repo', home, '--out', out, '--skip-head', `(${secret}`],
+    ['validate', '--repo', home, '--out', out, '--deps', path.join(home, secret)]]) {
+    assert.doesNotMatch(await shown(argv), new RegExp(secret));
+  }
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, 'candidates.json'), `${secret}\u001b[31m{`);
+  const msg = await shown(['validate', '--repo', home, '--out', out, '--deps', fakeDeps()]);
+  assert.strictEqual(msg, 'candidates.json okunamadı');
+  assert.strictEqual(publicMessage(new Error(`x ${secret}`)), 'beklenmeyen hata (ayrıntı gösterilmez)');
+  assert.strictEqual(publicMessage(Object.assign(new Error('x'), { code: `E\n${secret}` })), 'beklenmeyen hata (ayrıntı gösterilmez)');
 });
