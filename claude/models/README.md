@@ -121,7 +121,7 @@ Bilinen sınırlar:
 
 ## Kapsam dışı aileler
 
-Gemini modelleri (Google) değerlendirilmez ve `registry.json`'a girmez. Tek rolleri, kullanıcı kararıyla (2026-12-01; 2026-11-29 yasağının yerine geçer) değerlendirme kapısının kilitli görevlerini yazmaktır (görev yazarı: Gemini Neona, efor `xhigh`). Görev yazarı değerlendirilen iki aileden (Claude, Codex) olmadığı için kilitli içerik onların oturumlarına girmez; yazarın işini `validate-tasks`, mutantlar ve puanlayıcı doğrulaması denetler. Gemini Antigravity (`agy`) ile yalnızca başsız CLI (`-p`) ya da ACP üzerinden, harness ve ikili dosya değiştirilmeden, dahili API ve hesap havuzu olmadan çalıştırılır. `model-guard` `agy` çağrılarını engellemez ve Gemini modelini denetlemez; rol sınırı kuraldadır. Çalıştırıcıya Gemini sürücüsü eklenmez (Gemini aday değildir).
+Gemini modelleri (Google) değerlendirilmez ve `registry.json`'a girmez. Tek rolleri, kullanıcı kararıyla (2026-12-01; 2026-11-29 yasağının yerine geçer) değerlendirme kapısının kilitli görevlerini yazmaktır (görev yazarı: Gemini Neona, efor `xhigh`). Görev yazarı değerlendirilen iki aileden (Claude, Codex) olmadığı için kilitli içerik onların oturumlarına girmez; yazarın işini `validate-tasks`, mutantlar ve puanlayıcı doğrulaması denetler. Gemini Antigravity (`agy`) ile yalnızca başsız CLI (`-p`) ya da ACP üzerinden, harness ve ikili dosya değiştirilmeden, dahili API ve hesap havuzu olmadan çalıştırılır. `model-guard` Bash ve PowerShell'de `agy` geçen komutları, tek başına bilgi komutları dışında engeller; başlatıcının kendi çalıştırdığı `agy`'yi ve Gemini modelini denetlemez, orada rol sınırı kuraldadır. Çalıştırıcıya Gemini sürücüsü eklenmez (Gemini aday değildir).
 
 ## Durumlar
 
