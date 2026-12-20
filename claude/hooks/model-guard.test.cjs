@@ -851,7 +851,15 @@ test('son ekli aynı model yazımları da bir kez denetlenir (zaman aşımı yok
   const tHalf = best(half);
   const tFull = best(full);
   assert.ok(tFull < 3 * tHalf + 100, `girdi iki katına çıkınca süre ${tHalf.toFixed(0)} ms'den ${tFull.toFixed(0)} ms'ye çıktı (doğrusal değil)`);
-  assert.ok(tFull < 5000, `tam girdi ${tFull.toFixed(0)} ms sürdü; hook zaman aşımı 5 sn`);
+  // Zaman aşımı sınırı gerçek koşulda ölçülür: hook yeni bir Node süreci olarak, girdiyi stdin'den ve kaydı
+  // dosyadan okuyarak çalışır (ısınmış süreçteki en kısa ölçüm bunu gizlerdi). Tek soğuk koşu, hook'un kayıtlı
+  // zaman aşımının (5 sn) altında bitmeli ve çağrıyı engellemelidir.
+  const t0 = process.hrtime.bigint();
+  const p = spawnSync(process.execPath, [path.join(__dirname, 'model-guard.cjs'), '--registry', REGISTRY_FILE], { input: JSON.stringify(bash(full)), encoding: 'utf8' });
+  const cold = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.strictEqual(p.status, 0, p.stderr);
+  assert.strictEqual(JSON.parse(p.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  assert.ok(cold < 5000, `hook soğuk süreçte ${cold.toFixed(0)} ms sürdü; kayıtlı zaman aşımı 5 sn`);
 });
 
 test('codex-rescue: son ekli tekrar modeller ve eforlar zaman aşımına sokmaz', () => {
@@ -1602,8 +1610,16 @@ test('süreç: hesabın ev klasörü bulunamazsa model çağrısı reddedilir (f
 // denemek için: MODEL_GUARD_SEED=<sayı> MODEL_GUARD_RUNS=<tur> node --test claude/hooks/model-guard.test.cjs
 // Bu testlerde tur başına süre sınırı yoktur (CI koşucuları arasında on kat hız farkı var).
 // ---------------------------------------------------------------------------------------------------
-const PROP_SEED = Number(process.env.MODEL_GUARD_SEED) || 20261220;
-const PROP_RUNS = Number(process.env.MODEL_GUARD_RUNS) || 400;
+// Ortam değişkeni verilmişse sınırlı bir pozitif tam sayı olmalıdır: -1 döngüleri hiç çalıştırmadan testi yeşil
+// gösterir, Infinity koşucuyu kilitlerdi. Geçersiz değer dosya yüklenirken hata verir.
+function envInt(name, fallback, max) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^[0-9]{1,9}$/.test(raw) || Number(raw) < 1 || Number(raw) > max) throw new Error(`${name} 1 ile ${max} arasında bir tam sayı olmalı: ${JSON.stringify(raw)}`);
+  return Number(raw);
+}
+const PROP_SEED = envInt('MODEL_GUARD_SEED', 20261220, 999999999);
+const PROP_RUNS = envInt('MODEL_GUARD_RUNS', 400, 100000);
 function rng(seed) {
   let a = seed >>> 0;
   return () => {
