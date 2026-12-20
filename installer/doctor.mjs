@@ -83,9 +83,10 @@ export function doctor({ home, kitRoot, run = runCommand, env = process.env, man
       // eşleşirse aynı dizin sayılır; göreli, sürücüye ya da köke göreli değer başka bir klasörden başlatılan
       // Claude'da başka yere çözülür.
       const cfg = env.CLAUDE_CONFIG_DIR;
-      const qualified = cfg && (process.platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(cfg) : cfg.startsWith('/'));
-      const otherDir = cfg && !(qualified && path.resolve(cfg) === path.resolve(home, '.claude'));
-      if (otherDir) add('cred-deny', 'warn', `CLAUDE_CONFIG_DIR=${env.CLAUDE_CONFIG_DIR} ayarlı: Claude Code ayarı oradan okur, ~/.claude/settings.json'daki kimlik dosyası deny kuralları bu oturumlarda etkin değil`);
+      const present = cfg !== undefined && cfg !== null;
+      const qualified = present && typeof cfg === 'string' && cfg !== '' && (process.platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(cfg) : cfg.startsWith('/'));
+      const otherDir = present && !(qualified && path.resolve(cfg) === path.resolve(home, '.claude'));
+      if (otherDir) add('cred-deny', 'warn', `CLAUDE_CONFIG_DIR=${JSON.stringify(cfg)} ayarlı: Claude Code ayarı oradan okur, ~/.claude/settings.json'daki kimlik dosyası deny kuralları bu oturumlarda etkin değil`);
       else add('cred-deny', missing.length ? 'warn' : 'ok', missing.length
         ? `kimlik dosyası deny kuralları eksik (${missing.join(', ')}); Claude bu dosyaları okuyabilir, kurulumu yeniden çalıştır`
         : `${CREDENTIAL_DENY.length} kimlik dosyası deny kuralı kayıtlı`);

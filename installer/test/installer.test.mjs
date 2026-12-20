@@ -183,6 +183,12 @@ test('kurulum ve doctor: kimlik dosyası deny kuralları yazılır, ikinci plan 
   assert.ok(!path.isAbsolute(rel) && path.resolve(rel) === path.join(home, '.claude'), 'ön koşul: göreli yol şu an ~/.claude\'a çözülüyor');
   const relative = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: rel } }).find(c => c.id === 'cred-deny');
   assert.equal(relative.status, 'warn');
+  // Boş dizgi de "ayarlı" bir değerdir ve tam nitelikli bir yol değildir: "ok" denmez.
+  const empty = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: '' } }).find(c => c.id === 'cred-deny');
+  assert.equal(empty.status, 'warn');
+  // Değişken hiç yoksa sonuç değişmez.
+  const envNone = { ...process.env }; delete envNone.CLAUDE_CONFIG_DIR;
+  assert.equal(doctor({ home, kitRoot, run, env: envNone }).find(c => c.id === 'cred-deny').status, 'ok');
   s.permissions.deny = 'bozuk';
   writeJson(file, s);
   assert.equal(check().status, 'warn', 'dizi olmayan deny doctor\'ı çökertmez');
