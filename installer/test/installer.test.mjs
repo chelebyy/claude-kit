@@ -179,10 +179,26 @@ test('kurulum ve doctor: kimlik dosyası deny kuralları yazılır, ikinci plan 
   assert.equal(sameDir.status, 'ok');
   // Göreli değer doctor'ın çalışma klasöründe ~/.claude'a çözülse bile başka bir klasörden başlatılan Claude
   // için başka yere çözülür: "ok" denmez.
+  // Windows'ta geçici klasör başka bir sürücüdeyse (CI: çalışma klasörü D:, geçici klasör C:) göreli yol
+  // kurulamaz ve path.relative mutlak yol döner; o durumda bu adım atlanır, aşağıdaki Windows biçimleri sınanır.
   const rel = path.relative(process.cwd(), path.join(home, '.claude'));
-  assert.ok(!path.isAbsolute(rel) && path.resolve(rel) === path.join(home, '.claude'), 'ön koşul: göreli yol şu an ~/.claude\'a çözülüyor');
-  const relative = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: rel } }).find(c => c.id === 'cred-deny');
-  assert.equal(relative.status, 'warn');
+  if (!path.isAbsolute(rel)) {
+    assert.equal(path.resolve(rel), path.join(home, '.claude'), 'ön koşul: göreli yol şu an ~/.claude\'a çözülüyor');
+    const relative = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: rel } }).find(c => c.id === 'cred-deny');
+    assert.equal(relative.status, 'warn');
+  }
+  if (process.platform === 'win32') {
+    // Köke göreli (\Users\...) ve sürücüye göreli (C:Users\...) değerler geçerli sürücüye ya da o sürücünün
+    // çalışma klasörüne göre çözülür: tam nitelikli sayılmaz.
+    const abs = path.join(home, '.claude');
+    for (const v of [abs.slice(2), abs.slice(0, 2) + abs.slice(3)]) {
+      const c = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: v } }).find(x => x.id === 'cred-deny');
+      assert.equal(c.status, 'warn', v);
+    }
+    // Ters bölü yerine düz bölüyle yazılmış tam nitelikli yol aynı dizindir.
+    const fwd = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: abs.replace(/\\/g, '/') } }).find(x => x.id === 'cred-deny');
+    assert.equal(fwd.status, 'ok');
+  }
   // Boş dizgi de "ayarlı" bir değerdir ve tam nitelikli bir yol değildir: "ok" denmez.
   const empty = doctor({ home, kitRoot, run, env: { ...process.env, CLAUDE_CONFIG_DIR: '' } }).find(c => c.id === 'cred-deny');
   assert.equal(empty.status, 'warn');
