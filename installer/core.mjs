@@ -22,6 +22,8 @@ export const FILES = [
   { src: 'claude/hooks/model-watch.cjs', dest: '.claude/hooks/model-watch.cjs' },
   { src: 'claude/hooks/model-guard.cjs', dest: '.claude/hooks/model-guard.cjs' },
   { src: 'claude/models/registry.json', dest: '.claude/models/registry.json' },
+  { src: 'claude/models/eval/author.cjs', dest: '.claude/models/eval/author.cjs' },
+  { src: 'claude/models/eval/neon-review.cjs', dest: '.claude/models/eval/neon-review.cjs' },
   { src: 'claude/agents', dest: '.claude/agents', dir: true },
   { src: 'claude/skills/local-code-review', dest: '.claude/skills/local-code-review', dir: true },
   { src: 'claude/skills/local-security-review', dest: '.claude/skills/local-security-review', dir: true },
