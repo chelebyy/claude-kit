@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { HOOKS, PLUGINS, SKILLS, MCP, MIN_NODE, MIN_CLAUDE, PROFILE_PATH, compareVersions, normalizeText, findHook, marketplaceMatches, LEGACY_SKILL_ALLOWS, inspectManaged, managedGuardCommands, hookPathProblem } from './core.mjs';
+import { HOOKS, PLUGINS, SKILLS, MCP, MIN_NODE, MIN_CLAUDE, PROFILE_PATH, compareVersions, normalizeText, findHook, marketplaceMatches, LEGACY_SKILL_ALLOWS, CREDENTIAL_DENY, inspectManaged, managedGuardCommands, hookPathProblem } from './core.mjs';
 import { inspectMachine, desiredFiles, readText, claudeVersion, runCommand, rulesInstallSkillsUnasked } from './system.mjs';
 
 function runHook(file, input, env = {}, nodeExe = process.execPath) {
@@ -74,6 +74,23 @@ export function doctor({ home, kitRoot, run = runCommand, env = process.env, man
     if (s.disableAllHooks === true) add('hooks-disabled', 'fail', 'disableAllHooks = true: model-guard dahil hiçbir hook çalışmıyor');
     const allow = Array.isArray(s.permissions && s.permissions.allow) ? s.permissions.allow : [];
     const legacy = allow.filter(x => LEGACY_SKILL_ALLOWS.includes(x));
+    if (a.credDeny) {
+      const deny = Array.isArray(s.permissions && s.permissions.deny) ? s.permissions.deny : [];
+      const missing = CREDENTIAL_DENY.filter(r => !deny.includes(r));
+      // CLAUDE_CONFIG_DIR başka bir dizini gösteriyorsa Claude Code kullanıcı ayarını oradan okur; buradaki
+      // kurallar o oturumlarda etkin değildir, bu yüzden "ok" denmez.
+      // Yalnızca çalışma klasöründen (Windows'ta geçerli sürücüden) bağımsız, tam nitelikli bir yol ~/.claude ile
+      // eşleşirse aynı dizin sayılır; göreli, sürücüye ya da köke göreli değer başka bir klasörden başlatılan
+      // Claude'da başka yere çözülür.
+      const cfg = env.CLAUDE_CONFIG_DIR;
+      const present = cfg !== undefined && cfg !== null;
+      const qualified = present && typeof cfg === 'string' && cfg !== '' && (process.platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(cfg) : cfg.startsWith('/'));
+      const otherDir = present && !(qualified && path.resolve(cfg) === path.resolve(home, '.claude'));
+      if (otherDir) add('cred-deny', 'warn', `CLAUDE_CONFIG_DIR=${JSON.stringify(cfg)} ayarlı: Claude Code ayarı oradan okur, ~/.claude/settings.json'daki kimlik dosyası deny kuralları bu oturumlarda etkin değil`);
+      else add('cred-deny', missing.length ? 'warn' : 'ok', missing.length
+        ? `kimlik dosyası deny kuralları eksik (${missing.join(', ')}); Claude bu dosyaları okuyabilir, kurulumu yeniden çalıştır`
+        : `${CREDENTIAL_DENY.length} kimlik dosyası deny kuralı kayıtlı`);
+    }
     if (legacy.length) add('skill-allow', 'warn', `onaysız skill kurulumu izinleri duruyor (${legacy.join(', ')}); projedeki sahte bir npx/skills programı onaysız çalışabilir, kurulumu yeniden çalıştır`);
   }
   // AGENTS.md, Codex seçilmemiş olsa da bakılır: eski kurulumdan kalan dosya Codex'te geçerlidir.

@@ -102,6 +102,11 @@ export const QUESTIONS = [
   { key: 'autoEnv', flag: 'auto-env', type: 'choice', choices: ['mine', 'keep'], text: 'Auto mod ortam tanımı (autoMode.environment) eklensin mi?',
     help: 'mine: kit sahibinin yığın tanımı (TypeScript, Python, PHP, Vercel, Supabase...) eklenir, yalnızca makinede tanım yoksa. keep: dokunulmaz.',
     ask: (a, c) => a.autoMode && !c.hasAutoEnv, skip: 'keep', def: () => 'mine' },
+  // `ask` koşulu bilerek yok: soru kuralların makinede olup olmadığına bağlı olsaydı ikinci kurulumda cevap
+  // kendiliğinden "hayır"a dönerdi ve doctor (kayıttaki cevabı okur) eksik kuralı bildirmezdi.
+  { key: 'credDeny', flag: 'cred-deny', type: 'bool', text: 'Claude kimlik bilgisi dosyalarını (SSH/GPG anahtarları, AWS, gh, Codex, Claude, npm, Docker, Firebase, Antigravity MCP ayarı) okuyamasın mı (permissions.deny)?',
+    help: 'Yalnızca Claude\'un okumasını keser; git, gh, codex kendi dosyalarını kullanmaya devam eder (sandbox açıksa sandbox içindeki komutlar da okuyamaz). Bu dosyalarda Claude\'a iş yaptıramazsın (ör. ~/.ssh/config düzenletmek). Var olan deny kuralların korunur; "hayır" hiçbir kuralı kaldırmaz.',
+    def: () => true, optional: true },
   { key: 'advisor', flag: 'advisor', type: 'bool', text: `Yerleşik danışman Fable olsun mu (advisorModel = ${ADVISOR_MODEL})?`, def: () => true },
   { key: 'teams', flag: 'teams', type: 'bool', text: 'Takım modu (agent teams) açılsın mı?', def: () => true },
   { key: 'language', flag: 'language', type: 'text', text: 'Claude yanıt dili (ör. Turkish, English; "keep" = dokunma)', def: () => 'Turkish' },
@@ -337,6 +342,29 @@ export const LEGACY_SKILL_ALLOWS = [
   'Bash(npx skills find *)',
 ];
 
+// Kimlik bilgisi dosyaları için `permissions.deny` kuralları (kurulum sorusu `credDeny`). Claude'un kendi
+// dosya araçlarını (Read, Grep, Glob, Edit, Write) ve Claude Code'un tanıdığı okuma komutlarını (`cat`,
+// `head`, `tail`, `sed`...) keser; deny kuralları sınıflandırıcıdan önce, her modda ve alt ajanlarda
+// uygulanır. Güvenlik sınırı değildir: dosyayı kendisi açan bir betik ya da kimlik bilgisini çıktısına
+// yazan bir komut kapsam dışıdır. `git`, `gh`, `codex` gibi programlar kendi dosyalarını okumaya devam
+// eder; sandbox açıksa Claude Code bu yolları sandbox ayarına da ekler ve sandbox içinde çalışan
+// komutlar da bu dosyaları okuyamaz. `~/` her işletim sisteminde ev dizinidir; Windows'ta bazı araçlar
+// kimlik bilgisini başka yerde tutar (ör. `gh`), bu liste onları kapsamaz.
+// Liste kullanıcı kararıdır: bir kural eklemek ya da çıkarmak kullanıcıya sorulur.
+export const CREDENTIAL_DENY = [
+  'Read(~/.ssh/**)',
+  'Read(~/.aws/**)',
+  'Read(~/.gnupg/**)',
+  'Read(~/.netrc)',
+  'Read(~/.npmrc)',
+  'Read(~/.docker/config.json)',
+  'Read(~/.config/gh/hosts.yml)',
+  'Read(~/.codex/auth.json)',
+  'Read(~/.claude/.credentials.json)',
+  'Read(~/.config/configstore/firebase-tools.json)',
+  'Read(~/.gemini/config/mcp_config.json)',
+];
+
 const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // settings.json birleştirmesi. Makinedeki anahtarlar korunur; yalnızca soruların ve kitin gerektirdiği
@@ -350,6 +378,10 @@ export function mergeSettings(current, a, ctx, prev) {
   }
   if (current && current.permissions && current.permissions.allow !== undefined && !Array.isArray(current.permissions.allow)) {
     throw new Error('settings.json: "permissions.allow" bir dizi değil; elle düzelt');
+  }
+  // `deny` de dizi olmalı: bozuk bir listeye kural eklemek var olan kuralları sessizce silerdi.
+  if (current && current.permissions && current.permissions.deny !== undefined && !Array.isArray(current.permissions.deny)) {
+    throw new Error('settings.json: "permissions.deny" bir dizi değil; elle düzelt');
   }
   if (current && current.hooks) {
     for (const [ev, groups] of Object.entries(current.hooks)) if (!Array.isArray(groups)) throw new Error(`settings.json: "hooks.${ev}" bir dizi değil; elle düzelt`);
@@ -369,6 +401,16 @@ export function mergeSettings(current, a, ctx, prev) {
     if (removed) notes.push(`onaysız skill kurulumu izni kaldırıldı: ${e} (projedeki sahte bir npx/skills programı onaysız çalışabilirdi)`);
   }
   s.permissions.allow = allow;
+  // Kimlik dosyası deny kuralları: yalnızca eksik olanlar, makinedeki kuralların sonuna eklenir. Kit kendi
+  // eklediği kuralı kullanıcınınkinden ayıramadığı için "hayır" cevabı hiçbir kuralı kaldırmaz.
+  if (a.credDeny) {
+    const deny = Array.isArray(s.permissions.deny) ? s.permissions.deny : [];
+    const missing = CREDENTIAL_DENY.filter(r => !deny.includes(r));
+    if (missing.length) {
+      s.permissions.deny = [...deny, ...missing];
+      notes.push(`permissions.deny: ${missing.length} kimlik dosyası kuralı eklendi (${missing.join(', ')})`);
+    }
+  }
   // Auto mod sorusunun "hayır" cevabı da açık bir karardır: makinede auto açıksa kapatılır.
   // disableAllHooks açıkken hiçbir hook (model-guard dahil) çalışmaz: auto mod o durumda açılmaz.
   const hooksOff = s.disableAllHooks === true;
