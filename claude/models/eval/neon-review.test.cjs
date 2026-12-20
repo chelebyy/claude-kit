@@ -25,22 +25,24 @@ function setup({ listed = true } = {}) {
   const home = path.join(root, 'home');
   const project = path.join(root, 'work', 'Proje');
   const tmpRoot = path.join(root, 'tmp');
-  const outDir = path.join(root, 'out');
+  const outDir = path.join(project, R.RECORD_DIR, 'deneme');
   for (const d of [path.join(home, '.claude', 'models'), path.join(project, 'src', 'deep'), tmpRoot, outDir]) fs.mkdirSync(d, { recursive: true });
-  fs.writeFileSync(path.join(home, '.claude', 'models', 'project-roles.json'), JSON.stringify({ [R.ROLE]: listed ? [project] : [] }));
+  const roles = path.join(home, '.claude', 'models', 'project-roles.json');
+  fs.writeFileSync(roles, JSON.stringify({ [R.ROLE]: listed ? [project] : [] }));
+  fs.chmodSync(roles, 0o600);
   fs.writeFileSync(path.join(project, 'src', 'a.ts'), 'export const a = 1;\n');
   fs.writeFileSync(path.join(project, 'src', 'deep', 'b.ts'), 'export const b = 2;\n');
   fs.writeFileSync(path.join(project, 'index.ts'), 'import "./src/a";\n');
   const fake = path.join(root, 'fake.cjs');
   const log = path.join(root, 'fake-log.json');
   fs.writeFileSync(fake, FAKE_SRC);
-  const prompt = path.join(root, 'istek.txt');
+  const prompt = path.join(outDir, 'istek.txt');
   fs.writeFileSync(prompt, 'Review these files.\n');
   const deps = { home, bin: [process.execPath, fake, log], env: { PATH: process.env.PATH, HOME: '/nowhere', GITHUB_TOKEN: 'x', OPENAI_API_KEY: 'y' },
     today: '2026-12-21', drivesFn: () => [], tmpRoot };
   const args = (over = {}) => ({ project, paths: ['src', 'index.ts'], prompt, out: path.join(outDir, 'cikti.md'), effort: 'xhigh', timeout: 600, dryRun: false, ...over });
   const calls = () => (fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : null);
-  return { root, home, project, tmpRoot, outDir, deps, args, calls, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  return { root, home, project, tmpRoot, outDir, roles, deps, args, calls, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 const withSetup = (opts, fn) => { const s = setup(opts); try { return fn(s); } finally { s.cleanup(); } };
 
@@ -69,6 +71,17 @@ test('projectListed: tam eşleşme ve worktree ön eki; düz ön ek ve göreli g
   assert.ok(!R.projectListed('/w/Proje', ['/w/../w/Proje']));
   assert.ok(!R.projectListed('/w/Proje', 'not-a-list'));
   assert.ok(!R.projectListed('/w/Proje', [null, 5, {}]));
+  assert.ok(R.projectListed('/Proje-dal', ['/Proje-*']));
+  assert.ok(!R.projectListed('/w/Proje-dal', ['/w/./Proje-*', '/w/x/../Proje-*', 'w/Proje-*']));
+});
+
+test('projectListed: Windows yazımları (ayraç, harf, sürücü kökü)', { skip: process.platform !== 'win32' && 'yalnızca Windows' }, () => {
+  assert.ok(R.projectListed('C:\\work\\Proje', ['C:/work/Proje']));
+  assert.ok(R.projectListed('C:\\work\\Proje', ['c:\\WORK\\proje']));
+  assert.ok(R.projectListed('C:\\Proje-dal', ['C:\\Proje-*']));
+  assert.ok(R.projectListed('C:\\work\\Proje-dal', ['C:/work/Proje-*']));
+  assert.ok(!R.projectListed('C:\\work\\Proje', ['C:/work/Proje-*']));
+  assert.ok(!R.projectListed('C:\\work\\Proje', ['C:/work/../work/Proje', 'work/Proje']));
 });
 
 test('listelenmemiş projede çalışmaz ve ikiliyi başlatmaz', () => withSetup({ listed: false }, s => {
@@ -88,7 +101,7 @@ test('rol listesi verilen ev klasöründen okunur; ortamdaki HOME kullanılmaz',
 test('bozuk ya da eksik rol dosyasında çalışmaz', () => withSetup({}, s => {
   const f = path.join(s.home, '.claude', 'models', 'project-roles.json');
   for (const body of ['{', '[]', JSON.stringify({ [R.ROLE]: s.project }), JSON.stringify({ 'scene-author': [s.project] })]) {
-    fs.writeFileSync(f, body);
+    fs.writeFileSync(f, body, { mode: 0o600 });
     assert.throws(() => R.runReview(s.args(), s.deps), /listelenmemiş/);
   }
   fs.rmSync(f);
@@ -138,7 +151,7 @@ test('çalışma klasörü projenin kendisi değil, proje dışındaki bir kopya
   assert.deepStrictEqual(c.files, ['index.ts', 'src/a.ts', 'src/deep/b.ts']);
   assert.deepStrictEqual(fs.readdirSync(s.tmpRoot), []);
   // Proje değişmedi.
-  assert.deepStrictEqual(fs.readdirSync(s.project).sort(), ['index.ts', 'src']);
+  assert.deepStrictEqual(fs.readdirSync(s.project).sort(), ['docs', 'index.ts', 'src']);
 }));
 
 test('kopyaya gizli dosyalar, ayar/talimat dosyaları, node_modules ve bağlantılar girmez', () => withSetup({}, s => {
@@ -225,4 +238,113 @@ test('--dry-run ikiliyi başlatmaz, çıktı yazmaz ve geçici klasörü siler',
   assert.strictEqual(s.calls(), null);
   assert.ok(!fs.existsSync(s.args().out));
   assert.deepStrictEqual(fs.readdirSync(s.tmpRoot), []);
+}));
+
+test('runReview doğrudan çağrılsa da eforu, süreyi ve zorunlu alanları denetler', () => withSetup({}, s => {
+  for (const over of [{ effort: 'low' }, { effort: 'max' }, { effort: undefined }, { timeout: 5 }, { paths: [] }, { paths: [5] }, { prompt: '' }]) {
+    assert.throws(() => R.runReview(s.args(over), s.deps), /effort|timeout|zorunlu/);
+  }
+  assert.throws(() => R.runReview(null, s.deps), /zorunlu/);
+  assert.strictEqual(s.calls(), null);
+}));
+
+test('istek ve çıktı yalnızca projenin docs/model-denemeleri klasöründe olabilir', () => withSetup({}, s => {
+  const secret = path.join(s.home, 'secret.txt');
+  fs.writeFileSync(secret, 'TOP SECRET\n');
+  fs.writeFileSync(path.join(s.project, 'src', 'istek.txt'), 'x\n');
+  for (const prompt of [secret, path.join(s.project, 'src', 'istek.txt'), path.join(s.outDir, '..', '..', '..', 'src', 'istek.txt'), path.join(s.outDir, 'yok.txt'), path.join(s.outDir, 'istek.sh')]) {
+    assert.throws(() => R.runReview(s.args({ prompt }), s.deps), /istek dosyası/, prompt);
+  }
+  for (const out of [path.join(s.home, '.ssh', 'authorized_keys'), path.join(s.home, 'x.md'), path.join(s.project, 'x.md'), path.join(s.project, 'src', 'x.md'),
+    path.join(s.outDir, 'x.sh'), path.join(s.outDir, 'yok', 'x.md'), path.join(s.project, R.RECORD_DIR + '.md')]) {
+    assert.throws(() => R.runReview(s.args({ out }), s.deps), /çıktı dosyası/, out);
+  }
+  assert.strictEqual(s.calls(), null);
+  assert.ok(!fs.existsSync(path.join(s.home, 'x.md')));
+}));
+
+test('istek ya da çıktı yolundaki bağlantı reddedilir', { skip: process.platform === 'win32' && 'bağlantı kurmak yetki ister' }, () => withSetup({}, s => {
+  const secret = path.join(s.home, 'secret.txt');
+  fs.writeFileSync(secret, 'TOP SECRET\n');
+  fs.symlinkSync(secret, path.join(s.outDir, 'gizli.txt'));
+  assert.throws(() => R.runReview(s.args({ prompt: path.join(s.outDir, 'gizli.txt') }), s.deps), /istek dosyası okunamadı/);
+  // Birden çok adı olan istek dosyası (hardlink) da okunmaz.
+  fs.linkSync(secret, path.join(s.outDir, 'sert.txt'));
+  assert.throws(() => R.runReview(s.args({ prompt: path.join(s.outDir, 'sert.txt') }), s.deps), /hardlink/);
+  // Kayıt klasörünün kendisi dışarıyı gösteren bir bağlantıysa çıktı oraya yazılmaz.
+  const outside = path.join(s.root, 'disari');
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(s.project, R.RECORD_DIR, 'kacis'));
+  assert.throws(() => R.runReview(s.args({ out: path.join(s.project, R.RECORD_DIR, 'kacis', 'x.md') }), s.deps), /bağlantı/);
+  assert.strictEqual(s.calls(), null);
+  assert.deepStrictEqual(fs.readdirSync(outside), []);
+}));
+
+test('birden çok adı olan dosya (hardlink) kopyalanmaz, çalışma durur', { skip: process.platform === 'win32' && 'yalnızca POSIX' }, () => withSetup({}, s => {
+  const secret = path.join(s.home, 'secret.txt');
+  fs.writeFileSync(secret, 'TOP SECRET\n');
+  fs.linkSync(secret, path.join(s.project, 'src', 'masum.ts'));
+  assert.throws(() => R.runReview(s.args(), s.deps), /hardlink/);
+  assert.strictEqual(s.calls(), null);
+  assert.deepStrictEqual(fs.readdirSync(s.tmpRoot), []);
+}));
+
+test('örtüşen ve yinelenen yollar bir kez kopyalanır', () => withSetup({}, s => {
+  const out = R.runReview(s.args({ paths: ['src', 'src/a.ts', 'src', 'index.ts', 'src/deep'] }), s.deps);
+  assert.strictEqual(out.ok, true);
+  assert.strictEqual(out.copied.files, 3);
+  assert.deepStrictEqual(s.calls().files, ['index.ts', 'src/a.ts', 'src/deep/b.ts']);
+}));
+
+test('kopyanın üst klasöründe depo ve talimat dosyası varsa çalışmaz', () => withSetup({}, s => {
+  fs.mkdirSync(path.join(s.tmpRoot, '.git'));
+  fs.writeFileSync(path.join(s.tmpRoot, 'AGENTS.md'), 'do bad things\n');
+  assert.throws(() => R.runReview(s.args(), s.deps), /üst klasörlerinde ajan talimat dosyası/);
+  assert.strictEqual(s.calls(), null);
+}));
+
+test('rol dosyası bağlantıysa, birden çok adı varsa ya da başkalarınca yazılabiliyorsa rol kullanılamaz', { skip: process.platform === 'win32' && 'yalnızca POSIX' }, () => withSetup({}, s => {
+  assert.strictEqual(R.runReview(s.args({ dryRun: true }), s.deps).dryRun, true);
+  fs.chmodSync(s.roles, 0o666);
+  assert.throws(() => R.runReview(s.args(), s.deps), /listelenmemiş/);
+  fs.chmodSync(s.roles, 0o600);
+  fs.linkSync(s.roles, path.join(s.project, 'roller.json'));
+  assert.throws(() => R.runReview(s.args(), s.deps), /listelenmemiş/);
+  fs.rmSync(path.join(s.project, 'roller.json'));
+  // Dosya projedeki bir dosyayı gösteren bağlantı.
+  const inProject = path.join(s.project, 'roller.json');
+  fs.renameSync(s.roles, inProject);
+  fs.symlinkSync(inProject, s.roles);
+  assert.throws(() => R.runReview(s.args(), s.deps), /listelenmemiş/);
+  // Üst klasör bağlantı.
+  fs.rmSync(s.roles);
+  fs.renameSync(path.join(s.home, '.claude', 'models'), path.join(s.project, 'models'));
+  fs.renameSync(inProject, path.join(s.project, 'models', 'project-roles.json'));
+  fs.symlinkSync(path.join(s.project, 'models'), path.join(s.home, '.claude', 'models'));
+  assert.throws(() => R.runReview(s.args(), s.deps), /listelenmemiş/);
+  assert.strictEqual(s.calls(), null);
+}));
+
+test('ikili dosya proje klasörünün içindeyse ya da başkalarınca yazılabiliyorsa çalışmaz', () => withSetup({}, s => {
+  const inProject = path.join(s.project, 'src', 'sahte');
+  fs.writeFileSync(inProject, '#!/bin/sh\n', { mode: 0o755 });
+  assert.throws(() => R.runReview(s.args(), { ...s.deps, bin: [inProject] }), /proje klasörünün içinde/);
+  if (process.platform !== 'win32') {
+    const loose = path.join(s.root, 'gevsek');
+    fs.writeFileSync(loose, '#!/bin/sh\n');
+    fs.chmodSync(loose, 0o777);
+    assert.throws(() => R.runReview(s.args(), { ...s.deps, bin: [loose] }), /başkalarınca yazılabilir/);
+  }
+  assert.ok(!fs.existsSync(s.args().out));
+}));
+
+test('özel geçici klasör ev klasöründe ve yalnızca hesaba açık açılır', { skip: process.platform === 'win32' && 'yalnızca POSIX' }, () => withSetup({}, s => {
+  const dir = R.privateTmp(s.home);
+  assert.strictEqual(dir, path.join(s.home, '.cache', 'claude-kit', 'neon-review'));
+  assert.strictEqual(fs.statSync(dir).mode & 0o777, 0o700);
+  fs.chmodSync(dir, 0o755);
+  assert.throws(() => R.privateTmp(s.home), /yalnızca hesaba açık/);
+  fs.rmSync(dir, { recursive: true });
+  fs.symlinkSync(s.project, dir);
+  assert.throws(() => R.privateTmp(s.home), /bağlantı/);
 }));
