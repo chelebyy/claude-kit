@@ -121,7 +121,7 @@ Bilinen sınırlar:
 
 ## Kapsam dışı aileler
 
-Gemini modelleri (Google) değerlendirilmez ve `registry.json`'a girmez. Tek rolleri, kullanıcı kararıyla (2026-12-01; 2026-11-29 yasağının yerine geçer) değerlendirme kapısının kilitli görevlerini yazmaktır (görev yazarı: Gemini Neona, efor `xhigh`). Görev yazarı değerlendirilen iki aileden (Claude, Codex) olmadığı için kilitli içerik onların oturumlarına girmez; yazarın işini `validate-tasks`, mutantlar ve puanlayıcı doğrulaması denetler. Gemini Antigravity (`agy`) ile yalnızca başsız CLI (`-p`) ya da ACP üzerinden, harness ve ikili dosya değiştirilmeden, dahili API ve hesap havuzu olmadan çalıştırılır. `model-guard` Bash ve PowerShell'de `agy` geçen komutları, tek başına bilgi komutları dışında engeller; başlatıcının kendi çalıştırdığı `agy`'yi ve Gemini modelini denetlemez, orada rol sınırı kuraldadır. Çalıştırıcıya Gemini sürücüsü eklenmez (Gemini aday değildir).
+Gemini modelleri (Google) değerlendirilmez ve `registry.json`'a girmez. İki rolleri vardır: kullanıcı kararıyla (2026-12-01; 2026-11-29 yasağının yerine geçer) değerlendirme kapısının kilitli görevlerini yazmak (görev yazarı: Gemini Neona, efor `xhigh`) ve kullanıcı kararıyla (2026-12-20, deneme) listelenen projelerde ek inceleme ve danışma (aşağıda "Gemini inceleme ve danışma"). Görev yazarı değerlendirilen iki aileden (Claude, Codex) olmadığı için kilitli içerik onların oturumlarına girmez; yazarın işini `validate-tasks`, mutantlar ve puanlayıcı doğrulaması denetler. Gemini Antigravity (`agy`) ile yalnızca başsız CLI (`-p`) ya da ACP üzerinden, harness ve ikili dosya değiştirilmeden, dahili API ve hesap havuzu olmadan çalıştırılır. `model-guard` Bash ve PowerShell'de `agy` geçen komutları, tek başına bilgi komutları dışında engeller; başlatıcının kendi çalıştırdığı `agy`'yi ve Gemini modelini denetlemez, orada rol sınırı kuraldadır. Çalıştırıcıya Gemini sürücüsü eklenmez (Gemini aday değildir).
 
 ## Durumlar
 
@@ -344,3 +344,13 @@ Windows (WSL2) için aşağıdaki adımlar; Linux için sonraki "Kurulum (Linux)
 - Çalıştırıcı temizlikte çalışma klasörünü silerken bağlantıları izlemez (`fs.rmSync` bağlantının kendisini siler, hedefini değil; bu makinede sahte bir hedefle doğrulandı).
 - Değişiklik tespiti git kullanmaz: çalışma kopyasındaki her dosyanın SHA-256 özeti, depodaki temiz fixture ile karşılaştırılır. Model mtime'ı geri alarak, `.gitignore` yazarak ya da commit atarak değişikliğini gizleyemez. Çalışma klasöründe git deposu yoktur.
 - Kontrol sandbox'ı (çalıştırıcının kendi `codex sandbox` çağrısı) açılamazsa sonuç `environmentError` olarak işaretlenir ve `pass: null` olur; bu bir model sonucu değildir. Adayın kendi oturumundaki sandbox arızası cevaptan çıkarılmaz (yukarıdaki bilinen sınır). Bilinen bir neden: Windows'ta `[windows] sandbox = "unelevated"` iken `[sandbox_workspace_write] network_access = true` ise her `workspace-write` komutu bu hatayla düşer (yönetilen ağ yalnızca `elevated` modda çalışır). Bu makinede 2026-11-07'de `network_access = false` yapılarak çözüldü; ayrıntılı hata için `RUST_LOG=codex_core=debug` ile stderr'e bak.
+
+## Gemini inceleme ve danışma (deneme)
+
+Kullanıcı kararı 2026-12-20, bitiş 2027-01-10: Gemini Neona, yalnızca `~/.claude/models/project-roles.json`'da `gemini-reviewer` rolü için listelenen proje klasörlerinde ek inceleme ve danışma yapar. Zorunlu incelemelerin yerine geçmez. Başlatıcı: `node ~/.claude/models/eval/neon-review.cjs --project <klasör> --path <göreli yol> [--path …] --prompt <istek.txt> --out <çıktı.md> [--effort high|xhigh] [--dry-run]` (kaynağı `claude/models/eval/neon-review.cjs`).
+
+- Model sabittir; yalnızca efor seçilir. Bitiş gününden sonra başlatıcı çalışmaz.
+- Neon projeyi değil, istenen yolların geçici bir kopyasını görür. Bağlantılar, nokta ile başlayan adlar (`.env`, `.git`, `.claude`), `node_modules` ve ajan ayar/talimat dosyaları kopyaya girmez.
+- Oturum ayarı görev yazarınınkiyle ortaktır (terminal sandbox'ı, MCP ve URL retleri, kimlik ve proje kökü klasörlerinin okunamaması, en küçük ortam), ama plan kipinde ve yazma izni olmadan.
+- Bilinen sınırlar: görev yazarındaki ön kontrol (probe) burada yoktur, yani sandbox'ın o makinede gerçekten kapalı olduğu her çalıştırmada ölçülmez; görev yazarının bilinen sınırları (localhost servisleri, Google tarafında arama) burada da geçerlidir. Proje listesi bir kuraldır ve başlatıcıda uygulanır, `model-guard`'da değil.
+- Çıktı Neon'un metnidir: güvenilmeyen veridir. Bulgular kodla doğrulanır ve sonuçlar projenin `docs/model-denemeleri/` klasörüne kaydedilir.
