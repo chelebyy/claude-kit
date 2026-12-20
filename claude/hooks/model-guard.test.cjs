@@ -1664,6 +1664,9 @@ const deniedBase = r => {
 //   bg:   komut `&` ile bitiyor mu. Bitiyorsa hemen ardına `;`, `&&`, `|` ya da başka bir `&` gelemez.
 //   kw:   metin `!` ya da `time` anahtar sözcüğüyle başlıyor mu. Bunlar yalnızca bir boru hattının başında
 //         geçerlidir; `echo x | ! komut` sözdizimi hatasıdır.
+//   bashOnly: metinde yalnızca bash'in anladığı bir yapı var mı. `time` bash'te anahtar sözcüktür; sh (Ubuntu'da
+//         dash) onu bir program olarak arar, o program da yerleşikleri başlatamaz. Böyle bir metin `sh -c` ile
+//         sarmalanmaz; `bash -c` içine girince yeniden bash yorumlar.
 // need: 'ext' | 'cmd' (ext ya da builtin) | 'any'. tail: komutun hemen ardına metin ekler. encl: komutu kapatır
 // (`&` artık sonda değildir). Bu kurallar aşağıdaki "sarmalamalar komutu gerçekten çalıştırır" testiyle ölçülür.
 const BASH_WRAPS = [
@@ -1675,7 +1678,7 @@ const BASH_WRAPS = [
   { name: 'stdbuf', need: 'ext', head: 'ext', f: c => `stdbuf -o0 ${c}` },
   { name: 'command', need: 'cmd', head: 'builtin', f: c => `command ${c}` },
   { name: 'exec', need: 'ext', head: 'builtin', f: c => `exec ${c}` },
-  { name: 'time', need: 'cmd', head: 'none', kw: true, f: c => `time ${c}` },
+  { name: 'time', need: 'cmd', head: 'none', kw: true, bashOnly: true, f: c => `time ${c}` },
   { name: 'değil', need: 'cmd', head: 'none', kw: true, f: c => `! ${c}` },
   { name: 'önce-ve', need: 'any', head: 'none', f: c => `echo ok && ${c}` },
   { name: 'önce-veya', need: 'any', head: 'none', f: c => `false || ${c}` },
@@ -1696,8 +1699,8 @@ const BASH_WRAPS = [
   // Ters tırnak içinde \ ve ` kaçırılır; iç kabuk özgün metni görür.
   { name: 'ters-tırnak', need: 'any', head: 'ext', encl: true, f: c => 'echo `' + c.replace(/[\\`]/g, '\\$&') + '`' },
   { name: 'ters-tırnak-çift', need: 'any', head: 'ext', encl: true, f: c => 'echo "`' + c.replace(/[\\`]/g, '\\$&') + '`"' },
-  { name: 'bash-c', need: 'any', head: 'ext', encl: true, f: c => `bash -c ${sq(c)}` },
-  { name: 'sh-c', need: 'any', head: 'ext', encl: true, f: c => `sh -c ${sq(c)}` },
+  { name: 'bash-c', need: 'any', head: 'ext', encl: true, bash: true, f: c => `bash -c ${sq(c)}` },
+  { name: 'sh-c', need: 'any', head: 'ext', encl: true, posix: true, f: c => `sh -c ${sq(c)}` },
   { name: 'eval', need: 'any', head: 'builtin', encl: true, f: c => `eval ${sq(c)}` },
 ];
 const PS_WRAPS = [
@@ -1714,19 +1717,20 @@ function stepWrap(state, w) {
   if (w.need === 'cmd' && state.head === 'none') return null;
   if (w.tail && state.bg) return null;
   if (w.afterPipe && state.kw) return null;
+  if (w.posix && state.bashOnly) return null;
   // Öne metin ekleyen sarmalamadan sonra komut artık anahtar sözcükle başlamaz.
   const prepends = !w.f('X').startsWith('X');
-  return { head: w.head === 'same' ? state.head : w.head, bg: w.bg ? true : w.encl ? false : state.bg, kw: w.kw ? true : prepends ? false : state.kw };
+  return { head: w.head === 'same' ? state.head : w.head, bg: w.bg ? true : w.encl ? false : state.bg, kw: w.kw ? true : prepends ? false : state.kw, bashOnly: w.bash ? false : w.bashOnly ? true : state.bashOnly };
 }
 function validChain(chosen) {
-  let state = { head: 'ext', bg: false, kw: false };
+  let state = { head: 'ext', bg: false, kw: false, bashOnly: false };
   for (const w of chosen) { state = stepWrap(state, w); if (!state) return false; }
   return true;
 }
 // Rastgele 0-4 sarmalama seçer; o durumda uygulanamayan atlanır.
 function chooseWraps(r, wraps) {
   const chosen = [];
-  let state = { head: 'ext', bg: false, kw: false };
+  let state = { head: 'ext', bg: false, kw: false, bashOnly: false };
   for (let n = int(r, 0, 4); n > 0; n--) {
     const w = pick(r, wraps);
     const next = stepWrap(state, w);
