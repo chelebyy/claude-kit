@@ -9,7 +9,7 @@
 | `registry.json` | Tek doğruluk kaynağı: hangi model hangi rolde, hangi eforlarla, hangi kanıtla. Kurulu yeri `~/.claude/models/registry.json`; Claude da Codex de buradan okur. |
 | `../hooks/model-watch.cjs` | SessionStart hook'u. `codex debug models` kataloğunu kayıtla karşılaştırır: kayıtta olmayan görünür bir model ya da katalogdan kaybolan onaylı bir model varsa kullanıcıya ve modele bildirir; yoksa sessizdir. Claude için onaylı model kimliklerini bağlama yazar. |
 | `../hooks/model-guard.cjs` | PreToolUse hook'u. Claude Code'un Bash, PowerShell ve Agent çağrılarında kayıtta `approved` olmayan bir modeli engeller (aşağıda "Engelin kapsamı"). |
-| `eval/` | Kendi değerlendirme setimiz. Yalnızca yeni bir model geldiğinde elle çalıştırılır. `eval/openshell.cjs` ve `eval/openshell/` OpenShell arka ucudur (aşağıda "OpenShell arka ucu"). |
+| `eval/` | Kendi değerlendirme setimiz. Yalnızca yeni bir model geldiğinde elle çalıştırılır. `eval/mine.cjs` kendi deponun geçmişinden görev adayı çıkarır (aşağıda "Geçmişten görev çıkarma"). `eval/openshell.cjs` ve `eval/openshell/` OpenShell arka ucudur (aşağıda "OpenShell arka ucu"). |
 
 ## Engelin kapsamı
 
@@ -252,6 +252,25 @@ Görev seçimi: görev, insanın neden zor olduğunu açıklayabildiği gerçek 
 Yeniden düzenleme görevlerinde davranış fixture'da zaten doğrudur: `check.fixturePasses: true` (yalnızca `claims` ile) kontrolün fixture'da geçmesini ister; puanın geri kalanı kör notlardan gelir. `validate-tasks.cjs` buna göre denetler.
 
 Değişiklik kaydı: düzeltme görevlerinde modelin değiştirdiği dosyaların temiz fixture'a göre birleşik diff'i `<deneme>.patch` olarak sonuç klasörüne yazılır (toplam 1 MB sınırı). `blind.cjs pack` bu kaydı cevabın altına ekler; kod kalitesi kör puanlanırken puanlayıcı yapılan değişikliği görür. Kontrolü olan bir görevde kontrol başarısızsa kör not puanı kurtarmaz (puan 0).
+
+## Geçmişten görev çıkarma
+
+`eval/mine.cjs` kendi deponun birleşmiş PR'larından görev adayı çıkarır: PR'dan önceki commit başlangıç ağacı, PR'ın kendi testleri gizli kontroldür. Yazılmış kısa görevler tavana dayandığı için (yukarıda "Karar kuralı", 1. adım) gerçek işten gelen görevlerin kaynağı budur. Şimdilik yalnızca aday listesini ve doğrulamasını üretir; adayları çalıştırıcının görev biçimine çevirmez.
+
+```bash
+node claude/models/eval/mine.cjs mine --repo <depo> --out ~/model-eval-private/<ad> [--skip-head '/release/']
+node claude/models/eval/mine.cjs validate --repo <depo> --out ~/model-eval-private/<ad> --deps <depo>/node_modules [--repeats 3] [--jobs 4] [--only <PR no,…>]
+```
+
+- `mine`: bütün dallardaki `Merge pull request #N from …` birleştirmelerini ilk üst commit'e göre okur ve değişen dosyaları sınıflar: kod, birim testi (`*.test.*`, `*.spec.*`, `__tests__/`), testin yanındaki dosya (`__mocks__/`, `__snapshots__/`, `__fixtures__/`, `test-utils/`, `jest.setup.*`), bağımlılık dosyası, öteki. Kod ve test değiştiren PR adaydır. `--skip-head` başlık dalı bu düzenli ifadeye uyan birleştirmeleri atlar (ör. birçok PR'ı toplayan sürüm dalı birleştirmeleri). Squash ile birleştirilmiş PR'lar görülmez.
+- `validate`: her aday için önceki ağaç ve PR'ın ağacı `git archive` ile `--out` altına açılır, `node_modules` olarak `--deps` bağlanır, PR'ın test tarafı dosyaları (testler ve yanındaki dosyalar) önceki ağaca konur ve aynı test dosyaları iki ağaçta da çalıştırılır. Aday ancak PR'ın ağacında her tekrarda hepsi geçiyor, önceki ağaçta en az bir test kalıyor ve kalan testler her tekrarda aynıysa `valid` olur. Öteki kararlar: `tests-pass-before` (test düzeltmeyi ölçmüyor), `after-fails`, `flaky` (tekrarlar arasında değişen sonuç), `runner-error`, `no-test-files`, `error`.
+- Çıktı: `--out` altında `candidates.json` ve `validation.json`. `--out` yalnızca `~/model-eval-private/` altında olabilir; depoya hiçbir şey yazılmaz. Ekrana yalnızca sayılar ve PR numaraları basılır.
+
+Sınırlar:
+- **Güven sınırı:** depo ve `--deps` kullanıcının kendi, güvendiği kodudur. `validate` deponun testlerini ve `--deps` altındaki test çalıştırıcısını ana makinede yalıtım olmadan çalıştırır; `git archive` de deponun ayarındaki filtreleri çalıştırabilir. Güvenilmeyen bir depoda ya da bir adayın (modelin) yazdığı yamayı sınamak için kullanılmaz: aday yamaları yalnızca çalıştırıcının yalıtılmış kontrolünden geçer.
+- **Bağımlılıklar:** bütün adaylar bugünkü `--deps` ile çalışır. Bağımlılıkları bugünkünden farklı olan eski PR'lar `after-fails` olur (ölçüldü, 2026-12-20: bir uygulama deposunda çatı yükseltmesinden önceki 50 adayın hepsi); bunlar için o döneme ait ayrı bir kurulum gerekir.
+- **Geçerli aday görev değildir:** `valid` yalnızca testlerin mekanik olarak ayırt ettiğini gösterir. Önceki ağaçta yüklenemeyen test dosyası (`loadFailuresBefore`) PR'ın oluşturduğu bir dosyanın varlığını ölçüyor olabilir; tek testle verilen karar (`failToPass: 1`) elle okunmalıdır. İş bittikten sonra yazılmış PR metni çözümü ele verebilir: görev isteği adaylar çalıştırılmadan önce ayrıca yazılır. Testleri ve başvuru çözümünü bir model yazdıysa set o modelin ailesini kayırabilir; yazar sonuç yazısına kaydedilir.
+- Şimdilik yalnızca Jest (`--deps` altında `jest/bin/jest.js`).
 
 ## OpenShell arka ucu
 
