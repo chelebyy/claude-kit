@@ -352,18 +352,27 @@ function writeOut(dir, name, text) {
   } catch (e) { fs.rmSync(tmpFile, { force: true }); throw e; }
 }
 
-// Geri okunan dosya normal bir dosya olmalı ve makul boyutta. Bağlantı izlenmeden açılır (O_NOFOLLOW) ve denetim açılan
-// tanıtıcı üzerinde yapılır: denetimle okuma arasında dosya değiştirilemez.
+// Geri okunan dosya normal bir dosya olmalı ve makul boyutta. Üç denetim:
+//  - açmadan önce lstat: bağlantı, FIFO, aygıt ya da klasör hiç açılmaz. O_NOFOLLOW Windows'ta yoktur; orada bağlantıyı
+//    yalnızca bu denetim durdurur. Yazanı olmayan bir FIFO'yu açmak da sonsuza kadar beklerdi.
+//  - O_NOFOLLOW | O_NONBLOCK ile açma: lstat ile açma arasında yerine bağlantı ya da FIFO konursa izlenmez, beklenmez.
+//  - açılan tanıtıcıda fstat: okunan şey, denetlenen dosyanın kendisi (aynı aygıt ve inode) olmalı.
 const MAX_CANDIDATES_BYTES = 64 * 1024 * 1024;
-function readOut(dir, name) {
-  let fd;
-  try { fd = fs.openSync(path.join(dir, name), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); } catch (e) {
-    throw new MineError(e && e.code === 'ENOENT' ? 'candidates.json yok; önce mine çalıştır' : 'candidates.json normal bir dosya değil');
+function readOut(dir, name, { noFollow = fs.constants.O_NOFOLLOW || 0 } = {}) {
+  const file = path.join(dir, name);
+  const notRegular = () => new MineError('candidates.json normal bir dosya değil');
+  let before = null;
+  try { before = fs.lstatSync(file); } catch (e) {
+    if (e && e.code === 'ENOENT') throw new MineError('candidates.json yok; önce mine çalıştır');
+    throw notRegular();
   }
+  if (!before.isFile()) throw notRegular();
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow | (fs.constants.O_NONBLOCK || 0)); } catch { throw notRegular(); }
   let json;
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_CANDIDATES_BYTES) throw new MineError('candidates.json normal bir dosya değil');
+    if (!st.isFile() || st.size > MAX_CANDIDATES_BYTES || st.ino !== before.ino || st.dev !== before.dev) throw notRegular();
     try { json = JSON.parse(fs.readFileSync(fd, 'utf8')); } catch { throw new MineError('candidates.json okunamadı'); }
   } finally { fs.closeSync(fd); }
   return checkCandidates(json);
@@ -429,4 +438,4 @@ if (require.main === module) {
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${publicMessage(e)}`); process.exitCode = 2; });
 }
 
-module.exports = { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
+module.exports = { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };

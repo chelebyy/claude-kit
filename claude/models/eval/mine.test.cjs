@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const mineModule = require('./mine.cjs');
-const { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
+const { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
 const { PRIVATE_AUTHOR_DIR } = require('./run.cjs');
 
 const has = cmd => { const r = spawnSync(cmd, ['--version'], { windowsHide: true }); return !r.error && r.status === 0; };
@@ -493,4 +493,30 @@ test('çıktı klasörü: başkalarının yazabildiği bir klasör ya da üst kl
   assert.strictEqual(privateOut(path.join(shared, 'set'), home), path.join(shared, 'set'));
   fs.chmodSync(root, 0o770);
   assert.throws(() => privateOut(path.join(shared, 'set'), home), /başkaları yazabiliyor/);
+});
+
+test('candidates.json: O_NOFOLLOW olmayan platformda da (Windows) bağlantı izlenmez', () => {
+  const base = tmp('mine-ro-');
+  const ok = [{ pr: 7, sha: 'a'.repeat(40), parent: 'b'.repeat(40), date: '2026-01-02', code: { files: 1, added: 2, deleted: 0 }, tests: ['a.test.js'], support: [], depsChanged: false }];
+  fs.writeFileSync(path.join(base, 'real.json'), JSON.stringify(ok));
+  fs.writeFileSync(path.join(base, 'candidates.json'), JSON.stringify(ok));
+  // Normal dosya iki yolda da okunur.
+  assert.deepStrictEqual(readOut(base, 'candidates.json'), ok);
+  assert.deepStrictEqual(readOut(base, 'candidates.json', { noFollow: 0 }), ok);
+  fs.rmSync(path.join(base, 'candidates.json'));
+  assert.throws(() => readOut(base, 'candidates.json'), /önce mine çalıştır/);
+  if (!link(path.join(base, 'real.json'), path.join(base, 'candidates.json'))) return;
+  assert.throws(() => readOut(base, 'candidates.json'), /normal bir dosya değil/);
+  // Windows'taki durum: açma bayrağı yok (0); geçerli içerikli bir dosyayı gösteren bağlantı yine reddedilmeli.
+  assert.throws(() => readOut(base, 'candidates.json', { noFollow: 0 }), /normal bir dosya değil/);
+});
+
+test('candidates.json: yazanı olmayan bir FIFO beklemeden reddedilir', { skip: (process.platform === 'win32' || !has('mkfifo')) && 'mkfifo yok' }, () => {
+  const base = tmp('mine-fifo-');
+  assert.strictEqual(spawnSync('mkfifo', [path.join(base, 'candidates.json')]).status, 0);
+  // Ayrı süreçte: bozuk kodda açma çağrısı sonsuza kadar bekler; test asılı kalmak yerine süre dolunca kalmalı.
+  const script = `const m = require(${JSON.stringify(require.resolve('./mine.cjs'))}); try { m.readOut(${JSON.stringify(base)}, 'candidates.json'); console.log('okundu'); } catch (e) { console.log(m.publicMessage(e)); }`;
+  const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 5000 });
+  assert.strictEqual(r.signal, null, 'FIFO açılırken beklenmemeli');
+  assert.strictEqual(r.stdout.trim(), 'candidates.json normal bir dosya değil');
 });
