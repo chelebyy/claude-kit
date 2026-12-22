@@ -615,7 +615,7 @@ class OpenShellSession {
 
   // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.
   // onStart: model başlatılmadan hemen önce çağrılır (çağıran, sonraki hataları "model çalıştıktan sonra" sayar).
-  // maxBuffer: adayın stdout ve stderr'i için yakalama sınırı (run.cjs CAPTURE_MAX).
+  // maxBuffer: adayın stdout ve stderr'inin toplamı için yakalama sınırı (run.cjs CAPTURE_MAX).
   candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work, onStart, maxBuffer }, holder) {
     const args = agentArgs || codexArgs;
     if (!Array.isArray(args)) return { envError: 'candidate arguments are missing' };

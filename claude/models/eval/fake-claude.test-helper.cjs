@@ -76,6 +76,16 @@ if (mode === 'claude-fix') {
   if (fd === 2) fs.writeSync(1, JSON.stringify({ type: 'result', is_error: false, result: 'Fixed.', usage, total_cost_usd: 0.1 }));
   const chunk = Buffer.alloc(1024 * 1024, 120);
   try { for (let i = 0; i < 40; i++) for (let off = 0; off < chunk.length;) off += fs.writeSync(fd, chunk, off); } catch {} // EPIPE: okuyan taraf sınırda kapattı
+} else if (mode === 'claude-review-flood-exit0') {
+  // Geçerli bir inceleme cevabı yazar, stderr'i yakalama sınırının üstüne doldurur ve durdurma sinyaline rağmen 0 ile çıkar.
+  process.on('SIGTERM', () => {});
+  fs.writeSync(1, JSON.stringify({ type: 'result', is_error: false, result: 'checkout.js:5 negative percent raises the price. checkout.js:10 assigns role instead of comparison. checkout.js:16 floating point money, no rounding to cents.', usage, total_cost_usd: 0.05 }));
+  const chunk = Buffer.alloc(1024 * 1024, 120);
+  try { for (let i = 0; i < 40; i++) for (let off = 0; off < chunk.length;) off += fs.writeSync(2, chunk, off); } catch {} // EPIPE: okuyan taraf sınırda kapattı
+} else if (mode === 'claude-review-models') {
+  // Sonuçta model başına kullanım: istenen model, bir iç çağrı modeli ve biçimi bozuk bir anahtar.
+  json({ type: 'result', is_error: false, result: 'checkout.js:5 negative percent raises the price. checkout.js:10 assigns role instead of comparison. checkout.js:16 floating point money, no rounding to cents.', usage, total_cost_usd: 0.05,
+    modelUsage: { 'claude-haiku-5-5': { inputTokens: 3, outputTokens: 40, costUSD: 0.04 }, 'claude-other-9[1m]': { inputTokens: 1, outputTokens: 1, costUSD: 0.01 }, ['evil\n"id" ' + 'x'.repeat(200)]: {} } });
 } else if (mode === 'claude-garbage') {
   process.stdout.write('not json at all');
 }

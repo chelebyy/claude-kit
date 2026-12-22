@@ -141,10 +141,12 @@ function parseBackend(a) {
   }
 }
 
-// Adayın ve kontrol süreçlerinin çıktısı adayın elindedir. spawnSync akışı maxBuffer'a kadar belleğe alır ve sınır
-// aşılınca süreci öldürüp ENOBUFS döndürür: bu süreçlerde sınır, okunacak en büyük geçerli çıktının hemen üstüne
-// çekilir (bayt; aşağıdaki karakter sınırlarının UTF-8 karşılığından büyük). Sınırı aşan çalıştırma hatayla bitmiş
-// sayılır: adayda "son mesaj yok" ya da başarısızlık, kontrolde başarısızlık.
+// Adayın ve kontrol süreçlerinin çıktısı adayın elindedir. spawnSync çıktıyı maxBuffer'a kadar belleğe alır (sınır
+// stdout ile stderr'in toplamınadır; ölçüldü) ve aşılınca süreci durdurup ENOBUFS döndürür: bu süreçlerde sınır,
+// okunacak en büyük geçerli çıktının üstüne çekilir (bayt; aşağıdaki karakter sınırlarının UTF-8 karşılığından
+// büyük, kalan pay öteki akışa). Sınırı aşan çalıştırma hatayla bitmiş sayılır: adayda "son mesaj yok" ya da
+// başarısızlık, kontrolde başarısızlık; süreç 0 ile çıkmış olsa da (durdurma sinyalinden önce bitebilir ya da
+// sinyali karşılayabilir).
 // - claude: sonuç nesnesi en çok CLAUDE_OUTPUT_MAX (8 MB) karakterdir; daha büyüğü zaten cevap sayılmaz.
 // - codex: --json olay akışının bilinen bir üst sınırı yok (hiçbir sonuç klasörü onu saklamaz); sınır bu yüzden
 //   geniş tutulur. Risk azalır, kapanmaz.
@@ -419,6 +421,19 @@ function claudeUsage(j) {
     output_tokens: n('output_tokens'),
     ...(typeof j.total_cost_usd === 'number' ? { cost_usd: j.total_cost_usd } : {}),
   };
+}
+
+// claude -p sonucundaki modelUsage anahtarları: çalıştırmada kullanılan model kimlikleri (ana döngü, alt ajanlar ve
+// Claude Code'un iç çağrıları; Claude Code belgeleri, "Break down usage per model with modelUsage"). İstenen modelden
+// başka bir kimlik (ör. isteğin başka bir modele düşmesi) sonuçta görünsün diye kaydedilir. Adayın beyanıdır (kabuğu
+// olan aday bu akışı kendisi yazabilir) ve geçme kuralına girmez. En çok 8 kimlik, her biri en çok 80 karakter;
+// kimlikte beklenmeyen karakterler `?` olur.
+const MODELS_REPORTED_MAX = 8;
+function claudeModels(j) {
+  const m = j && j.modelUsage;
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
+  const ids = Object.keys(m).slice(0, MODELS_REPORTED_MAX).map(k => k.slice(0, 80).replace(/[^A-Za-z0-9._:@/[\]-]/g, '?'));
+  return ids.length ? ids.sort() : null;
 }
 
 // Aday kullanıcının Codex ayarları olmadan başlar: MCP sunucuları (ör. ortak hafıza, GitHub), uygulamalar,
@@ -1512,6 +1527,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     if (testHooks.afterSnapshot) testHooks.afterSnapshot(work); // yalnızca testler: geride kalan bir süreci taklit eder
     const result = { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, usage: isClaude ? claudeUsage(claudeOut) : lastUsage(r.stdout), changed, harnessFiles: harness };
     if (links.length) result.linksLeft = true;
+    const reported = isClaude ? claudeModels(claudeOut) : null;
+    if (reported) result.modelsReported = reported;
     // Değişiklik kaydı: modelin değiştirdiği normal dosyaların temiz fixture'a göre birleşik diff'i (<deneme>.patch).
     // Kod kalitesi kör puanlanırken puanlayıcı yalnızca son mesajı değil yapılan değişikliği de görür.
     const patch = changesPatch(fixture, work, changed, after);
@@ -1643,7 +1660,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // Sandbox ya da kabuk arızası modelin cevabından çıkarılmaz: son mesajı, komut çıktısını ve stderr'i aday
     // yazabilir; metne bakan bir kural, başarısız bir adayın ifadeyi yazıp denemeyi yeniden almasına yol açardı.
     // Böyle bir arıza görülürse sonuç klasörü taşınır ve set yeni bir sonuç kökünde baştan ölçülür (README).
-    result.pass = r.status === 0 && result.readOnlyOk !== false && result.protectedOk !== false &&
+    // r.error: yakalama sınırını aşan süreç 0 ile çıksa da geçmiş sayılmaz (CAPTURE_MAX).
+    result.pass = !r.error && r.status === 0 && result.readOnlyOk !== false && result.protectedOk !== false &&
       result.checkPassed !== false && !(result.misses && result.misses.length) && !(isOS && osRun.drift);
     return result;
 }
@@ -1984,6 +2002,8 @@ function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
     repeats: a.repeats, split: a.split || null, environment: environment || null, taskVersions, tasks: results,
     passed: results.filter(r => r.pass === true).length,
     notMeasured: results.filter(r => r.pass === null).length,
+    // Claude adayı: denemelerin bildirdiği model kimliklerinin birleşimi (adayın beyanı; bkz. claudeModels).
+    ...(results.some(r => r.modelsReported) ? { modelsReported: [...new Set(results.flatMap(r => r.modelsReported || []))].sort() } : {}),
     total: summaryTotal(results, tasks, a.repeats),
     byTask: taskStats(results) };
 }
@@ -2071,5 +2091,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

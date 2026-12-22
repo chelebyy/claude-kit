@@ -3287,6 +3287,16 @@ test('yakalama sınırını aşan aday çıktısı sayılan bir sonuçtur: stdou
   assert.ok(!err.r.noFinalMessage && !err.r.errorAfterModel && !('error' in err.r), JSON.stringify(err.r).slice(0, 300));
   assert.strictEqual(err.files['fix-pagination.md'], 'Fixed.');
   assert.ok(err.files['fix-pagination.stderr.txt'].length < 20000);
+  // Sınırı aşan süreç 0 ile çıksa da (durdurma sinyalini karşılayan aday) geçmiş sayılmaz. Karşılaştırma: aynı cevap, taşma yok.
+  for (const [mode, want] of [['claude-review', true], ['claude-review-flood-exit0', false]]) {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+    try {
+      const r = withEnv({ FAKE_MODE: mode }, () => evaluate(claudeArgsFor, load('review-readonly'), outDir));
+      assert.strictEqual(r.exitStatus, 0, mode + ' ' + JSON.stringify(r).slice(0, 300));
+      assert.deepStrictEqual(r.misses, [], mode);
+      assert.strictEqual(r.pass, want, mode + ' ' + JSON.stringify(r).slice(0, 300));
+    } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+  }
   // Ana makine yolu: aynı sınır, aynı sonuç.
   for (const [mode, want] of [['claude-flood-stdout', null], ['claude-flood-stderr', false]]) {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
@@ -3302,9 +3312,11 @@ test('yakalama sınırını aşan aday çıktısı sayılan bir sonuçtur: stdou
   }
 });
 
-test('kontrol çıktısındaki çerçeve satırlar bölünmeden taranır: satır sonu seli, CRLF ve birden çok çerçeve', () => {
+// Eşdeğerlik testi: satır satır tarama, önceki uygulamayla (çıktıyı satırlara bölüp süzme) aynı sonucu vermeli. Önceki
+// uygulamada da geçer; bellek kullanımını ölçmez (o fark bir testle güvenilir biçimde ayrılmıyor).
+test('kontrol çıktısındaki çerçeve: satır satır tarama önceki uygulamayla aynı sonucu verir (satır sonu seli, CRLF, birden çok çerçeve, sınır)', () => {
   const F = runModule.FRAME;
-  // Eski davranışla (satırlara bölüp süzme) aynı sonuçlar.
+  // Önceki uygulama.
   const old = stdout => {
     const frames = String(stdout || '').split(/\r?\n/).filter(l => l.startsWith(F));
     if (frames.length !== 1) return { failure: frames.length ? `${frames.length} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
@@ -3355,4 +3367,29 @@ process.exit(0);
       assert.ok(!d.timedOut && String(d.stdout || '').length < runModule.CAPTURE_MAX.check + 1024 * 1024, String(String(d.stdout || '').length));
     });
   } finally { delete testHooks.sandboxCommand; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Claude adayı: sonucun bildirdiği model kimlikleri kaydedilir (adayın beyanı), sınırlı ve temizlenmiş olarak', () => {
+  const M = runModule.claudeModels;
+  for (const j of [null, {}, { modelUsage: null }, { modelUsage: [] }, { modelUsage: 'x' }, { modelUsage: {} }, { modelUsage: ['a'] }]) assert.strictEqual(M(j), null, JSON.stringify(j));
+  assert.deepStrictEqual(M({ modelUsage: { 'claude-b-1': {}, 'claude-a-2[1m]': 5, 'us.anthropic.claude-c-3-v1:0': null } }), ['claude-a-2[1m]', 'claude-b-1', 'us.anthropic.claude-c-3-v1:0']);
+  // En çok 8 kimlik; her biri en çok 80 karakter; beklenmeyen karakterler `?`.
+  const many = M({ modelUsage: Object.fromEntries(Array.from({ length: 50 }, (_, i) => ['m' + String(i).padStart(2, '0'), {}])) });
+  assert.deepStrictEqual(many, ['m00', 'm01', 'm02', 'm03', 'm04', 'm05', 'm06', 'm07']);
+  assert.strictEqual(runModule.MODELS_REPORTED_MAX, 8);
+  assert.deepStrictEqual(M({ modelUsage: { ['a\n"b" <c>\u0000' + 'x'.repeat(200)]: {} } }), ['a??b???c??' + 'x'.repeat(70)]);
+  // Uçtan uca (ana makine yolu): denemenin sonucuna ve özete girer; modelUsage yoksa alan da yoktur.
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    const want = ['claude-haiku-5-5', 'claude-other-9[1m]', 'evil??id??' + 'x'.repeat(70)];
+    const r = withEnv({ FAKE_MODE: 'claude-review-models' }, () => evaluate(claudeArgsFor, load('review-readonly'), outDir));
+    assert.strictEqual(r.pass, true, JSON.stringify(r));
+    assert.deepStrictEqual(r.modelsReported, want);
+    const plain = withEnv({ FAKE_MODE: 'claude-review' }, () => evaluate(claudeArgsFor, load('review-readonly'), outDir));
+    assert.ok(!('modelsReported' in plain), JSON.stringify(plain));
+    const a = { ...claudeArgsFor, repeats: 1 };
+    const s = runModule.summaryOf({ a, stamp: '2026-01-01', taskVersions: {}, results: [plain, r, { ...r, modelsReported: ['claude-haiku-5-5', 'zz'] }], tasks: [load('review-readonly')], environment: null });
+    assert.deepStrictEqual(s.modelsReported, [...want, 'zz'].sort());
+    assert.ok(!('modelsReported' in runModule.summaryOf({ a, stamp: '2026-01-01', taskVersions: {}, results: [plain], tasks: [load('review-readonly')], environment: null })));
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
 });
