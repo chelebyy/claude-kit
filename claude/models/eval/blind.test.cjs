@@ -324,10 +324,38 @@ test('paketleme: model çalıştıktan sonra çalıştırıcının iki kez durdu
     blind.pack({ dirs: [a], out, key, seed: 3, resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
     assert.deepStrictEqual(fs.readdirSync(path.join(out, 't1')), ['A.md']);
     assert.strictEqual(fs.readFileSync(path.join(out, 't1', 'A.md'), 'utf8').includes('left over'), false);
+    // Not açma ve yazma aynı kuralı kullanır: pakete girmeyen deneme için not aranmaz, ona not da yazılamaz.
+    const k = JSON.parse(fs.readFileSync(key, 'utf8'));
+    const opts = { resultsRoot: root, tasksRoot: path.join(root, 'tasks') };
+    const byDir = blind.unblind({ 't1/A': { claims: { c1: true } } }, k, opts);
+    blind.writeGrades(byDir, 'g', root, k.secret, path.join(root, 'tasks'));
+    assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(a, 'grades-g.json'), 'utf8')).grades), ['t1#1']);
+    assert.throws(() => blind.writeGrades({ 'r-a': { ...byDir['r-a'], 't1#2': byDir['r-a']['t1#1'] } }, 'h', root, k.secret, path.join(root, 'tasks')), /t1#2 özette ölçülmüş bir deneme değil/);
     // Cevap dosyası hiç yazılmamış olsa da paketleme durmaz.
     fs.rmSync(path.join(a, 't1.run2.md'));
     blind.pack({ dirs: [a], out: path.join(root, 'pkg2'), key: path.join(root, 'key2.json'), seed: 3, resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
     assert.deepStrictEqual(fs.readdirSync(path.join(root, 'pkg2', 't1')), ['A.md']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('bütün rubrikli denemeleri errorAfterModelTwice olan model için de imzalı (boş) not dosyası yazılır; temiz modelin notları da yazılır', () => {
+  const root = tmp();
+  try {
+    const a = makeResults(root, 'r-a', 'gpt-x', [['t1', 1, 'found it']]);
+    const b = makeResults(root, 'r-b', 'gpt-y', [['t1', 1, '']]);
+    const sf = path.join(b, 'summary.json');
+    const s = JSON.parse(fs.readFileSync(sf, 'utf8'));
+    s.tasks[0] = { id: 't1', run: 1, pass: false, errorAfterModelTwice: true, error: 'ENOSPC' };
+    fs.writeFileSync(sf, JSON.stringify(s));
+    const key = path.join(root, 'key.json');
+    blind.pack({ dirs: [a, b], out: path.join(root, 'pkg'), key, seed: 3, resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    const k = JSON.parse(fs.readFileSync(key, 'utf8'));
+    const byDir = blind.unblind({ 't1/A': { claims: { c1: true } } }, k, { resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    assert.deepStrictEqual(Object.keys(byDir).sort(), ['r-a', 'r-b']);
+    assert.deepStrictEqual(byDir['r-b'], {});
+    blind.writeGrades(byDir, 'g', root, k.secret, path.join(root, 'tasks'));
+    assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(a, 'grades-g.json'), 'utf8')).grades), ['t1#1']);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(b, 'grades-g.json'), 'utf8')).grades, {});
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

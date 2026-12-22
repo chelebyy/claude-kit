@@ -141,6 +141,16 @@ function parseBackend(a) {
   }
 }
 
+// Adayın ve kontrol süreçlerinin çıktısı adayın elindedir. spawnSync akışı maxBuffer'a kadar belleğe alır ve sınır
+// aşılınca süreci öldürüp ENOBUFS döndürür: bu süreçlerde sınır, okunacak en büyük geçerli çıktının hemen üstüne
+// çekilir (bayt; aşağıdaki karakter sınırlarının UTF-8 karşılığından büyük). Sınırı aşan çalıştırma hatayla bitmiş
+// sayılır: adayda "son mesaj yok" ya da başarısızlık, kontrolde başarısızlık.
+// - claude: sonuç nesnesi en çok CLAUDE_OUTPUT_MAX (8 MB) karakterdir; daha büyüğü zaten cevap sayılmaz.
+// - codex: --json olay akışının bilinen bir üst sınırı yok (hiçbir sonuç klasörü onu saklamaz); sınır bu yüzden
+//   geniş tutulur. Risk azalır, kapanmaz.
+// - check: sonuç çerçevesi en çok RESULTS_MAX (16 MB) karakterdir.
+const CAPTURE_MAX = Object.freeze({ claude: 32 * 1024 * 1024, codex: 64 * 1024 * 1024, check: 64 * 1024 * 1024 });
+
 function run(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, maxBuffer: 256 * 1024 * 1024, ...opts });
   return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', error: r.error };
@@ -815,9 +825,18 @@ function driverScript(task, proc) {
 }
 // Standart çıktıdaki çerçeve: tam olarak bir tane olmalı; sonuç dosyasıyla aynı sınırlar.
 function readFrame(stdout) {
-  const frames = String(stdout || '').split(/\r?\n/).filter(l => l.startsWith(FRAME));
-  if (frames.length !== 1) return { failure: frames.length ? `${frames.length} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
-  const text = frames[0].slice(FRAME.length);
+  // Satırlar tek tek taranır (çıktı tek bir diziye bölünmez): modelin kodu aynı süreçte çalışır ve çıktıyı satır
+  // sonlarıyla doldurabilir. Yalnızca ilk çerçeve saklanır, ötekiler sayılır.
+  const out = String(stdout || '');
+  let count = 0, first = null;
+  for (let i = 0; i <= out.length;) {
+    let j = out.indexOf('\n', i);
+    if (j < 0) j = out.length;
+    if (out.startsWith(FRAME, i) && ++count === 1) first = out.slice(i, j > i && out.charCodeAt(j - 1) === 13 ? j - 1 : j);
+    i = j + 1;
+  }
+  if (count !== 1) return { failure: count ? `${count} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
+  const text = first.slice(FRAME.length);
   if (text.length > RESULTS_MAX) return { failure: 'result frame too large' };
   const shape = jsonShapeProblem(text);
   if (shape) return { failure: `result frame rejected: ${shape}` };
@@ -1282,8 +1301,9 @@ function codexConfigAbove(dir) {
 function sandboxed(work, exe, args, timeout, input) {
   const sb = (testHooks.sandboxCommand || testHooks.codexCommand || codexCommand)();
   const argv = [...sb.pre, 'sandbox', '-P', ':workspace', '-C', work, exe, ...args];
-  if (IS_WIN) return run(sb.cmd, argv, { cwd: work, timeout, input });
-  if (input === undefined) return runGroup(sb.cmd, argv, { cwd: work, timeout });
+  const maxBuffer = CAPTURE_MAX.check;
+  if (IS_WIN) return run(sb.cmd, argv, { cwd: work, timeout, input, maxBuffer });
+  if (input === undefined) return runGroup(sb.cmd, argv, { cwd: work, timeout, maxBuffer });
   // Linux: spawnSync'in `input`'u alt sürece socketpair olarak verilir; codex'in Linux sandbox'ı
   // içindeki node bu soketi okuyamaz (betik ulaşmaz, `node -` boş betik çalıştırır). Girdi bu yüzden
   // çalışma klasörünün dışındaki geçici bir dosyadan, normal dosya tanımlayıcısı olarak verilir.
@@ -1293,7 +1313,7 @@ function sandboxed(work, exe, args, timeout, input) {
   try {
     fs.writeFileSync(file, input, { mode: 0o600 });
     fd = fs.openSync(file, 'r');
-    return runGroup(sb.cmd, argv, { cwd: work, timeout, stdio: [fd, 'pipe', 'pipe'] });
+    return runGroup(sb.cmd, argv, { cwd: work, timeout, maxBuffer, stdio: [fd, 'pipe', 'pipe'] });
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1410,7 +1430,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       // onStart: model başlatılmadan hemen önce çağrılır. Sonraki her beklenmeyen hata (indirme, temizlik dahil)
       // "model çalıştıktan sonra" sayılır (evaluate'teki errorAfterModel).
       osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, agentArgs: args, readOnly: openshellReadOnly(task),
-        timeoutSec: task.timeoutSec || 600, work, onStart: () => { ctx.modelRan = true; } });
+        timeoutSec: task.timeoutSec || 600, work, maxBuffer: CAPTURE_MAX[isClaude ? 'claude' : 'codex'], onStart: () => { ctx.modelRan = true; } });
       // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
       if (osRun.cleanupError) ctx.osCleanup = [osRun.cleanupError];
       if (osRun.envError) return { id: task.id, run: task.run || 1, kind: task.kind, environmentError: `OpenShell: ${osRun.envError}; not a model result.`, pass: null };
@@ -1421,7 +1441,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       const t0 = Date.now();
       ctx.modelRan = true;
       // Claude Code çalışma klasörünü cwd'den alır (Codex -C ile).
-      r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, ...(isClaude ? { cwd: work } : {}) });
+      r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, maxBuffer: CAPTURE_MAX[isClaude ? 'claude' : 'codex'], ...(isClaude ? { cwd: work } : {}) });
       durationMs = Date.now() - t0;
     }
     // OpenShell'de hesap kimliği, WSL hazırlık yolları ve sandbox'ın çalışma klasörü de yer tutucuyla yazılır.
@@ -2051,5 +2071,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

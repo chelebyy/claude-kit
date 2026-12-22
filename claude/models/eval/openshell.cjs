@@ -141,6 +141,10 @@ const layerProbe = readOnly => 'const fs=require("fs");const D=e=>e&&["EACCES","
 const WORK_MAX_ENTRIES = 20000;
 const WORK_MAX_BYTES = 256 * 1024 * 1024;
 const ANSWER_MAX = 8 * 1024 * 1024;
+// Adayın elindeki çıktılar için yakalama sınırları (bayt; spawnSync sınırda süreci öldürür, ENOBUFS). Döküm: en çok
+// WORK_MAX_ENTRIES girdi beklenir, daha büyük bir döküm zaten sınırı aşmıştır. Kontrol: run.cjs CAPTURE_MAX.check ile aynı.
+const LISTING_CAPTURE_MAX = 32 * 1024 * 1024;
+const CHECK_CAPTURE_MAX = 64 * 1024 * 1024;
 // Model çalışmasından sonra tek tek indirilen (fixture'dakinden farklı) dosya sayısının sınırı.
 const DOWNLOAD_MAX_FILES = 2000;
 const DELETE_WAIT_MS = 60000;
@@ -209,7 +213,10 @@ function realSpawn(distro) {
 // Aynı kod hem sandbox'ta (aday ya da kontrol sandbox'ı) hem WSL'de (indirilen kopya) çalışır; türler ve bağlantı
 // sayısı Linux tarafında okunur (\\wsl$ üzerinden Windows'un gördüğü türe güvenilmez).
 function manifest(run, root, limits = false) {
-  const l = run([BIN.find, root, '-mindepth', '1', '-printf', '%y\\t%n\\t%s\\t%P\\0']);
+  // Sınır istendiğinde (adayın klasörü) dökümün kendisi de sınırlı yakalanır.
+  const cap = limits ? { maxBuffer: LISTING_CAPTURE_MAX } : undefined;
+  const l = run([BIN.find, root, '-mindepth', '1', '-printf', '%y\\t%n\\t%s\\t%P\\0'], cap);
+  if (limits && l.error && l.error.code === 'ENOBUFS') return { tooLarge: 'listing larger than ' + LISTING_CAPTURE_MAX + ' bytes' };
   if (l.error || l.status !== 0) return { error: 'listing failed (' + (l.error ? l.error.code || l.error.message : 'exit ' + l.status) + ')' };
   const entries = new Map();
   let bytes = 0;
@@ -229,7 +236,7 @@ function manifest(run, root, limits = false) {
     if (limits && entries.size > WORK_MAX_ENTRIES) return { tooLarge: 'more than ' + WORK_MAX_ENTRIES + ' entries' };
   }
   if (limits && (entries.size > WORK_MAX_ENTRIES || bytes > WORK_MAX_BYTES)) return { tooLarge: entries.size + ' entries, ' + bytes + ' bytes' };
-  const h = run([BIN.find, root, '-mindepth', '1', '-type', 'f', '-exec', BIN.sha256sum, '-z', '--', '{}', '+']);
+  const h = run([BIN.find, root, '-mindepth', '1', '-type', 'f', '-exec', BIN.sha256sum, '-z', '--', '{}', '+'], cap);
   if (h.error || h.status !== 0) return { error: 'hashing failed (' + (h.error ? h.error.code || h.error.message : 'exit ' + h.status) + ')' };
   const prefix = root.endsWith('/') ? root : root + '/';
   const sums = new Map();
@@ -517,16 +524,16 @@ class OpenShellSession {
   }
 
   // --no-login-shell: sandbox kullanıcısının başlangıç dosyaları (aday HOME'a yazabilir) komuttan önce çalışmasın.
-  exec(box, argv, { workdir, input, timeoutMs } = {}) {
+  exec(box, argv, { workdir, input, timeoutMs, maxBuffer } = {}) {
     return this.cli(['sandbox', 'exec', '-n', box.name, '--no-tty', '--no-login-shell', ...(workdir ? ['--workdir', workdir] : []), '--', ...argv],
-      { timeout: timeoutMs || STEP_TIMEOUT_MS, ...(input !== undefined ? { input } : {}) });
+      { timeout: timeoutMs || STEP_TIMEOUT_MS, ...(input !== undefined ? { input } : {}), ...(maxBuffer ? { maxBuffer } : {}) });
   }
   // --no-git-ignore her zaman: yoksa CLI kaynak klasörde git çalıştırır; modelin bıraktığı bir .git/config
   // (core.fsmonitor) WSL'de komut çalıştırabilirdi (ölçüldü, 2026-11-28). /mnt/c yerine her zaman WSL dosya sistemi.
   upload(box, lin, dest) { return this.cli(['sandbox', 'upload', '--no-git-ignore', box.name, lin, dest], { timeout: STEP_TIMEOUT_MS }); }
   download(box, src, lin) { return this.cli(['sandbox', 'download', box.name, src, lin], { timeout: STEP_TIMEOUT_MS }); }
-  inBox(box) { return argv => this.exec(box, argv); }
-  onHost() { return argv => this.call(argv, { timeout: STEP_TIMEOUT_MS }); }
+  inBox(box) { return (argv, o) => this.exec(box, argv, o); }
+  onHost() { return (argv, o) => this.call(argv, { timeout: STEP_TIMEOUT_MS, ...o }); }
 
   probe(box, argv, script) {
     const r = this.exec(box, [...argv, '-'], { input: script });
@@ -608,7 +615,8 @@ class OpenShellSession {
 
   // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.
   // onStart: model başlatılmadan hemen önce çağrılır (çağıran, sonraki hataları "model çalıştıktan sonra" sayar).
-  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work, onStart }, holder) {
+  // maxBuffer: adayın stdout ve stderr'i için yakalama sınırı (run.cjs CAPTURE_MAX).
+  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work, onStart, maxBuffer }, holder) {
     const args = agentArgs || codexArgs;
     if (!Array.isArray(args)) return { envError: 'candidate arguments are missing' };
     let tree;
@@ -628,7 +636,7 @@ class OpenShellSession {
     const argv = [BIN.timeout, '-k', '10', String(T), ...layerArgv(readOnly), BIN.node, this.kind.start, ...args];
     if (onStart) onStart();
     const t0 = Date.now();
-    const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs });
+    const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs, maxBuffer });
     const durationMs = Date.now() - t0;
     // Zaman aşımı yalnızca süre gerçekten dolduysa: 124/137'yi modelin komutu da döndürebilir.
     const timedOut = Boolean(x.error && x.error.code === 'ETIMEDOUT') || ((x.status === 124 || x.status === 137) && durationMs >= T * 1000);
@@ -712,7 +720,7 @@ class OpenShellSession {
       if (script !== undefined) {
         const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--no-experimental-sqlite', '-'];
         const t0 = Date.now();
-        const r = this.exec(box, argv, { workdir: t.sb, input: script, timeoutMs: ms + this.marginMs });
+        const r = this.exec(box, argv, { workdir: t.sb, input: script, timeoutMs: ms + this.marginMs, maxBuffer: CHECK_CAPTURE_MAX });
         const elapsed = Date.now() - t0;
         if ((r.error && r.error.code === 'ETIMEDOUT') || ((r.status === 124 || r.status === 137) && elapsed >= ms)) return { passed: false, timedOut: true };
         return { passed: !r.error && r.status === 0, stdout: r.stdout };
@@ -721,7 +729,7 @@ class OpenShellSession {
       if (cmd !== 'node') return { sandboxError: 'the OpenShell backend runs only node check commands' };
       const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--allow-fs-write=' + t.sb, ...rest];
       const t0 = Date.now();
-      const r = this.exec(box, argv, { workdir: t.sb, timeoutMs: ms + this.marginMs });
+      const r = this.exec(box, argv, { workdir: t.sb, timeoutMs: ms + this.marginMs, maxBuffer: CHECK_CAPTURE_MAX });
       const elapsed = Date.now() - t0;
       if ((r.error && r.error.code === 'ETIMEDOUT') || ((r.status === 124 || r.status === 137) && elapsed >= ms)) return { passed: false, timedOut: true };
       const passed = !r.error && r.status === 0;
@@ -819,4 +827,4 @@ class OpenShellSession {
 
 module.exports = { OpenShellSession, bridgeArgv, hostKind, resolveOnPath, nativeSpawn, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, WRITE_LAYER_PY, LAYER_WRITABLE_BASE,
   layerWritable, layerArgv, layerProbe, WRITE_LAYER_DIGEST_INPUT, XFER_SCRIPT, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
-  IMAGE_CODEX, IMAGE_START, IMAGE_CLAUDE, IMAGE_CLAUDE_START, CLAUDE_ENV_PROBE, AGENTS, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES };
+  IMAGE_CODEX, IMAGE_START, IMAGE_CLAUDE, IMAGE_CLAUDE_START, CLAUDE_ENV_PROBE, AGENTS, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES, LISTING_CAPTURE_MAX, CHECK_CAPTURE_MAX };

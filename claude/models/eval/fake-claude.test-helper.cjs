@@ -66,6 +66,16 @@ if (mode === 'claude-fix') {
     ? `{"type":"result","is_error":false,"result":"${'x'.repeat(8 * 1024 * 1024)}","usage":${JSON.stringify(usage)}}`
     : `{"type":"result","is_error":false,"result":"Fixed.","extra":[${'0,'.repeat(2000001)}0],"usage":${JSON.stringify(usage)}}`);
   for (let off = 0; off < big.length;) off += fs.writeSync(1, big, off);
+} else if (mode === 'claude-flood-stdout' || mode === 'claude-flood-stderr') {
+  // Düzeltmeyi yapar; sonra yakalama sınırından (32 MB) büyük bir çıktı yazar. stderr'de: önce geçerli bir sonuç yazılmıştır.
+  const f = path.join(process.cwd(), 'paginate.js');
+  if (fs.existsSync(f)) fs.writeFileSync(f, fs.readFileSync(f, 'utf8')
+    .replace('Math.floor(items.length / pageSize)', 'Math.ceil(items.length / pageSize)')
+    .replace('const start = page * pageSize;', 'const start = (page - 1) * pageSize;'));
+  const fd = mode === 'claude-flood-stderr' ? 2 : 1;
+  if (fd === 2) fs.writeSync(1, JSON.stringify({ type: 'result', is_error: false, result: 'Fixed.', usage, total_cost_usd: 0.1 }));
+  const chunk = Buffer.alloc(1024 * 1024, 120);
+  try { for (let i = 0; i < 40; i++) for (let off = 0; off < chunk.length;) off += fs.writeSync(fd, chunk, off); } catch {} // EPIPE: okuyan taraf sınırda kapattı
 } else if (mode === 'claude-garbage') {
   process.stdout.write('not json at all');
 }

@@ -3219,3 +3219,140 @@ test('OpenShell klasör dökümü girdi sınırını okurken dener: sınır aş�
   assert.ok(!got.error && !got.tooLarge, JSON.stringify(got).slice(0, 200));
   assert.strictEqual(got.entries.size, osb.WORK_MAX_ENTRIES);
 });
+
+// Sahte gateway'i çağırırken verilen seçenekleri kaydeden oturum (yakalama sınırları).
+function recordingSpawn(seen) {
+  return (argv, opts = {}) => {
+    seen.push({ argv, maxBuffer: opts.maxBuffer });
+    return require('child_process').spawnSync(process.execPath, [FAKE_OS, ...argv], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
+  };
+}
+
+test('adayın elindeki çıktılar sınırlı yakalanır: aday ve kontrol süreçleri, çalışma klasörünün dökümü', () => {
+  const MB = 1024 * 1024;
+  assert.deepStrictEqual(runModule.CAPTURE_MAX, { claude: 32 * MB, codex: 64 * MB, check: 64 * MB });
+  assert.ok(runModule.CAPTURE_MAX.claude > 3 * runModule.CLAUDE_OUTPUT_MAX && runModule.CAPTURE_MAX.check > 3 * runModule.RESULTS_MAX, 'sınır, geçerli en büyük çıktının UTF-8 karşılığından büyük olmalı');
+  assert.strictEqual(osb.CHECK_CAPTURE_MAX, runModule.CAPTURE_MAX.check);
+  const capOf = (seen, pred) => seen.filter(c => pred(c.argv)).map(c => c.maxBuffer);
+  const isExec = a => a[0] === 'openshell' && a[1] === 'sandbox' && a[2] === 'exec';
+  const listing = a => isExec(a) && a.includes(osb.BIN.find);
+  // Claude adayı: başlatma 32 MB; kontrol süreci 64 MB; adayın klasörünün dökümü 32 MB.
+  const seenC = [];
+  const c = runOsClaude('claude-fix', 'fix-pagination', {}, { spawn: recordingSpawn(seenC) });
+  assert.strictEqual(c.r.pass, true, JSON.stringify(c.r));
+  assert.deepStrictEqual(capOf(seenC, a => isExec(a) && a.includes(osb.IMAGE_CLAUDE_START)), [32 * MB]);
+  // Model başlamadan önceki döküm çalıştırıcının kendi yüklediği fixture'ı doğrular (sınırsız); sonrakiler adayın bıraktığıdır.
+  const started = seenC.findIndex(c => isExec(c.argv) && c.argv.includes(osb.IMAGE_CLAUDE_START));
+  const work = capOf(seenC.slice(started + 1), a => listing(a) && a.includes(osb.SB_WORK));
+  assert.ok(work.length >= 4 && work.every(m => m === osb.LISTING_CAPTURE_MAX), JSON.stringify(work));
+  // Kontrol sandbox'ının kendi izin denemesi (/sandbox/probe, çalıştırıcının betiği) adayın kodunu çalıştırmaz.
+  const checks = capOf(seenC, a => isExec(a) && a.includes('--permission') && !a.includes('--allow-fs-read=/sandbox/probe'));
+  assert.ok(checks.length >= 1 && checks.every(m => m === 64 * MB), JSON.stringify(checks));
+  // Codex adayı: başlatma 64 MB.
+  const seenX = [];
+  const x = runOs('fix', 'fix-pagination', {}, { spawn: recordingSpawn(seenX) });
+  assert.strictEqual(x.r.pass, true, JSON.stringify(x.r));
+  assert.deepStrictEqual(capOf(seenX, a => isExec(a) && a.includes(osb.IMAGE_START)), [64 * MB]);
+  // Sürücülü kontrol (betik standart girdiden): o süreç de 64 MB.
+  const t = driverTask();
+  try {
+    const seenD = [];
+    const d = runOs('fix', t, {}, { spawn: recordingSpawn(seenD) });
+    assert.strictEqual(d.r.checkPassed, true, JSON.stringify(d.r));
+    const driven = capOf(seenD, a => isExec(a) && a.includes('--permission') && !a.includes('--allow-fs-read=/sandbox/probe') && a[a.length - 1] === '-');
+    assert.ok(driven.length >= 1 && driven.every(m => m === 64 * MB), JSON.stringify(driven));
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+  // Döküm: sınır istenince yakalama sınırı verilir ve aşılması "çok büyük"tür; sınırsız dökümde (kontrol klasörü) verilmez.
+  const calls = [];
+  const enobufs = (argv, o) => { calls.push(o); return { status: null, stdout: '', error: Object.assign(new Error('spawnSync ENOBUFS'), { code: 'ENOBUFS' }) }; };
+  assert.deepStrictEqual(osb.manifest(enobufs, '/sandbox/work', true), { tooLarge: `listing larger than ${osb.LISTING_CAPTURE_MAX} bytes` });
+  assert.deepStrictEqual(calls, [{ maxBuffer: osb.LISTING_CAPTURE_MAX }]);
+  calls.length = 0;
+  assert.deepStrictEqual(osb.manifest(enobufs, '/sandbox/work', false), { error: 'listing failed (ENOBUFS)' });
+  assert.deepStrictEqual(calls, [undefined]);
+});
+
+test('yakalama sınırını aşan aday çıktısı sayılan bir sonuçtur: stdout taşması "son mesaj yok", geçerli cevaptan sonra stderr taşması başarısızlık', () => {
+  // OpenShell: 40 MB stdout. Süreç sınırda durdurulur; kalan çıktı ayrıştırılmaz.
+  const out = runOsClaude('claude-flood-stdout', 'fix-pagination');
+  assert.strictEqual(out.r.pass, null, JSON.stringify(out.r).slice(0, 300));
+  assert.strictEqual(out.r.noFinalMessage, true);
+  assert.ok(!out.r.errorAfterModel && !('error' in out.r), JSON.stringify(out.r).slice(0, 300));
+  assert.match(out.r.environmentError, /failed \(ENOBUFS\).*without a final message/);
+  assert.ok(out.files['fix-pagination.stderr.txt'].length < 20000);
+  assert.deepStrictEqual(out.boxes, [], 'sandbox silinmiş olmalı');
+  // OpenShell: geçerli bir sonuç yazıp stderr'i taşıran aday. Cevap var: "ölçülmedi" olamaz, başarısızlıktır.
+  const err = runOsClaude('claude-flood-stderr', 'fix-pagination');
+  assert.strictEqual(err.r.pass, false, JSON.stringify(err.r).slice(0, 300));
+  assert.ok(!err.r.noFinalMessage && !err.r.errorAfterModel && !('error' in err.r), JSON.stringify(err.r).slice(0, 300));
+  assert.strictEqual(err.files['fix-pagination.md'], 'Fixed.');
+  assert.ok(err.files['fix-pagination.stderr.txt'].length < 20000);
+  // Ana makine yolu: aynı sınır, aynı sonuç.
+  for (const [mode, want] of [['claude-flood-stdout', null], ['claude-flood-stderr', false]]) {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+    try {
+      const r = withEnv({ FAKE_MODE: mode }, () => evaluate(claudeArgsFor, load('sec-review-auth'), outDir));
+      assert.strictEqual(r.pass, want, mode + ' ' + JSON.stringify(r).slice(0, 300));
+      assert.strictEqual(Boolean(r.noFinalMessage), want === null, mode);
+      assert.ok(!r.errorAfterModel && !('error' in r), mode);
+      // Süreç sınırda durduruldu (40 MB'ın tamamı okunmadı): çıkış kodu yok.
+      if (want === false) assert.strictEqual(r.exitStatus, null, mode);
+      else assert.match(r.environmentError, /ENOBUFS/, mode);
+    } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+  }
+});
+
+test('kontrol çıktısındaki çerçeve satırlar bölünmeden taranır: satır sonu seli, CRLF ve birden çok çerçeve', () => {
+  const F = runModule.FRAME;
+  // Eski davranışla (satırlara bölüp süzme) aynı sonuçlar.
+  const old = stdout => {
+    const frames = String(stdout || '').split(/\r?\n/).filter(l => l.startsWith(F));
+    if (frames.length !== 1) return { failure: frames.length ? `${frames.length} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
+    try { return { data: JSON.parse(frames[0].slice(F.length)) }; } catch { return { failure: 'result frame is not valid JSON' }; }
+  };
+  const cases = ['', 'x', F + '[1]', F + '[1]\n', 'a\n' + F + '{"a":1}\r\nb\r\n', '\n\n' + F + '2\n\n', ' ' + F + '[1]\n', 'a' + F + '[1]\n', F + '[1]\n' + F + '[2]\n' + F + '[3]',
+    F + '\n', F + 'not json\n', '\r\n' + F + '"s"\r', undefined, null];
+  for (const c of cases) assert.deepStrictEqual(runModule.readFrame(c), old(c), JSON.stringify(c));
+  // Sınırdaki çerçeve CRLF ile bitse de kabul edilir (satır sonu çerçeveye sayılmaz); bir karakter fazlası reddedilir.
+  const edge = '"' + 'x'.repeat(runModule.RESULTS_MAX - 2) + '"';
+  assert.strictEqual(runModule.readFrame(F + edge + '\r\n').data.length, runModule.RESULTS_MAX - 2);
+  assert.strictEqual(runModule.readFrame(F + ' ' + edge + '\r\n').failure, 'result frame too large');
+  // Milyonlarca satır sonu: tek çerçeve yine bulunur, iki çerçeve yine reddedilir.
+  const flood = '\n'.repeat(8 * 1024 * 1024);
+  assert.deepStrictEqual(runModule.readFrame(flood + F + '{"ok":true}\n' + flood), { data: { ok: true } });
+  assert.match(runModule.readFrame(flood + F + '1\n' + flood + F + '2').failure, /^2 result frames/);
+  assert.match(runModule.readFrame(flood).failure, /^no result frame/);
+});
+
+test('ana makinedeki kontrol süreci de sınırlı yakalanır: sınırı aşan çıktı başarısızlıktır (komut ve sürücülü kontrol)', () => {
+  // Sahte sandbox komutu: açılış denemesi 0, izin denemesi 42 döner; asıl kontrol 70 MB yazıp 0 ile çıkar.
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'model-eval-test-cap-'));
+  const fake = path.join(dir, 'fake-sandbox.cjs');
+  fs.writeFileSync(fake, `const fs = require('fs');
+const rest = process.argv.slice(8);
+if (rest[0] === '-e') process.exit(0);
+if (rest[rest.length - 1] === '-' && rest.some(x => x.startsWith('--allow-fs-write='))) process.exit(42);
+const mb = Number(process.env.FAKE_CHECK_MB);
+const chunk = Buffer.alloc(1024 * 1024, 120);
+try { for (let i = 0; i < mb; i++) for (let off = 0; off < chunk.length;) off += fs.writeSync(1, chunk, off); } catch {}
+process.exit(0);
+`);
+  const work = path.join(dir, 'work');
+  fs.mkdirSync(work);
+  testHooks.sandboxCommand = () => ({ cmd: process.execPath, pre: [fake] });
+  try {
+    // Sınırın altında: çıkış kodu belirler (sahte komut 0 döner).
+    withEnv({ FAKE_CHECK_MB: '1' }, () => {
+      assert.deepStrictEqual(runModule.runCheck('node check.js', work, 60000), { passed: true });
+      assert.strictEqual(runModule.runCheck('node check.js', work, 60000, '0').passed, true);
+    });
+    // Sınırın üstünde: süreç durdurulur, kontrol başarısızdır; zaman aşımı sayılmaz.
+    withEnv({ FAKE_CHECK_MB: '70' }, () => {
+      assert.deepStrictEqual(runModule.runCheck('node check.js', work, 60000), { passed: false });
+      const d = runModule.runCheck('node check.js', work, 60000, '0');
+      assert.strictEqual(d.passed, false);
+      // Yakalanan çıktı sınırı en çok bir boru parçası kadar aşar (ölçüldü: 64 KiB); 70 MB'ın tamamı okunmaz.
+      assert.ok(!d.timedOut && String(d.stdout || '').length < runModule.CAPTURE_MAX.check + 1024 * 1024, String(String(d.stdout || '').length));
+    });
+  } finally { delete testHooks.sandboxCommand; fs.rmSync(dir, { recursive: true, force: true }); }
+});
