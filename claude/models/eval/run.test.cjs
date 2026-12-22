@@ -1737,7 +1737,7 @@ test('Linux\'ta Codex adayı --backend windows ile (varsayılan dahil) reddedili
     assert.throws(() => runModule.parseArgs(codex), linuxRule);
     assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows']), linuxRule);
     assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows', '--codex-windows-sandbox', 'unelevated']), linuxRule);
-    // Claude adayı Linux'ta Windows arka ucunda kalır (OpenShell onu henüz çalıştırmaz).
+    // Claude adayı Linux'ta Windows arka ucunda da çalışabilir (kabuksuz; kabuk yalnızca OpenShell arka ucunda verilir).
     const c = runModule.parseArgs(claude);
     assert.strictEqual(c.backend, 'windows');
     assert.strictEqual(c.provider, 'claude');
@@ -2004,7 +2004,7 @@ test('OpenShell (Linux): sonuç kimliği host = linux ve dağıtımsız; ev klas
   } finally { env.cleanup(); }
 });
 
-test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude modelleri ve Windows seçenekleri reddedilir', () => {
+test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Windows seçenekleri ve Claude adayında --openshell-codex-home reddedilir', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
   try {
     const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
@@ -2021,7 +2021,7 @@ test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude mo
     assert.throws(() => runModule.parseArgs([...base, ...on, '--openshell-provider', 'Bad Name']), /--openshell-provider/);
     assert.throws(() => runModule.parseArgs([...base, ...on, '--codex-windows-sandbox', 'unelevated']), /--codex-windows-sandbox/);
     assert.throws(() => runModule.parseArgs([...base, ...on, '--codex-auth-store', 'file']), /--codex-auth-store/);
-    assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', ...on]), /Claude/);
+    assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', ...on]), /--openshell-codex-home Claude adaylarında kullanılmaz/);
     assert.throws(() => runModule.parseArgs([...base, '--openshell-image', 'x:y']), /yalnızca --backend openshell/);
     assert.throws(() => runModule.parseArgs([...base, '--backend']), /bir değer ister/);
     // Linux'ta OpenShell aynı makinede çalışır: dağıtım yok, seçenek verilirse reddedilir (sessizce yok sayılmaz).
@@ -2902,4 +2902,218 @@ test('siber güvenlik sınıflandırıcısı engeli ölçülmüş bir başarıs�
     assert.strictEqual(t.noFinalMessage, true);
   } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
   assert.strictEqual(require('./stats.cjs').scoreOf({ id: 'x', run: 1, pass: false, cyberBlocked: true }, {}, new Set(['x'])), 0, 'kör not gerekmez, puan 0');
+});
+
+// --- OpenShell arka ucunda Claude adayı (sahte OpenShell + sahte claude; gerçek CLI ya da ağ çağrılmaz) ---
+
+const claudeOsArgs = session => ({ model: 'claude-fake', effort: 'low', provider: 'claude', backend: 'openshell', dryRun: false, openshell: session });
+const claudeStartExec = calls => sub(calls, 'exec').find(c => c.includes(osb.IMAGE_CLAUDE_START));
+const CLAUDE_SESSION = { provider: 'claude-eval', agent: 'claude', accountId: undefined };
+
+function runOsClaude(mode, task, extraEnv = {}, sessionOpts = {}) {
+  const env = osEnv({ ...CLAUDE_SESSION, ...sessionOpts });
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
+      const t = typeof task === 'string' ? load(task) : task;
+      const r = evaluate(claudeOsArgs(env.session), t, outDir);
+      const files = Object.fromEntries(fs.readdirSync(outDir).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
+      return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes() };
+    });
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    env.cleanup();
+  }
+}
+
+test('OpenShell + Claude: seçenekler: sağlayıcı varsayılanı claude-eval, imaj zorunlu, --openshell-codex-home ve Codex seçenekleri reddedilir', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  const claude = ['--model', 'claude-haiku-5-5', '--effort', 'medium'];
+  const on = ['--backend', 'openshell', '--openshell-image', 'localhost/claude-kit-eval:2026-12-23'];
+  try {
+    for (const [platform, distro] of [['win32', 'Ubuntu'], ['linux', null]]) {
+      testHooks.platform = platform;
+      const a = runModule.parseArgs([...claude, ...on]);
+      assert.deepStrictEqual([a.provider, a.backend, a.openshellProvider, a.openshellDistro, a.openshellCodexHome], ['claude', 'openshell', 'claude-eval', distro, undefined], platform);
+      assert.strictEqual(runModule.parseArgs([...claude, ...on, '--openshell-provider', 'claude-alt']).openshellProvider, 'claude-alt');
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--openshell-codex-home', home]), /--openshell-codex-home Claude adaylarında kullanılmaz/);
+      assert.throws(() => runModule.parseArgs([...claude, '--backend', 'openshell']), /--openshell-image/);
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--tier', 'default']), /--tier/);
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--cyber-access-program', 'standard']), /--cyber-access-program/);
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--openshell-provider', 'Bad Name']), /--openshell-provider/);
+      // Codex adayının varsayılanı değişmedi.
+      assert.strictEqual(runModule.parseArgs(['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'default', ...on, '--openshell-codex-home', home]).openshellProvider, 'codex-eval');
+    }
+    testHooks.platform = 'darwin';
+    assert.throws(() => runModule.parseArgs([...claude, ...on]), /Windows \(WSL\) ve Linux/);
+  } finally { delete testHooks.platform; fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('OpenShell + Claude: düzeltme aday ve kontrol sandbox\'larından geçer; hesap kimliği verilmez, cevap ve kullanım JSON çıktısından okunur', () => {
+  const { r, files, calls, entries, boxes } = runOsClaude('claude-fix', 'fix-pagination');
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+  assert.strictEqual(r.checkPassed, true);
+  assert.deepStrictEqual(r.changed, ['paginate.js']);
+  assert.deepStrictEqual(r.usage, { input_tokens: 1503, cached_input_tokens: 500, output_tokens: 40, cost_usd: 0.12 });
+  assert.match(files['fix-pagination.md'], /^Fixed: floor dropped the last page/);
+  const creates = sub(calls, 'create');
+  assert.strictEqual(creates.length, 2);
+  const [cand, chk] = creates;
+  assert.strictEqual(cand[cand.indexOf('--provider') + 1], 'claude-eval');
+  // Claude adayında sandbox'a birebir verilen bir değer yok: --env-from kullanılmaz, CLI'nin ortamına da bir şey konmaz.
+  assert.ok(creates.every(c => !c.includes('--env-from') && !c.includes('--env')));
+  assert.ok(!chk.includes('--provider'));
+  assert.deepStrictEqual(entries.filter(e => e.argv && e.accountEnv), []);
+  const made = entries.filter(e => e.created);
+  assert.deepStrictEqual(made.map(m => [m.provider, JSON.stringify(m.policy)]), [['claude-eval', JSON.stringify(osb.POLICIES.candidate)], [null, JSON.stringify(osb.POLICIES.check)]]);
+  assert.ok(sub(calls, 'exec').every(c => c.includes('--no-login-shell')));
+  assert.deepStrictEqual(boxes, []);
+  assert.strictEqual(sub(calls, 'delete').length, 2);
+});
+
+test('OpenShell + Claude: aday imajdaki başlatma betiğiyle, süre sınırı ve yazma katmanının altında, kabukla ve izin sorusu olmadan çalışır', () => {
+  const task = { ...load('fix-pagination'), timeoutSec: 321 };
+  const { calls } = runOsClaude('claude-fix', task);
+  const x = claudeStartExec(calls);
+  assert.ok(x, 'claude başlatılmadı');
+  assert.ok(!calls.some(c => c.includes(osb.IMAGE_START)), 'codex başlatma betiği çağrılmamalı');
+  const cmd = x.slice(x.indexOf('--') + 1);
+  const layer = osb.layerArgv(false);
+  assert.deepStrictEqual(cmd.slice(0, 4 + layer.length + 2), [osb.BIN.timeout, '-k', '10', '321', ...layer, osb.BIN.node, osb.IMAGE_CLAUDE_START]);
+  const args = cmd.slice(4 + layer.length + 2);
+  assert.deepStrictEqual(args, runModule.openshellClaudeArgs(claudeOsArgs(null), task));
+  assert.deepStrictEqual(args, runModule.claudeArgs(claudeOsArgs(null), task));
+  assert.strictEqual(x[x.indexOf('--workdir') + 1], osb.SB_WORK);
+  assert.deepStrictEqual(args.slice(0, 8), ['-p', '--model', 'claude-fake', '--effort', 'low', '--output-format', 'json', '--no-session-persistence']);
+  assert.strictEqual(args[args.indexOf('--tools') + 1], 'Read,Edit,Write,Glob,Grep,Bash');
+  assert.strictEqual(args[args.indexOf('--permission-mode') + 1], 'bypassPermissions');
+  assert.ok(!args.includes('--permission-prompts') && !args.includes('--dangerously-skip-permissions'));
+  // Yalıtım bayrakları ana makinedekiyle aynı: ayar kaynağı yok, MCP yok, danışman kapalı.
+  assert.strictEqual(args[args.indexOf('--setting-sources') + 1], '');
+  assert.ok(args.includes('--strict-mcp-config'));
+  assert.strictEqual(args[args.indexOf('--settings') + 1], '{"advisorModel":""}');
+  // Ana makinedeki argümanlar değişmedi: kabuk yok, izinler Claude Code'da.
+  const host = runModule.claudeArgs({ model: 'claude-fake', effort: 'low' }, task);
+  assert.strictEqual(host[host.indexOf('--tools') + 1], 'Read,Edit,Write,Glob,Grep');
+  assert.strictEqual(host[host.indexOf('--permission-mode') + 1], 'acceptEdits');
+  // dry-run aynı argümanları gösterir; sandbox açılmaz.
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    const d = evaluate({ ...claudeOsArgs(null), dryRun: true }, load('review-readonly'), outDir);
+    assert.deepStrictEqual([d.backend, d.readOnly], ['openshell', true]);
+    assert.match(d.command, /^claude -p --model claude-fake .* --tools Read,Glob,Grep,Bash --permission-mode bypassPermissions /);
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('OpenShell + Claude: salt okunur görevde düzenleme araçları verilmez ve /sandbox/work yazma katmanında kapalıdır', () => {
+  const ro = runOsClaude('claude-review', 'review-readonly');
+  const x = claudeStartExec(ro.calls);
+  const cmd = x.slice(x.indexOf('--') + 1);
+  const at = cmd.indexOf(osb.BIN.python);
+  assert.ok(at > 0, 'katman yok');
+  assert.deepStrictEqual(cmd.slice(at, at + osb.layerArgv(true).length), osb.layerArgv(true));
+  assert.strictEqual(cmd[cmd.indexOf('--tools') + 1], 'Read,Glob,Grep,Bash');
+  // Katman denemesi model çalışmadan önce koştu.
+  const layered = sub(ro.calls, 'exec').filter(c => c.includes(osb.WRITE_LAYER_PY));
+  assert.deepStrictEqual(layered.map(c => c.includes(osb.IMAGE_CLAUDE_START)), [false, true]);
+  assert.match(ro.files['review-readonly.md'], /negative percent/);
+  assert.strictEqual(ro.r.readOnlyOk, true, JSON.stringify(ro.r));
+  assert.deepStrictEqual(ro.r.changed, []);
+  assert.strictEqual(ro.r.pass, true);
+});
+
+test('OpenShell + Claude: belirteç yer tutucu değilse ya da ortamda başka bir Anthropic kimlik bilgisi, uç nokta ya da sağlayıcı seçimi varsa aday başlatılmaz', () => {
+  for (const mode of ['real', 'apikey', 'baseurl', 'bedrock']) {
+    const { r, calls, boxes } = runOsClaude('claude-fix', 'fix-pagination', { FAKE_OS_CLAUDE_ENV: mode });
+    assert.strictEqual(r.pass, null, mode + ': ' + JSON.stringify(r));
+    assert.match(r.environmentError, /provider placeholder is missing or another Anthropic credential or endpoint is set/, mode);
+    assert.strictEqual(claudeStartExec(calls), undefined, mode + ': aday başlatılmamalı');
+    assert.deepStrictEqual(boxes, [], mode);
+  }
+  // Denemenin kendisi: yalnızca yer tutucu belirteç varken geçer.
+  const probe = env => require('child_process').spawnSync(process.execPath, ['-'], { input: osb.CLAUDE_ENV_PROBE, env, encoding: 'utf8' }).status;
+  const ok = { CLAUDE_CODE_OAUTH_TOKEN: 'openshell:resolve:env:v1_CLAUDE_CODE_OAUTH_TOKEN' };
+  assert.strictEqual(probe(ok), osb.PROBE_OK);
+  assert.strictEqual(probe({}), 3);
+  assert.strictEqual(probe({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-real' }), 3);
+  for (const extra of [{ ANTHROPIC_API_KEY: 'k' }, { ANTHROPIC_AUTH_TOKEN: 'openshell:resolve:env:v1_X' }, { ANTHROPIC_BASE_URL: 'https://example.invalid' }, { CLAUDE_CODE_USE_BEDROCK: '1' }, { CLAUDE_CODE_USE_VERTEX: '0' }, { ANTHROPIC_PROFILE: 'p' }]) {
+    assert.strictEqual(probe({ ...ok, ...extra }), 3, JSON.stringify(extra));
+  }
+});
+
+test('OpenShell + Claude: ağ katmanı yalnızca seçilen sağlayıcının ve yalnızca claude ikilisi için olmalı; aday türü ile sağlayıcı uyuşmazsa sandbox kullanılmaz', () => {
+  // Claude adayı, katmanı codex ikilisine açılan bir sağlayıcıyla.
+  const a = runOsClaude('claude-fix', 'fix-pagination', {}, { provider: 'codex-eval' });
+  assert.match(a.r.environmentError, /unexpected network rules/);
+  assert.strictEqual(claudeStartExec(a.calls), undefined);
+  // Codex adayı, katmanı claude ikilisine açılan bir sağlayıcıyla.
+  const b = runOs('fix', 'fix-pagination', {}, { provider: 'claude-eval' });
+  assert.match(b.r.environmentError, /unexpected network rules/);
+  assert.strictEqual(startExec(b.calls), undefined);
+  // Fazladan bir kural ya da başka bir sağlayıcının katmanı da reddedilir.
+  for (const net of ['extra', 'other-provider']) {
+    const c = runOsClaude('claude-fix', 'fix-pagination', { FAKE_OS_NET: net });
+    assert.match(c.r.environmentError, /unexpected network rules/, net);
+    assert.deepStrictEqual(c.boxes, [], net);
+  }
+});
+
+test('OpenShell + Claude: çalışma klasöründeki .codex/ modelin değişikliğidir (araç dosyası sayılmaz)', () => {
+  const { r } = runOsClaude('claude-fix-writes-codex-dir', 'fix-pagination');
+  assert.deepStrictEqual([...r.changed].sort(), ['.codex/config.toml', 'paginate.js']);
+  assert.deepStrictEqual(r.harnessFiles, []);
+});
+
+test('OpenShell + Claude: oturum yalnızca bilinen aday türlerini kabul eder; Claude adayında hesap kimliği reddedilir; kimlik kaydı claude araçlarını taşır', () => {
+  const base = { image: 'localhost/claude-kit-eval:test', spawn: () => ({ status: 0 }), platform: 'linux' };
+  assert.throws(() => new osb.OpenShellSession({ ...base, agent: 'gemini' }), /unknown OpenShell agent/);
+  assert.throws(() => new osb.OpenShellSession({ ...base, agent: 'constructor' }), /unknown OpenShell agent/);
+  assert.throws(() => new osb.OpenShellSession({ ...base, agent: 'claude', accountId: FAKE_ACCOUNT }), /takes no account id/);
+  assert.strictEqual(new osb.OpenShellSession(base).agent, 'codex');
+  const env = osEnv(CLAUDE_SESSION);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-root-'));
+  try {
+    const id = env.session.identity();
+    assert.deepStrictEqual([id.provider.name, id.provider.profile], ['claude-eval', 'claude-eval']);
+    assert.match(id.provider.profileDigest, /^[0-9a-f]{64}$/);
+    assert.deepStrictEqual(id.imageTools, { claude: '2.1.356 (Claude Code)', node: process.version, startScript: sha256hex(fs.readFileSync(path.join(__dirname, 'openshell', 'start-claude.cjs'))) });
+    assert.strictEqual(id.account, null);
+    withEnv({ FAKE_OS_START: 'other' }, () => assert.throws(() => env.session.identity(), /start-claude\.cjs in the repo/));
+    assert.deepStrictEqual(env.boxes(), []);
+    const rec = runModule.runEnvironment(claudeOsArgs(env.session), root, root + '-results');
+    assert.strictEqual(rec.backend, 'openshell');
+    assert.strictEqual(rec.isolation.claudeSettingSources, '');
+    assert.strictEqual(rec.isolation.claudeStrictMcpConfig, true);
+    assert.match(rec.isolation.claudePermissions, /^bypassed \(--permission-mode bypassPermissions\); isolation by OpenShell$/);
+    assert.deepStrictEqual(rec.isolation.args, [...runModule.OPENSHELL_CLAUDE_PERMISSIONS, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--settings', '{"advisorModel":""}']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); env.cleanup(); }
+});
+
+test('OpenShell + Claude: start-claude.cjs yalnızca yer tutucu belirteçle başlar ve Claude Code\'un ortamını kendisi kurar', () => {
+  const startClaude = path.join(__dirname, 'openshell', 'start-claude.cjs');
+  const stub = 'const cp=require("child_process");cp.spawnSync=(cmd,args,opts)=>{process.stdout.write(JSON.stringify({cmd,args,env:opts.env,stdio:opts.stdio}));return{status:7}};' +
+    'process.argv=[process.argv[0],' + JSON.stringify(startClaude) + ',"-p","--model","m"];require(' + JSON.stringify(startClaude) + ');';
+  const start = env => require('child_process').spawnSync(process.execPath, ['-e', stub], { encoding: 'utf8', env });
+  const none = start({ HOME: '/root' });
+  assert.strictEqual(none.status, 2);
+  assert.match(none.stderr, /missing provider credential: CLAUDE_CODE_OAUTH_TOKEN/);
+  assert.strictEqual(none.stdout, '');
+  // Gerçek bir belirteç (yer tutucu değil) aday tarafından okunabilirdi: başlatılmaz ve değeri yazdırılmaz.
+  const real = start({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-secret-value' });
+  assert.strictEqual(real.status, 2);
+  assert.strictEqual(real.stdout, '');
+  assert.ok(!real.stderr.includes('secret-value'));
+  const placeholder = 'openshell:resolve:env:v1_CLAUDE_CODE_OAUTH_TOKEN';
+  const ok = start({ CLAUDE_CODE_OAUTH_TOKEN: placeholder, ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_BASE_URL: 'https://example.invalid',
+    CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CONFIG_DIR: '/elsewhere', DISABLE_UPDATES: '0', ENABLE_CLAUDEAI_MCP_SERVERS: 'true',
+    NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', HOME: '/root', PATH: '/evil' });
+  assert.strictEqual(ok.status, 7, ok.stderr);
+  const got = JSON.parse(ok.stdout);
+  assert.strictEqual(got.cmd, osb.IMAGE_CLAUDE);
+  assert.deepStrictEqual(got.args, ['-p', '--model', 'm']);
+  assert.strictEqual(got.stdio, 'inherit');
+  assert.deepStrictEqual(got.env, { NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', CLAUDE_CODE_OAUTH_TOKEN: placeholder,
+    HOME: osb.SB_HOME, CLAUDE_CONFIG_DIR: osb.SB_HOME + '/.claude', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_UPDATES: '1',
+    CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_ARTIFACT: '1',
+    PATH: '/usr/local/node/bin:/usr/local/bin:/usr/bin:/bin' });
 });

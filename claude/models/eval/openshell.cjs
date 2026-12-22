@@ -18,6 +18,8 @@ const SB_HOME = '/sandbox/.home';
 const LAST_MESSAGE = SB_OUT + '/last.md';
 const IMAGE_CODEX = '/usr/local/lib/codex/bin/codex';
 const IMAGE_START = '/usr/local/lib/codex/start.cjs';
+const IMAGE_CLAUDE = '/usr/local/lib/claude/claude';
+const IMAGE_CLAUDE_START = '/usr/local/lib/claude/start.cjs';
 // Sandbox'ta ve WSL'de çalıştırılan araçlar mutlak yolla (imajda /usr salt okunurdur).
 const BIN = { node: '/usr/local/bin/node', timeout: '/usr/bin/timeout', python: '/usr/bin/python3', find: '/usr/bin/find',
   sha256sum: '/usr/bin/sha256sum', mkdir: '/usr/bin/mkdir', rm: '/usr/bin/rm', chmod: '/usr/bin/chmod',
@@ -100,6 +102,21 @@ const ISOLATION_PROBE = 'const fs=require("fs");try{fs.readdirSync("/home");proc
 // (ölçüldü, 2026-11-29). Değerler yazdırılmaz.
 const CANDIDATE_ENV_PROBE = 'const e=process.env,P=v=>typeof v==="string"&&/^openshell:resolve:env:/.test(v);' +
   'process.exit(P(e.CODEX_AUTH_ACCESS_TOKEN)&&typeof e.CODEX_ACCOUNT_ID==="string"&&e.CODEX_ACCOUNT_ID.length>0&&!P(e.CODEX_ACCOUNT_ID)?42:3)';
+// Claude adayı: uzun ömürlü giriş belirteci (claude setup-token) sağlayıcının yer tutucusu olmalı. Claude Code'un ondan
+// önce kullandığı kimlik bilgileri (ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY), başka bir uç nokta (ANTHROPIC_BASE_URL) ya
+// da başka bir sağlayıcı seçimi (CLAUDE_CODE_USE_*) sandbox'ın ortamında olmamalı: olursa aday başka bir hesapla ya da
+// başka bir uç noktayla ölçülürdü. Değerler yazdırılmaz.
+const CLAUDE_ENV_PROBE = 'const e=process.env,P=v=>typeof v==="string"&&/^openshell:resolve:env:/.test(v);' +
+  'const bad=Object.keys(e).some(k=>/^(ANTHROPIC_|CLAUDE_CODE_USE_)/.test(k));' +
+  'process.exit(P(e.CLAUDE_CODE_OAUTH_TOKEN)&&!bad?42:3)';
+// Aday türleri: sağlayıcının güvendiği ikili (imajda salt okunur bir yolda), onu başlatan betik (imajda ve depoda),
+// sandbox'a birebir verilen ortam değişkeni (yalnızca Codex'in hesap kimliği) ve ortam denemesi.
+const AGENTS = {
+  codex: { binary: IMAGE_CODEX, start: IMAGE_START, startFile: 'start.cjs', envFrom: 'CODEX_ACCOUNT_ID', envProbe: CANDIDATE_ENV_PROBE, tool: 'codex',
+    envWhat: 'provider placeholder or account id is not as expected in the sandbox' },
+  claude: { binary: IMAGE_CLAUDE, start: IMAGE_CLAUDE_START, startFile: 'start-claude.cjs', envFrom: null, envProbe: CLAUDE_ENV_PROBE, tool: 'claude',
+    envWhat: 'provider placeholder is missing or another Anthropic credential or endpoint is set in the sandbox' },
+};
 // Çalıştırıcının aktarma adımı (yazma katmanının dışında): verilen dosyaları yeni ve rastgele adlı bir klasöre
 // (/sandbox/.xfer-*) nötr adlarla (<sıra>) kopyalar. Adaydan türeyen süreçler katman yüzünden /sandbox'ta hiçbir şey
 // oluşturamaz, silemez ya da yeniden adlandıramaz: kopyalar indirilene kadar değiştirilemez. Modelin seçtiği adlar hiçbir
@@ -329,9 +346,9 @@ const tailLine = t => String(t || '').trim().split(/\r?\n/).filter(Boolean).pop(
 class OpenShellSession {
   #accountId;
 
-  // o: { distro (yalnızca Windows/WSL), image, provider, accountId (yalnızca aday için), platform (testler; varsayılan
-  //      process.platform), spawn (testler), stageRoot (testler: yerel klasör), toHost (testler), marginMs,
-  //      deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki start.cjs) }
+  // o: { distro (yalnızca Windows/WSL), image, provider, agent ('codex' varsayılan ya da 'claude'), accountId (yalnızca
+  //      Codex adayı için), platform (testler; varsayılan process.platform), spawn (testler), stageRoot (testler: yerel
+  //      klasör), toHost (testler), marginMs, deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki başlatma betiği) }
   // Hesap kimliği aday sandbox'ına birebir verilir (komut satırında değil: --env-from ile CLI'nin ortamından; WSL'de
   // WSLENV ile), kayıtlardan gizlenir ve sonuç kimliğine yalnızca izi (HMAC) yazılır.
   constructor(o) {
@@ -340,6 +357,12 @@ class OpenShellSession {
     this.distro = this.host === 'wsl' ? o.distro || 'Ubuntu' : null;
     this.image = o.image;
     this.provider = o.provider || null;
+    const agent = o.agent === undefined ? 'codex' : o.agent;
+    if (!Object.prototype.hasOwnProperty.call(AGENTS, agent)) throw new Error('unknown OpenShell agent: ' + String(agent));
+    this.agent = agent;
+    this.kind = AGENTS[agent];
+    // Hesap kimliği yalnızca Codex adayında vardır; Claude adayında verilirse hiçbir yere gitmez, bu yüzden reddedilir.
+    if (!this.kind.envFrom && o.accountId) throw new Error('the ' + agent + ' agent takes no account id');
     this.#accountId = o.accountId || null;
     this.spawn = o.spawn || (this.host === 'wsl' ? realSpawn(this.distro) : nativeSpawn());
     // Hazırlık klasörünün çalıştırıcıdan görünen yolu: WSL'de \\wsl$ üzerinden, Linux'ta aynı yol.
@@ -351,7 +374,7 @@ class OpenShellSession {
     this.halted = null;
     this.hiddenDir = o.hiddenDir || '__hidden__';
     this.resultsMax = o.resultsMax || 16 * 1024 * 1024;
-    this.startScript = o.startScript || path.join(__dirname, 'openshell', 'start.cjs');
+    this.startScript = o.startScript || path.join(__dirname, 'openshell', this.kind.startFile);
     this.runId = crypto.randomBytes(5).toString('hex');
     this.seq = 0;
     this.live = new Set();
@@ -432,11 +455,11 @@ class OpenShellSession {
     fs.writeFileSync(this.toHost(pol), policyText(POLICIES[policyKey]));
     const args = ['sandbox', 'create', '--name', name, '--from', from, '--policy', pol,
       '--label', 'model-eval-run=' + this.runId, '--no-tty', '--detach', '--no-auto-providers',
-      ...(withProvider ? ['--provider', this.provider, '--env-from', 'CODEX_ACCOUNT_ID'] : []),
+      ...(withProvider ? ['--provider', this.provider, ...(this.kind.envFrom ? ['--env-from', this.kind.envFrom] : [])] : []),
       '--', 'sleep', String(sleepSec)];
     this.live.add(name);
     const box = { name, dir };
-    const r = this.cli(args, { timeout: CREATE_TIMEOUT_MS, ...(withProvider ? { env: this.accountEnv() } : {}) });
+    const r = this.cli(args, { timeout: CREATE_TIMEOUT_MS, ...(withProvider && this.kind.envFrom ? { env: this.accountEnv() } : {}) });
     if (r.error || r.status !== 0) return { ...box, error: 'sandbox create failed (' + this.why(r) + ')' };
     // --detach Ready olunca döner (ölçüldü); yine de kısa bir süre Ready beklenir, hata durumunda hemen bırakılır.
     let j = null;
@@ -448,7 +471,7 @@ class OpenShellSession {
     }
     if (!j || j.phase !== 'Ready') return { ...box, error: 'sandbox is not ready (' + (j ? String(j.phase).slice(0, 40) : 'status unreadable') + ')' };
     // Okunan politika etkin politikadır: istenen taban politika ve sağlayıcı varsa yalnızca onun katmanı
-    // (_provider_*, yalnızca imajdaki codex ikilisi için); sağlayıcısız sandbox'ta hiçbir ağ kuralı yok.
+    // (_provider_*, yalnızca imajdaki aday ikilisi için: codex ya da claude); sağlayıcısız sandbox'ta hiçbir ağ kuralı yok.
     const { network_policies: net, ...base } = (j.policy && typeof j.policy === 'object') ? j.policy : {};
     if (j.policy_source !== 'sandbox' || canon(base) !== canon(POLICIES[policyKey])) {
       return { ...box, error: 'the sandbox policy differs from the requested policy (is a gateway-global policy active?)' };
@@ -457,7 +480,7 @@ class OpenShellSession {
     // Tam olarak bir katman ve o da seçilen sağlayıcının (başka bir _provider_* katmanı başka uç noktalar açabilirdi).
     const ownLayer = '_provider_' + String(this.provider || '').replace(/-/g, '_');
     const providerOnly = layers.length === 1 && layers.every(([k, v]) => k === ownLayer && v && Array.isArray(v.binaries) &&
-      v.binaries.length > 0 && v.binaries.every(b => b && b.path === IMAGE_CODEX));
+      v.binaries.length > 0 && v.binaries.every(b => b && b.path === this.kind.binary));
     if (withProvider ? !providerOnly : layers.length) return { ...box, error: 'the sandbox has unexpected network rules' };
     return box;
   }
@@ -575,7 +598,10 @@ class OpenShellSession {
     return res;
   }
 
-  candidate({ fixture, prompt, codexArgs, readOnly, timeoutSec, work }, holder) {
+  // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.
+  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work }, holder) {
+    const args = agentArgs || codexArgs;
+    if (!Array.isArray(args)) return { envError: 'candidate arguments are missing' };
     let tree;
     try { tree = readTree(fixture); } catch (e) { return { envError: 'fixture could not be staged (' + (e.code || e.message) + ')' }; }
     const T = timeoutSec;
@@ -585,12 +611,12 @@ class OpenShellSession {
     if (up) return { envError: up };
     const mk = this.exec(box, [BIN.mkdir, '-p', SB_OUT, SB_HOME]);
     if (mk.error || mk.status !== 0) return { envError: 'sandbox directories could not be created (' + this.why(mk) + ')' };
-    const env = this.probe(box, [BIN.node], CANDIDATE_ENV_PROBE);
-    if (env) return { envError: 'provider placeholder or account id is not as expected in the sandbox (' + env + ')' };
+    const env = this.probe(box, [BIN.node], this.kind.envProbe);
+    if (env) return { envError: this.kind.envWhat + ' (' + env + ')' };
     // Yazma katmanı her görevde (salt okunur görevde /sandbox/work de kapalı); model çalışmadan önce denenir.
     const lp = this.probe(box, [...layerArgv(readOnly), BIN.node], layerProbe(readOnly));
     if (lp) return { envError: 'write layer probe failed (' + lp + ')' };
-    const argv = [BIN.timeout, '-k', '10', String(T), ...layerArgv(readOnly), BIN.node, IMAGE_START, ...codexArgs];
+    const argv = [BIN.timeout, '-k', '10', String(T), ...layerArgv(readOnly), BIN.node, this.kind.start, ...args];
     const t0 = Date.now();
     const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs });
     const durationMs = Date.now() - t0;
@@ -748,14 +774,14 @@ class OpenShellSession {
     try {
       if (box.error) fail(box.error);
       const read = argv => { const r = this.exec(box, argv); return r.error || r.status !== 0 ? null : tailLine(r.stdout); };
-      const codex = read([IMAGE_CODEX, '--version']);
+      const tool = read([this.kind.binary, '--version']);
       const node = read([BIN.node, '--version']);
-      const st = read([BIN.sha256sum, IMAGE_START]);
-      if (!codex || !node || !st) fail('image tools could not be read');
+      const st = read([BIN.sha256sum, this.kind.start]);
+      if (!tool || !node || !st) fail('image tools could not be read');
       const start = st.split(/\s+/)[0];
       const want = sha256(fs.readFileSync(this.startScript));
-      if (start !== want) fail('the image start.cjs differs from ' + path.basename(path.dirname(this.startScript)) + '/start.cjs in the repo; rebuild the image');
-      out.imageTools = { codex, node, startScript: start };
+      if (start !== want) fail('the image ' + this.kind.start + ' differs from ' + path.basename(path.dirname(this.startScript)) + '/' + this.kind.startFile + ' in the repo; rebuild the image');
+      out.imageTools = { [this.kind.tool]: tool, node, startScript: start };
     } finally {
       const err = this.destroy(box);
       if (err) fail(err);
@@ -783,4 +809,4 @@ class OpenShellSession {
 
 module.exports = { OpenShellSession, bridgeArgv, hostKind, resolveOnPath, nativeSpawn, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, WRITE_LAYER_PY, LAYER_WRITABLE_BASE,
   layerWritable, layerArgv, layerProbe, WRITE_LAYER_DIGEST_INPUT, XFER_SCRIPT, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
-  IMAGE_CODEX, IMAGE_START, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES };
+  IMAGE_CODEX, IMAGE_START, IMAGE_CLAUDE, IMAGE_CLAUDE_START, CLAUDE_ENV_PROBE, AGENTS, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES };

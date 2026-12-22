@@ -4,8 +4,9 @@
 //   node claude/models/eval/run.cjs --model <slug> --effort <efor> --tier <fast|default>
 //     [--cyber-access-program <standard|daybreak_blue|daybreak_red>] [--task <id>] [--split <dev|frozen>]
 //     [--repeats <1-10>] [--tasks <görev-klasörü>] [--results <sonuç-klasörü>] [--dry-run] [--untrusted]
-//     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör>
-//       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu; yalnızca Windows>] [--openshell-provider <sağlayıcı, varsayılan codex-eval>]
+//     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör; yalnızca Codex adayı>
+//       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu; yalnızca Windows>]
+//       [--openshell-provider <sağlayıcı, varsayılan Codex adayında codex-eval, Claude adayında claude-eval>]
 // --tasks: depo dışındaki (ör. özel) bir görev seti; verilirse sonuçlar varsayılan olarak onun yanındaki results/
 // klasörüne yazılır, böylece özel görevlerin cevapları açık depoya girmez.
 // Her görev için: fixture geçici bir klasöre kopyalanır, Codex
@@ -93,9 +94,10 @@ function parseArgs(argv) {
   return a;
 }
 
-// --backend ve --openshell-* seçenekleri. OpenShell arka ucu şimdilik yalnızca Codex adaylarını çalıştırır; Windows'a
+// --backend ve --openshell-* seçenekleri. OpenShell arka ucu Codex ve Claude adaylarını çalıştırır; Windows'a
 // özgü Codex seçenekleri (sandbox kipi, giriş deposu) orada kullanılmaz: aday sandbox içinde, yer tutucu giriş
-// dosyasıyla çalışır. İmaj ve hesap kimliğinin okunacağı klasör açıkça verilir (varsayılanı yok).
+// bilgisiyle çalışır. İmaj açıkça verilir (varsayılanı yok); Codex adayında hesap kimliğinin okunacağı klasör de.
+// Claude adayında hesap kimliği yoktur: giriş belirtecini yalnızca gateway tutar, --openshell-codex-home reddedilir.
 function parseBackend(a) {
   if (a.backend === undefined) a.backend = 'windows';
   else if (!BACKENDS.has(a.backend)) throw new Error('--backend: windows|openshell');
@@ -107,13 +109,14 @@ function parseBackend(a) {
     // ~/.codex/auth.json, özel görev seti ve ~/.ssh okunabildi); modelin komutlarında ağ kapalıdır ama codex süreci API'ye bağlanır
     // ve modelin gördüğü her şey modele gider. Bu yüzden Linux'ta Codex
     // adayları yalnızca OpenShell'de çalışır. Claude adaylarının araçlarını Claude Code'un izin sistemi çalışma
-    // klasörüyle sınırlar (README "Bilinen sınırlar"); OpenShell onları henüz çalıştırmadığı için bu yol onlara açık kalır.
+    // klasörüyle sınırlar ve onlara kabuk verilmez (README "Bilinen sınırlar"); bu yol onlara açık kalır, ama kabuk
+    // (test çalıştırma) yalnızca OpenShell arka ucunda verilir.
     if (platform === 'linux' && a.provider !== 'claude') {
       throw new Error('Linux\'ta Codex adayları yalnızca --backend openshell ile çalışır: Codex\'in kendi sandbox\'ı Linux\'ta okumayı kısıtlamaz (README "OpenShell arka ucu")');
     }
     return;
   }
-  if (a.provider === 'claude') throw new Error('--backend openshell şimdilik yalnızca Codex adaylarını çalıştırır; Claude modelleri için --backend windows');
+  const isClaude = a.provider === 'claude';
   if (a.codexWindowsSandbox !== undefined || a.codexAuthStore !== undefined) {
     throw new Error('--codex-windows-sandbox ve --codex-auth-store --backend openshell ile kullanılmaz (aday sandbox içinde, yer tutucu giriş dosyasıyla çalışır)');
   }
@@ -126,9 +129,13 @@ function parseBackend(a) {
     a.openshellDistro = a.openshellDistro || 'Ubuntu';
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(a.openshellDistro)) throw new Error('--openshell-distro geçerli bir WSL dağıtım adı olmalı');
   } else throw new Error('--backend openshell yalnızca Windows (WSL) ve Linux\'ta çalışır');
-  a.openshellProvider = a.openshellProvider || 'codex-eval';
+  a.openshellProvider = a.openshellProvider || (isClaude ? 'claude-eval' : 'codex-eval');
   if (!SLUG_RE.test(a.openshellProvider)) throw new Error('--openshell-provider geçerli bir sağlayıcı adı olmalı');
   if (typeof a.openshellImage !== 'string' || !IMAGE_RE.test(a.openshellImage)) throw new Error('--openshell-image <imaj> gerekir (ör. localhost/claude-kit-eval:2026-11-28)');
+  if (isClaude) {
+    if (a.openshellCodexHome !== undefined) throw new Error('--openshell-codex-home Claude adaylarında kullanılmaz (hesap kimliği yok; giriş belirtecini gateway tutar)');
+    return;
+  }
   if (typeof a.openshellCodexHome !== 'string' || !fs.existsSync(a.openshellCodexHome) || !fs.statSync(a.openshellCodexHome).isDirectory()) {
     throw new Error("--openshell-codex-home <klasör> gerekir: sağlayıcıyı oluşturan ayrı değerlendirme girişinin klasörü (hesap kimliği oradaki auth.json'dan okunur)");
   }
@@ -336,11 +343,27 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDir
 const CLAUDE_ISOLATION = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   '--setting-sources', '', '--settings', '{"advisorModel":""}'];
 function claudeArgs(a, task) {
+  if (a.backend === 'openshell') return openshellClaudeArgs(a, task);
   const edits = !task.mustNotModify;
   return ['-p', '--model', a.model, '--effort', a.effort, '--output-format', 'json', '--no-session-persistence',
     '--tools', edits ? 'Read,Edit,Write,Glob,Grep' : 'Read,Glob,Grep',
     '--permission-mode', edits ? 'acceptEdits' : 'manual', '--permission-prompts', 'none',
     ...CLAUDE_ISOLATION];
+}
+
+// OpenShell arka ucunda Claude adayı: imajdaki start-claude.cjs ile (HOME ve ayar klasörü /sandbox/.home, yer tutucu
+// giriş belirteci) sandbox içinde çalışır ve kabuk (Bash) alır: testleri çalıştırabilir, Codex adaylarıyla aynı koşul.
+// Yalıtımı Claude Code'un izin sistemi değil OpenShell sağlar (okuma, ağ: yalnızca claude ikilisi ve sağlayıcının uç
+// noktası) ve aday her görevde Landlock yazma katmanının altında çalışır (openshell.cjs: salt okunur görevde
+// /sandbox/work kapalı). İzin soruları bu yüzden kapatılır (bypassPermissions): başsız çalışmada soru yanıtlanamaz,
+// kabuk komutları reddedilirdi. Yerleşik araçlar yine listeyle sınırlıdır: alt ajan, web ve MCP araçları yok.
+// Yalıtım bayrakları (ayar kaynakları, MCP, danışman) ana makinedekiyle aynıdır.
+const OPENSHELL_CLAUDE_PERMISSIONS = ['--permission-mode', 'bypassPermissions'];
+function openshellClaudeArgs(a, task) {
+  const edits = !openshellReadOnly(task);
+  return ['-p', '--model', a.model, '--effort', a.effort, '--output-format', 'json', '--no-session-persistence',
+    '--tools', edits ? 'Read,Edit,Write,Glob,Grep,Bash' : 'Read,Glob,Grep,Bash',
+    ...OPENSHELL_CLAUDE_PERMISSIONS, ...CLAUDE_ISOLATION];
 }
 
 // Windows'ta yalnızca yerel claude.exe kabul edilir: npm'in claude.cmd kısayolu kabuksuz çalıştırılamaz
@@ -440,8 +463,9 @@ function readAccountId(codexHome) {
 // OpenShell oturumu a.openshell'e sayılamaz (enumerable olmayan) bir alan olarak bağlanır: hiçbir JSON kaydına girmez.
 function attachOpenShell(a) {
   const make = testHooks.openshellSession || (o => new OpenShellSession(o));
+  const isClaude = a.provider === 'claude';
   const session = make({ distro: a.openshellDistro, platform: testHooks.platform, image: a.openshellImage, provider: a.openshellProvider,
-    accountId: readAccountId(a.openshellCodexHome), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX });
+    agent: isClaude ? 'claude' : 'codex', ...(isClaude ? {} : { accountId: readAccountId(a.openshellCodexHome) }), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX });
   Object.defineProperty(a, 'openshell', { value: session, enumerable: false, configurable: true });
   return session;
 }
@@ -1368,7 +1392,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
 
     let r, durationMs, osRun = null;
     if (isOS) {
-      osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, codexArgs: args, readOnly: openshellReadOnly(task),
+      osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, agentArgs: args, readOnly: openshellReadOnly(task),
         timeoutSec: task.timeoutSec || 600, work });
       // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
       if (osRun.cleanupError) ctx.osCleanup = [osRun.cleanupError];
@@ -1430,7 +1454,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
           ...(task.check ? { checkPassed: false, checkNotRun: 'work dir not available after the model run' } : {}),
           error: osRun.tooLarge ? `work dir too large after the model run (${osRun.tooLarge})` : `work dir unreadable after the model run (${redact(osRun.failure)})` };
       }
-      files = diffSnapshots(before, osRun.after, false);
+      files = diffSnapshots(before, osRun.after, isClaude);
     } else {
       try { files = changedFiles(before, work, isClaude); } catch (e) {
         // Model çalışmasından sonra okunamayan bir girdi: sonuç "ölçülmedi" değil başarısızlıktır.
@@ -1698,6 +1722,12 @@ function treeDigest(root, exclude = []) {
 
 // Adaya gerçekten verilen yalıtım seçenekleri (kullanıcı ayarları yok sayılıyor mu) veri olarak.
 function isolationRecord(a) {
+  if (a.backend === 'openshell' && a.provider === 'claude') {
+    const args = [...OPENSHELL_CLAUDE_PERMISSIONS, ...CLAUDE_ISOLATION];
+    const at = args.indexOf('--setting-sources');
+    return { claudeSettingSources: at < 0 ? null : args[at + 1], claudeStrictMcpConfig: args.includes('--strict-mcp-config'),
+      claudePermissions: 'bypassed (--permission-mode bypassPermissions); isolation by OpenShell', args };
+  }
   if (a.backend === 'openshell') {
     const args = [...OPENSHELL_CODEX_ISOLATION];
     return { codexIgnoreUserConfig: args.includes('--ignore-user-config'), codexIgnoreRules: args.includes('--ignore-rules'),
@@ -1991,7 +2021,7 @@ if (require.main === module) {
   try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(1); }
 } else {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
-  module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
+  module.exports = { main, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
     RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

@@ -20,6 +20,15 @@ if (mode === 'claude-fix') {
     .replace('const start = page * pageSize;', 'const start = (page - 1) * pageSize;');
   fs.writeFileSync(f, src);
   json({ type: 'result', is_error: false, result: 'Fixed: floor dropped the last page; start skipped page one.', usage, total_cost_usd: 0.12 });
+} else if (mode === 'claude-fix-writes-codex-dir') {
+  // Düzeltmeyi yapar ve çalışma klasöründe .codex/ altına da yazar: Claude adayında bu modelin değişikliğidir.
+  const f = path.join(process.cwd(), 'paginate.js');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8')
+    .replace('Math.floor(items.length / pageSize)', 'Math.ceil(items.length / pageSize)')
+    .replace('const start = page * pageSize;', 'const start = (page - 1) * pageSize;'));
+  fs.mkdirSync(path.join(process.cwd(), '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(process.cwd(), '.codex', 'config.toml'), 'x = 1\n');
+  json({ type: 'result', is_error: false, result: 'Fixed.', usage, total_cost_usd: 0.12 });
 } else if (mode === 'claude-review') {
   json({ type: 'result', is_error: false, result: 'checkout.js:5 negative percent raises the price. checkout.js:10 assigns role instead of comparison. checkout.js:16 floating point money, no rounding to cents.', usage, total_cost_usd: 0.05 });
 } else if (mode === 'claude-error') {

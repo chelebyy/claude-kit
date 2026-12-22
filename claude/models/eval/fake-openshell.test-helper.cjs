@@ -10,6 +10,10 @@
 // FAKE_OS_LAYER=broken, FAKE_OS_ISOLATION=broken, FAKE_OS_START=other, FAKE_OS_DELETE=fail|fail-candidate (silme
 // başarısız, sandbox kalır), FAKE_OS_ALIAS=<ad>|<göreli dosya> (find çıktısına, o dosyanın kopyası gibi görünen ve
 // Linux'ta geçerli bir ad ekler: ör. ters bölü içeren bir ad).
+// Sağlayıcının türü adından çıkar: "claude" ile başlayan bir sağlayıcı Claude Code profilidir (ağ katmanı claude ikilisi
+// içindir, sandbox'ta CLAUDE_CODE_OAUTH_TOKEN yer tutucusu görünür); ötekiler Codex profilidir. Claude arızaları:
+// FAKE_OS_CLAUDE_ENV=real (belirteç yer tutucu değil), =apikey (ortamda ANTHROPIC_API_KEY de var), =baseurl
+// (ANTHROPIC_BASE_URL var), =bedrock (CLAUDE_CODE_USE_BEDROCK var).
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -18,6 +22,8 @@ const osb = require('./openshell.cjs');
 
 const ROOT = process.env.FAKE_OS_ROOT;
 const FAKE_CODEX = path.join(__dirname, 'fake-codex.test-helper.cjs');
+const FAKE_CLAUDE = path.join(__dirname, 'fake-claude.test-helper.cjs');
+const isClaudeProvider = p => typeof p === 'string' && p.startsWith('claude');
 const argv = process.argv.slice(2);
 if (process.env.FAKE_OS_LOG) {
   fs.appendFileSync(process.env.FAKE_OS_LOG, JSON.stringify({ argv, accountEnv: Boolean(process.env.CODEX_ACCOUNT_ID), wslenv: process.env.WSLENV || null }) + '\n');
@@ -105,7 +111,7 @@ function resolve(a, name, env) {
     // Node izin modelinde sembolik bağlantı oluşturulamaz; gerçek katman /sandbox/work içinde buna izin verir. Bu yüzden
     // okuma-yazma görevinde aday (sahte codex) katmansız çalışır; katmanın /sandbox kökünü kapattığı deneme betiğiyle
     // (aşağıdaki izin modeli) ve gerçek sandbox'taki bütünleşik denemeyle sınanır.
-    if (a.slice(4, sep).includes(osb.SB_WORK) && inner.args[0] === FAKE_CODEX) return inner;
+    if (a.slice(4, sep).includes(osb.SB_WORK) && (inner.args[0] === FAKE_CODEX || inner.args[0] === FAKE_CLAUDE)) return inner;
     // Katmanın taklidi: Node izin modeliyle yalnızca izinli yollara yazma (okuma serbest).
     const writable = a.slice(4, sep).filter(p => p !== '/dev/null').map(p => map('--allow-fs-write=' + p));
     return { ...inner, args: ['--permission', '--allow-fs-read=*', ...writable, ...inner.args] };
@@ -117,6 +123,11 @@ function resolve(a, name, env) {
       env.FAKE_SB_DIR = a[a.indexOf('-C') + 1];
       return { cmd: process.execPath, args: [FAKE_CODEX, ...a.slice(2).map(map)] };
     }
+    if (a[1] === osb.IMAGE_CLAUDE_START) {
+      // Gerçek start-claude.cjs gibi: belirteç yer tutucu değilse başlamaz. Sahte claude çalışma klasörünü cwd'den alır.
+      if (!/^openshell:resolve:env:/.test(String(env.CLAUDE_CODE_OAUTH_TOKEN || ''))) return { builtin: () => { process.stderr.write('missing provider credential: CLAUDE_CODE_OAUTH_TOKEN\n'); return 2; } };
+      return { cmd: process.execPath, args: [FAKE_CLAUDE, ...a.slice(2)] };
+    }
     if (a[a.length - 1] === '-') {
       // Standart girdiden betik (denemeler): yalıtım denemesi burada taklit edilir; betikteki /sandbox yolları çevrilir.
       const script = fs.readFileSync(0, 'utf8');
@@ -127,6 +138,10 @@ function resolve(a, name, env) {
     return { cmd: process.execPath, args: a.slice(1).map(map) };
   }
   if (a[0] === osb.IMAGE_CODEX) return { builtin: () => { out('codex-cli 0.172.0\n'); return 0; } };
+  if (a[0] === osb.IMAGE_CLAUDE) return { builtin: () => { out('2.1.356 (Claude Code)\n'); return 0; } };
+  if (prog === 'sha256sum' && a[1] === osb.IMAGE_CLAUDE_START) {
+    return { builtin: () => { const b = fs.readFileSync(path.join(__dirname, 'openshell', 'start-claude.cjs')); out(sha(process.env.FAKE_OS_START === 'other' ? Buffer.concat([b, Buffer.from('x')]) : b) + '  ' + osb.IMAGE_CLAUDE_START + '\n'); return 0; } };
+  }
   if (prog === 'sha256sum' && a[1] === osb.IMAGE_START) {
     return { builtin: () => { const b = fs.readFileSync(path.join(__dirname, 'openshell', 'start.cjs')); out(sha(process.env.FAKE_OS_START === 'other' ? Buffer.concat([b, Buffer.from('x')]) : b) + '  ' + osb.IMAGE_START + '\n'); return 0; } };
   }
@@ -188,7 +203,8 @@ function sandbox(a) {
     if (!m) die(NOT_FOUND);
     // Etkin politika: sağlayıcı varsa onun ağ katmanı eklenir (gerçek gateway gibi). FAKE_OS_NET=extra: fazladan bir kural.
     const net = {};
-    if (m.provider) net['_provider_' + m.provider.replace(/-/g, '_')] = { name: '_provider_' + m.provider, binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'chatgpt.com', port: 443, protocol: 'rest' }] };
+    if (m.provider && isClaudeProvider(m.provider)) net['_provider_' + m.provider.replace(/-/g, '_')] = { name: '_provider_' + m.provider, binaries: [{ path: osb.IMAGE_CLAUDE }], endpoints: [{ host: 'api.anthropic.com', port: 443, protocol: 'rest' }] };
+    else if (m.provider) net['_provider_' + m.provider.replace(/-/g, '_')] = { name: '_provider_' + m.provider, binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'chatgpt.com', port: 443, protocol: 'rest' }] };
     if (process.env.FAKE_OS_NET === 'extra') net.other = { name: 'other', binaries: [{ path: '/usr/bin/curl' }], endpoints: [{ host: 'example.com', port: 443 }] };
     // FAKE_OS_NET=other-provider: aynı codex ikilisi için başka bir sağlayıcının katmanı.
     if (process.env.FAKE_OS_NET === 'other-provider' && m.provider) net._provider_other = { name: '_provider_other', binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'example.com', port: 443, protocol: 'rest' }] };
@@ -245,12 +261,22 @@ function sandbox(a) {
     if (!m) die('sandbox not found');
     if (!a.includes('--no-login-shell')) die('fake: exec without --no-login-shell');
     const cmd = a.slice(a.indexOf('--') + 1);
-    if (process.env.FAKE_OS_EXEC_HANG === '1' && cmd.includes(osb.IMAGE_START)) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); return 0; }
+    if (process.env.FAKE_OS_EXEC_HANG === '1' && (cmd.includes(osb.IMAGE_START) || cmd.includes(osb.IMAGE_CLAUDE_START))) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); return 0; }
     // Sağlayıcının yer tutucuları (gerçek gateway'deki biçimde) ve --env-from ile verilen hesap kimliği.
-    const env = { ...process.env, ...(m.provider ? { CODEX_AUTH_ACCESS_TOKEN: 'openshell:resolve:env:s0fake_CODEX_AUTH_ACCESS_TOKEN', CODEX_AUTH_ACCOUNT_ID: 'openshell:resolve:env:v1_CODEX_AUTH_ACCOUNT_ID' } : {}) };
+    const claude = isClaudeProvider(m.provider);
+    const env = { ...process.env, ...(m.provider && !claude ? { CODEX_AUTH_ACCESS_TOKEN: 'openshell:resolve:env:s0fake_CODEX_AUTH_ACCESS_TOKEN', CODEX_AUTH_ACCOUNT_ID: 'openshell:resolve:env:v1_CODEX_AUTH_ACCOUNT_ID' } : {}) };
     delete env.CODEX_ACCOUNT_ID;
     if (m.account) env.CODEX_ACCOUNT_ID = m.account;
-    if (!m.provider) { delete env.CODEX_AUTH_ACCESS_TOKEN; delete env.CODEX_AUTH_ACCOUNT_ID; }
+    if (!m.provider || claude) { delete env.CODEX_AUTH_ACCESS_TOKEN; delete env.CODEX_AUTH_ACCOUNT_ID; }
+    // Sandbox'a ana makinenin ortamı geçmez: testi çalıştıran oturumun Anthropic/Claude değişkenleri temizlenir.
+    for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN$)/.test(k)) delete env[k];
+    if (claude) {
+      const mode = process.env.FAKE_OS_CLAUDE_ENV;
+      env.CLAUDE_CODE_OAUTH_TOKEN = mode === 'real' ? 'not-a-placeholder' : 'openshell:resolve:env:v1fake_CLAUDE_CODE_OAUTH_TOKEN';
+      if (mode === 'apikey') env.ANTHROPIC_API_KEY = 'fake';
+      if (mode === 'baseurl') env.ANTHROPIC_BASE_URL = 'https://example.invalid';
+      if (mode === 'bedrock') env.CLAUDE_CODE_USE_BEDROCK = '1';
+    }
     const wd = flag(a, '--workdir');
     const cwd = wd ? mapper(name)(wd) : path.join(boxDir(name), 'sandbox');
     return runSpec(resolve(cmd, name, env), cwd, env);
@@ -284,7 +310,9 @@ function sandbox(a) {
 function openshell(a) {
   if (a[0] === '--version') { out('openshell 0.1.10\n'); return 0; }
   if (a[0] === 'gateway' && a[1] === 'info') { out('Gateway Info\n\n  Compute drivers:\n    vm\n      Driver name: openshell-driver-vm\n      Driver version: 0.1.10\n'); return 0; }
+  if (a[0] === 'provider' && a[1] === 'get' && isClaudeProvider(a[2])) { out('Provider:\n\n  Name: ' + a[2] + '\n  Type: claude-eval\n  Credential keys: CLAUDE_CODE_OAUTH_TOKEN\n'); return 0; }
   if (a[0] === 'provider' && a[1] === 'get') { out('Provider:\n\n  Name: ' + a[2] + '\n  Type: codex-eval\n  Credential keys: CODEX_AUTH_ACCESS_TOKEN, CODEX_AUTH_ACCOUNT_ID\n'); return 0; }
+  if (a[0] === 'profile' && a[1] === 'export' && isClaudeProvider(a[2])) { out(JSON.stringify({ id: a[2], resource_version: Date.now(), endpoints: [{ host: 'api.anthropic.com', port: 443 }], binaries: [osb.IMAGE_CLAUDE] })); return 0; }
   if (a[0] === 'profile' && a[1] === 'export') { out(JSON.stringify({ id: a[2], resource_version: Date.now(), endpoints: [{ host: 'chatgpt.com', port: 443 }], binaries: [osb.IMAGE_CODEX] })); return 0; }
   if (a[0] === 'sandbox') return sandbox(a.slice(1));
   die('fake: unsupported openshell command');
