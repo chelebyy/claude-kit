@@ -311,6 +311,26 @@ test('paketleme ve not açma: sınıflandırıcı engeli (cyberBlocked) pakete g
 });
 
 
+test('paketleme: model çalıştıktan sonra çalıştırıcının iki kez durduğu deneme (errorAfterModelTwice) pakete girmez, cevap dosyası da aranmaz', () => {
+  const root = tmp();
+  try {
+    const a = makeResults(root, 'r-a', 'gpt-x', [['t1', 1, 'found it'], ['t1', 2, 'left over from the earlier run']]);
+    const sf = path.join(a, 'summary.json');
+    const s = JSON.parse(fs.readFileSync(sf, 'utf8'));
+    s.tasks[1] = { id: 't1', run: 2, pass: false, errorAfterModelTwice: true, error: 'EISDIR' };
+    fs.writeFileSync(sf, JSON.stringify(s));
+    const out = path.join(root, 'pkg');
+    const key = path.join(root, 'key.json');
+    blind.pack({ dirs: [a], out, key, seed: 3, resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    assert.deepStrictEqual(fs.readdirSync(path.join(out, 't1')), ['A.md']);
+    assert.strictEqual(fs.readFileSync(path.join(out, 't1', 'A.md'), 'utf8').includes('left over'), false);
+    // Cevap dosyası hiç yazılmamış olsa da paketleme durmaz.
+    fs.rmSync(path.join(a, 't1.run2.md'));
+    blind.pack({ dirs: [a], out: path.join(root, 'pkg2'), key: path.join(root, 'key2.json'), seed: 3, resultsRoot: root, tasksRoot: path.join(root, 'tasks') });
+    assert.deepStrictEqual(fs.readdirSync(path.join(root, 'pkg2', 't1')), ['A.md']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('bütün rubrikli denemeleri sınıflandırıcı engeli olan model için de imzalı (boş) not dosyası yazılır', () => {
   const root = tmp();
   try {

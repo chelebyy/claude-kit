@@ -382,7 +382,18 @@ function claudeCommand() {
 }
 
 // claude -p --output-format json çıktısındaki JSON nesnesini okur (öncesinde uyarı satırları olabilir).
+// `claude -p --output-format json` tek bir sonuç nesnesi yazar. Bu akış adayın elindedir (kabuğu varsa kendisi de
+// yazabilir): boyutu, iç içe derinliği ve değer sayısı ayrıştırılmadan önce sınırlanır, yoksa çok büyük ya da çok derin
+// bir değer çalıştırıcının belleğini tüketip onu deneme kaydedilmeden düşürebilirdi. Sınır Codex cevabınınkiyle aynıdır
+// (8 MB); biçim sınırları kontrol sonuçlarınınkilerdir (jsonShapeProblem).
+const CLAUDE_OUTPUT_MAX = 8 * 1024 * 1024;
+function claudeOutputProblem(stdout) {
+  if (stdout.length > CLAUDE_OUTPUT_MAX) return `larger than ${CLAUDE_OUTPUT_MAX} characters`;
+  const at = stdout.indexOf('{"');
+  return at < 0 ? null : jsonShapeProblem(stdout.slice(at));
+}
 function parseClaudeOutput(stdout) {
+  if (claudeOutputProblem(stdout)) return null;
   const at = stdout.indexOf('{"');
   if (at < 0) return null;
   try { return JSON.parse(stdout.slice(at)); } catch { return null; }
@@ -1396,8 +1407,10 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
 
     let r, durationMs, osRun = null;
     if (isOS) {
+      // onStart: model başlatılmadan hemen önce çağrılır. Sonraki her beklenmeyen hata (indirme, temizlik dahil)
+      // "model çalıştıktan sonra" sayılır (evaluate'teki errorAfterModel).
       osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, agentArgs: args, readOnly: openshellReadOnly(task),
-        timeoutSec: task.timeoutSec || 600, work });
+        timeoutSec: task.timeoutSec || 600, work, onStart: () => { ctx.modelRan = true; } });
       // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
       if (osRun.cleanupError) ctx.osCleanup = [osRun.cleanupError];
       if (osRun.envError) return { id: task.id, run: task.run || 1, kind: task.kind, environmentError: `OpenShell: ${osRun.envError}; not a model result.`, pass: null };
@@ -1406,11 +1419,11 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       const cli = isClaude ? (testHooks.claudeCommand || claudeCommand)() : (testHooks.codexCommand || codexCommand)();
       if (!isClaude) assertNoHostCodexOnLinux(cli);
       const t0 = Date.now();
+      ctx.modelRan = true;
       // Claude Code çalışma klasörünü cwd'den alır (Codex -C ile).
       r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, ...(isClaude ? { cwd: work } : {}) });
       durationMs = Date.now() - t0;
     }
-    ctx.modelRan = true;
     // OpenShell'de hesap kimliği, WSL hazırlık yolları ve sandbox'ın çalışma klasörü de yer tutucuyla yazılır.
     const redact = t => (isOS ? a.openshell.redactAnswer(redactLocalPaths(t, work)) : redactLocalPaths(t, work));
     let answer = '';
@@ -1444,7 +1457,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // taşırır. Tanı metni yalnızca gerektiğinde kurulur ve kurulamazsa sabit bir metin yazılır; hata denemeyi düşürmez.
     const claudeDiag = () => {
       if (!isClaude) return '';
-      if (!claudeOut) return `claude -p stdout (unparsed): ${r.stdout.slice(-4000)}\n`;
+      if (!claudeOut) return `claude -p stdout (${(why => (why ? 'rejected: ' + why : 'unparsed'))(claudeOutputProblem(r.stdout))}): ${r.stdout.slice(-4000)}\n`;
       try { return `claude -p result: ${claudeDetail(claudeOut).slice(0, 4000)}\n`; } catch { return 'claude -p result: (error detail could not be read)\n'; }
     };
     if (codexFailed) fs.writeFileSync(stderrFile, maskSecrets(redact(claudeDiag() + r.stderr.slice(-8000))));
@@ -2038,5 +2051,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

@@ -100,6 +100,9 @@ function pack({ dirs, out, key, seed, resultsRoot = path.join(ROOT, 'results'), 
       if (!Number.isInteger(run) || run < 1) throw new Error(`${dir}: ${t.id} geçersiz deneme numarası`);
       if (t.pass === null || t.pass === undefined) continue; // ölçülmedi: puanlanmaz
       if (t.cyberBlocked === true) continue; // sınıflandırıcı engeli: cevap yok, puan 0 (stats hardFail)
+      // Model çalıştıktan sonra çalıştırıcı iki kez hatayla durdu: cevap dosyası yazılmamış ya da önceki çalıştırmadan
+      // kalmış olabilir; puan 0'dır (stats hardFail), kör puanlanmaz.
+      if (t.errorAfterModelTwice === true) continue;
       // Rubrik maddesi olmayan görev (gizli kontrollü düzeltme) kör puanlanmaz; geçti/kaldı ile sayılır.
       if (!taskClaims(tasksRoot, t.id)) { skipped.add(t.id); continue; }
       const f = path.join(dir, answerFile(t.id, run));

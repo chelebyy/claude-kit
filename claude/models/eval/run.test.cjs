@@ -2914,7 +2914,7 @@ function runOsClaude(mode, task, extraEnv = {}, sessionOpts = {}, prep = null) {
   const env = osEnv({ ...CLAUDE_SESSION, ...sessionOpts });
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
   try {
-    if (prep) prep(outDir);
+    if (prep) prep(outDir, env);
     return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
       const t = typeof task === 'string' ? load(task) : task;
       const r = evaluate(claudeOsArgs(env.session), t, outDir);
@@ -3119,18 +3119,26 @@ test('OpenShell + Claude: start-claude.cjs yalnızca yer tutucu belirteçle baş
     PATH: '/usr/local/node/bin:/usr/local/bin:/usr/bin:/bin' });
 });
 
-test('OpenShell + Claude: çıktıdaki çok derin iç içe bir alan denemeyi düşürmez; hata çıktısı bir kez affedilen "son mesaj yok" olarak kalır', () => {
-  // Kabuğu olan aday stdout'a kendi JSON'unu yazabilir. Tanı metni kurulamazsa sabit metin yazılır.
-  const bad = runOsClaude('claude-error-deep', 'fix-pagination');
-  assert.strictEqual(bad.r.pass, null, JSON.stringify(bad.r).slice(0, 400));
-  assert.strictEqual(bad.r.noFinalMessage, true);
-  assert.ok(!('error' in bad.r) && !bad.r.errorAfterModel, JSON.stringify(bad.r).slice(0, 400));
-  assert.match(bad.r.environmentError, /is_error/);
-  assert.match(bad.files['fix-pagination.stderr.txt'], /^claude -p result: \(error detail could not be read\)/);
-  // Başarılı bir denemede tanı metni hiç kurulmaz: fazladan alan sonucu değiştirmez.
-  const good = runOsClaude('claude-fix-deep', 'fix-pagination');
-  assert.strictEqual(good.r.pass, true, JSON.stringify(good.r).slice(0, 400));
-  assert.ok(!('fix-pagination.stderr.txt' in good.files));
+test('OpenShell + Claude: sınırları aşan çıktı (çok derin, çok değerli ya da 8 MB\'tan büyük) ayrıştırılmaz; deneme bir kez affedilen "son mesaj yok" olur', () => {
+  // Kabuğu olan aday stdout'a kendi JSON'unu yazabilir. Düzeltmeyi yapmış olsa da sınırı aşan çıktı cevap sayılmaz.
+  for (const [mode, why] of [['claude-error-deep', /rejected: nested deeper than 64/], ['claude-fix-deep', /rejected: nested deeper than 64/],
+    ['claude-fix-many-values', /rejected: too many values/], ['claude-fix-huge', /rejected: larger than 8388608 characters/]]) {
+    const { r, files } = runOsClaude(mode, 'fix-pagination');
+    assert.strictEqual(r.pass, null, mode + ' ' + JSON.stringify(r).slice(0, 300));
+    assert.strictEqual(r.noFinalMessage, true, mode);
+    assert.ok(!('error' in r) && !r.errorAfterModel, mode + ' ' + JSON.stringify(r).slice(0, 300));
+    assert.match(r.environmentError, /without a final message/, mode);
+    assert.strictEqual(files['fix-pagination.md'], '', mode);
+    assert.match(files['fix-pagination.stderr.txt'], why, mode);
+    assert.ok(files['fix-pagination.stderr.txt'].length < 20000, mode);
+  }
+  // Sınırlar ayrıştırmadan önce denenir.
+  assert.strictEqual(runModule.claudeOutputProblem('{"result":"ok"}'), null);
+  assert.strictEqual(runModule.claudeOutputProblem('no json here'), null);
+  assert.strictEqual(runModule.parseClaudeOutput('x'.repeat(runModule.CLAUDE_OUTPUT_MAX - 15) + '{"result":"ok"}').result, 'ok');
+  assert.strictEqual(runModule.parseClaudeOutput('x'.repeat(runModule.CLAUDE_OUTPUT_MAX - 14) + '{"result":"ok"}'), null);
+  assert.strictEqual(runModule.parseClaudeOutput('{"a":' + '['.repeat(64) + ']'.repeat(64) + '}'), null);
+  assert.deepStrictEqual(runModule.parseClaudeOutput('{"a":' + '['.repeat(63) + ']'.repeat(63) + '}').a.flat(Infinity), []);
 });
 
 test('model çalıştıktan sonraki beklenmeyen çalıştırıcı hatası işaretlenir ve aynı denemede ikincisi model başarısızlığıdır', () => {
@@ -3140,6 +3148,28 @@ test('model çalıştıktan sonraki beklenmeyen çalıştırıcı hatası işare
   assert.strictEqual(r.pass, null);
   assert.strictEqual(r.errorAfterModel, true, JSON.stringify(r));
   assert.match(r.error, /EISDIR/);
+  // Aday bittikten sonra, çalışma klasörü indirilirken çıkan hata da işaretlenir (işaret model başlatılırken konur).
+  const dl = runOsClaude('claude-fix', 'fix-pagination', {}, {}, (outDir, env) => { env.session.transfer = () => { throw new Error('ENOSPC: staging is full'); }; });
+  assert.ok(claudeStartExec(dl.calls), 'aday çalışmış olmalı');
+  assert.strictEqual(dl.r.pass, null);
+  assert.strictEqual(dl.r.errorAfterModel, true, JSON.stringify(dl.r));
+  assert.match(dl.r.error, /ENOSPC/);
+  assert.deepStrictEqual(dl.boxes, [], 'sandbox silinmiş olmalı');
+  // Model başlatılmadan önceki hata işaretlenmez: sandbox açıldı, yükleme sırasında hata.
+  const up = runOsClaude('claude-fix', 'fix-pagination', {}, {}, (outDir, env) => { env.session.stageUpload = () => { throw new Error('ENOSPC: staging is full'); }; });
+  assert.ok(!claudeStartExec(up.calls), 'aday çalışmamış olmalı');
+  assert.strictEqual(up.r.pass, null);
+  assert.match(up.r.error, /ENOSPC/);
+  assert.ok(!up.r.errorAfterModel && !up.r.noFinalMessage, JSON.stringify(up.r));
+  // Ana makine yolunda da aynı işaret (cevap dosyasının yerinde klasör; sınırı aşan çıktı da orada aynı kurala girer).
+  const hostOut = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    fs.mkdirSync(path.join(hostOut, 'sec-review-auth.md'));
+    const host = withEnv({ FAKE_MODE: 'claude-review' }, () => evaluate(claudeArgsFor, load('sec-review-auth'), hostOut));
+    assert.strictEqual(host.pass, null);
+    assert.strictEqual(host.errorAfterModel, true, JSON.stringify(host));
+    assert.match(host.error, /EISDIR/);
+  } finally { fs.rmSync(hostOut, { recursive: true, force: true }); }
   // Aday çalışmadan önceki hata işaretlenmez (fixture klasörü yok).
   const before = runOsClaude('claude-fix', { ...load('fix-pagination'), base: path.join(os.tmpdir(), 'model-eval-test-no-such-task') });
   assert.strictEqual(before.r.pass, null);
@@ -3171,4 +3201,21 @@ test('OpenShell + Claude: sağlayıcı profili belirteci yalnızca model isteği
   assert.strictEqual((y.match(/allow:/g) || []).length, 4);
   assert.ok(!/[*]/.test(y), 'joker yol olmamalı');
   assert.match(y, /^binaries:\n  - \/usr\/local\/lib\/claude\/claude\n?$/m);
+});
+
+test('OpenShell klasör dökümü girdi sınırını okurken dener: sınır aşılınca kalan kayıtlar işlenmez', () => {
+  const rec = i => `f\t1\t1\tf${i}\0`;
+  let n = 0;
+  const listing = Array.from({ length: osb.WORK_MAX_ENTRIES + 1 }, (_, i) => rec(i)).join('') + 'bozuk kayıt\0';
+  const run = argv => { n++; return { status: 0, stdout: argv.includes('-printf') ? listing : '' }; };
+  // Sınırdan sonraki bozuk kayda hiç gelinmez; özet adımı da çalışmaz.
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/work', true), { tooLarge: `more than ${osb.WORK_MAX_ENTRIES} entries` });
+  assert.strictEqual(n, 1);
+  // Sınır istenmediğinde (kontrol klasörü) aynı döküm sonuna kadar okunur.
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/work', false), { error: 'unexpected listing output' });
+  // Sınırın tam üstündeki döküm kabul edilir.
+  const ok = Array.from({ length: osb.WORK_MAX_ENTRIES }, (_, i) => `d\t2\t0\td${i}\0`).join('');
+  const got = osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? ok : '' }), '/sandbox/work', true);
+  assert.ok(!got.error && !got.tooLarge, JSON.stringify(got).slice(0, 200));
+  assert.strictEqual(got.entries.size, osb.WORK_MAX_ENTRIES);
 });

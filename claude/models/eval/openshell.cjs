@@ -213,12 +213,20 @@ function manifest(run, root, limits = false) {
   if (l.error || l.status !== 0) return { error: 'listing failed (' + (l.error ? l.error.code || l.error.message : 'exit ' + l.status) + ')' };
   const entries = new Map();
   let bytes = 0;
-  for (const rec of String(l.stdout).split('\0')) {
+  // Kayıtlar tek tek okunur ve girdi sınırı döngünün içinde denenir: aday milyonlarca girdi bırakırsa döküm belleğe
+  // parça parça bile alınmaz (dev bir dizi ya da Map'in üst sınırı çalıştırıcıyı düşürürdü).
+  const out = String(l.stdout);
+  for (let i = 0; i < out.length;) {
+    let j = out.indexOf('\0', i);
+    if (j < 0) j = out.length;
+    const rec = out.slice(i, j);
+    i = j + 1;
     if (!rec) continue;
     const m = /^([a-zA-Z])\t(\d+)\t(\d+)\t([\s\S]+)$/.exec(rec);
     if (!m) return { error: 'unexpected listing output' };
     entries.set(m[4], { type: m[1], nlink: Number(m[2]), size: Number(m[3]) });
     if (m[1] === 'f') bytes += Number(m[3]);
+    if (limits && entries.size > WORK_MAX_ENTRIES) return { tooLarge: 'more than ' + WORK_MAX_ENTRIES + ' entries' };
   }
   if (limits && (entries.size > WORK_MAX_ENTRIES || bytes > WORK_MAX_BYTES)) return { tooLarge: entries.size + ' entries, ' + bytes + ' bytes' };
   const h = run([BIN.find, root, '-mindepth', '1', '-type', 'f', '-exec', BIN.sha256sum, '-z', '--', '{}', '+']);
@@ -599,7 +607,8 @@ class OpenShellSession {
   }
 
   // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.
-  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work }, holder) {
+  // onStart: model başlatılmadan hemen önce çağrılır (çağıran, sonraki hataları "model çalıştıktan sonra" sayar).
+  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work, onStart }, holder) {
     const args = agentArgs || codexArgs;
     if (!Array.isArray(args)) return { envError: 'candidate arguments are missing' };
     let tree;
@@ -617,6 +626,7 @@ class OpenShellSession {
     const lp = this.probe(box, [...layerArgv(readOnly), BIN.node], layerProbe(readOnly));
     if (lp) return { envError: 'write layer probe failed (' + lp + ')' };
     const argv = [BIN.timeout, '-k', '10', String(T), ...layerArgv(readOnly), BIN.node, this.kind.start, ...args];
+    if (onStart) onStart();
     const t0 = Date.now();
     const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs });
     const durationMs = Date.now() - t0;

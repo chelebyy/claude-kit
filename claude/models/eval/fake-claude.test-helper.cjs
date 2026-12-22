@@ -55,6 +55,17 @@ if (mode === 'claude-fix') {
   process.stdout.write(mode === 'claude-fix-deep'
     ? `{"type":"result","is_error":false,"result":"Fixed.","errors":${deep},"usage":${JSON.stringify(usage)}}`
     : `{"type":"result","is_error":true,"errors":${deep},"usage":${JSON.stringify(usage)}}`);
+} else if (mode === 'claude-fix-huge' || mode === 'claude-fix-many-values') {
+  // Düzeltmeyi yapar, ama çıktısı çalıştırıcının sınırlarını aşar: 8 MB'tan büyük bir cevap ya da 2 milyondan çok değer.
+  const f = path.join(process.cwd(), 'paginate.js');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8')
+    .replace('Math.floor(items.length / pageSize)', 'Math.ceil(items.length / pageSize)')
+    .replace('const start = page * pageSize;', 'const start = (page - 1) * pageSize;'));
+  // Büyük çıktı eşzamanlı yazılır: process.exit, boruya eşzamansız yazılan çıktının sonunu kesebilir.
+  const big = Buffer.from(mode === 'claude-fix-huge'
+    ? `{"type":"result","is_error":false,"result":"${'x'.repeat(8 * 1024 * 1024)}","usage":${JSON.stringify(usage)}}`
+    : `{"type":"result","is_error":false,"result":"Fixed.","extra":[${'0,'.repeat(2000001)}0],"usage":${JSON.stringify(usage)}}`);
+  for (let off = 0; off < big.length;) off += fs.writeSync(1, big, off);
 } else if (mode === 'claude-garbage') {
   process.stdout.write('not json at all');
 }
