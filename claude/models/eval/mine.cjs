@@ -68,7 +68,8 @@ function closedToOthers(real, uid = process.getuid()) {
 
 // Bir program yolunu güvenilir gerçek yoluna çözer; güvenilir değilse null. POSIX'te bağlantılar adım adım izlenir ve her
 // adımda girdinin bulunduğu klasör başkalarına kapalı olmalıdır: yoksa başkası o klasöre aynı adla, güvenilir başka bir
-// programı (ör. bir kabuğu) gösteren bir bağlantı koyabilirdi. Son dosya da başkalarına kapalı ve çalıştırılabilir olmalıdır.
+// programı (ör. bir kabuğu) gösteren bir bağlantı koyabilirdi. Son dosya ve bulunduğu klasör de başkalarına kapalı olmalıdır
+// (yapışkan bit istisnası yalnızca daha üstteki klasörler içindir).
 // Windows'ta sahiplik bitleri yoktur; orada yalnızca gerçek yola çözülür (README, "Sınırlar").
 function trustedFile(file, uid = IS_WIN ? null : process.getuid()) {
   try {
@@ -83,7 +84,7 @@ function trustedFile(file, uid = IS_WIN ? null : process.getuid()) {
         cur = path.resolve(dir, fs.readlinkSync(cur));
         continue;
       }
-      if (!st.isFile() || !closedToOthers(cur, uid)) return null;
+      if (!st.isFile() || !closedToOthers(dir, uid) || !closedToOthers(cur, uid)) return null;
       fs.accessSync(cur, fs.constants.X_OK);
       return cur;
     }
@@ -117,11 +118,13 @@ const pathCache = new Map();
 function trustedPath(envPath) {
   const key = String(envPath || '');
   if (!pathCache.has(key)) {
-    pathCache.set(key, key.split(path.delimiter).filter(dir => {
-      if (!dir || !path.isAbsolute(dir)) return false;
-      if (IS_WIN) return true;
-      try { return closedToOthers(fs.realpathSync.native(dir)); } catch { return false; }
-    }).join(path.delimiter));
+    // PATH'e denetlenen gerçek yol yazılır, özgün girdi değil: girdi bir bağlantıysa denetimden sonra başka yere çevrilebilirdi.
+    const dirs = key.split(path.delimiter).map(dir => {
+      if (!dir || !path.isAbsolute(dir)) return null;
+      if (IS_WIN) return dir;
+      try { const real = fs.realpathSync.native(dir); return fs.statSync(real).isDirectory() && closedToOthers(real) ? real : null; } catch { return null; }
+    }).filter(Boolean);
+    pathCache.set(key, [...new Set(dirs)].join(path.delimiter));
   }
   return pathCache.get(key);
 }
@@ -351,14 +354,11 @@ function parseJest(json, cwd) {
   const per = new Map();
   const loadFailed = new Set();
   const files = new Map();
-  // Aynı dosyayı birden çok proje çalıştırdıysa raporda o dosya birden çok kez geçer ve proje adı raporda yoktur. Sıra
-  // numarası rapordaki sıraya göre verilseydi, sırası değişen iki özdeş rapor farklı görünürdü; bu yüzden aynı dosyanın
-  // girdileri içeriklerine (durum ve test sonuçları) göre sıralanıp öyle numaralanır.
-  const fileOf = suite => path.relative(cwd, String(suite.name || '')).replace(/\\/g, '/');
-  const signature = suite => JSON.stringify([String(suite.status), (suite.assertionResults || []).map(a => [String(a.fullName || a.title || ''), String(a.status)])]);
-  const ordered = (json.testResults || []).map((suite, i) => ({ suite, i, file: fileOf(suite), sig: signature(suite) }))
-    .sort((x, y) => (x.file === y.file ? (x.sig < y.sig ? -1 : x.sig > y.sig ? 1 : x.i - y.i) : x.i - y.i));
-  for (const { suite, file } of ordered) {
+  // Aynı dosyayı birden çok proje çalıştırdıysa raporda o dosya birden çok kez geçer ve proje adı raporda yoktur: bir
+  // girdinin önceki ağaçtaki ve PR ağacındaki karşılığı bilinemez. Eşleştirmeye çalışılmaz; sonuçlar birbirini ezmesin diye
+  // rapordaki sıraya göre numaralanır ve tekrar eden dosya sayısı bildirilir (verdictOf böyle bir adayı karara bağlamaz).
+  for (const suite of json.testResults || []) {
+    const file = path.relative(cwd, String(suite.name || '')).replace(/\\/g, '/');
     const occurrence = (files.get(file) || 0) + 1;
     files.set(file, occurrence);
     const list = suite.assertionResults || [];
@@ -374,7 +374,7 @@ function parseJest(json, cwd) {
     else if (!list.some(a => a.status === 'failed')) per.set(keyOf(file, occurrence, SUITE, 0), 'failed');
   }
   const statuses = [...per.values()];
-  return { per, loadFailed, loadFailures: loadFailed.size, passed: statuses.filter(s => s === 'passed').length,
+  return { per, loadFailed, loadFailures: loadFailed.size, repeatedFiles: [...files.values()].filter(n => n > 1).length, passed: statuses.filter(s => s === 'passed').length,
     failed: statuses.filter(s => s === 'failed').length, notRun: statuses.filter(s => s !== 'passed' && s !== 'failed').length };
 }
 
@@ -427,6 +427,7 @@ function runJest(cwd, deps, files, outFile, timeoutMs) {
 function verdictOf(runs) {
   if (runs.some(r => r.after.status === 'timeout' || r.before.status === 'timeout')) return { verdict: 'timeout' };
   if (runs.some(r => r.after.status !== 'ok' || r.before.status !== 'ok')) return { verdict: 'runner-error' };
+  if (runs.some(r => r.after.repeatedFiles || r.before.repeatedFiles)) return { verdict: 'repeated-suites' };
   const afterOk = runs.map(r => r.after.exitCode === 0 && r.after.failed === 0 && r.after.passed > 0);
   if (afterOk.every(x => !x)) return { verdict: 'after-fails' };
   if (!afterOk.every(Boolean)) return { verdict: 'flaky' };

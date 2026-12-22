@@ -585,6 +585,10 @@ test('araçlar: yapışkan bitli üst klasör (ör. /tmp) kabul edilir, yapışk
   // Yapışkan bitli klasörün kendisi: başkaları içine yeni program koyabilir; PATH girdisi olarak geçmez.
   assert.strictEqual(closedToOthers(sticky), false);
   assert.strictEqual(trustedPath([sticky, mine, 'rel', ''].join(':')), mine);
+  // Yapışkan bitli klasörün doğrudan içindeki program da kabul edilmez: istisna yalnızca daha üstteki klasörler içindir.
+  fs.writeFileSync(path.join(sticky, 'git'), '#!/bin/sh\nexit 0\n'); fs.chmodSync(path.join(sticky, 'git'), 0o755);
+  assert.strictEqual(trustedFile(path.join(sticky, 'git')), null);
+  assert.throws(() => trustedTool('git', sticky, new Map()), /bulunamadı/);
 });
 
 test('araçlar: git ve tar\'a yönlendiren ortam değişkenleri geçmez, PATH süzülür, git uzaktan nesne indirmez', { skip: !TOOLS && 'git ya da tar yok' }, () => {
@@ -592,6 +596,16 @@ test('araçlar: git ve tar\'a yönlendiren ortam değişkenleri geçmez, PATH s�
   if (POSIX) fs.chmodSync(open, 0o777);
   const env = toolEnv({ PATH: [open, 'rel', closed].join(path.delimiter), GIT_DIR: '/a', GIT_WORK_TREE: '/b', GIT_CONFIG_COUNT: '1', GIT_NO_LAZY_FETCH: '0', TAR_OPTIONS: '--x', HOME: '/h' });
   assert.deepStrictEqual(env, { HOME: '/h', PATH: POSIX ? closed : [open, closed].join(path.delimiter), GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' });
+  if (POSIX) {
+    // PATH girdisi bir bağlantıysa süzülmüş PATH'e bağlantı değil, denetlenen gerçek klasör yazılır (bağlantı sonradan
+    // başka yere çevrilse de git'in yardımcıları oradan çalışmaz); aynı klasör bir kez geçer; klasör olmayan girdi atılır.
+    const alias = path.join(tmp('mine-env-alias-'), 'current');
+    fs.symlinkSync(closed, alias);
+    const file = path.join(closed, 'not-a-dir');
+    fs.writeFileSync(file, '');
+    assert.strictEqual(trustedPath([alias, closed, file].join(':')), closed);
+    assert.strictEqual(toolEnv({ PATH: alias }).PATH, closed);
+  }
   const { repo, pr } = makeRepo();
   pr(1, 'o/fix', { 'src/lib.js': 'exports.value = () => 3;\n', 'src/v.test.js': "test('v', () => {});\n" });
   const other = makeRepo().repo;
@@ -680,17 +694,30 @@ test('karar: önceki ağaçta kalanların tamamı tekrarlar arasında aynı olma
   assert.strictEqual(verdictOf([run([P('A'), P('B')], [F('A'), P('B')]), run([P('A'), S('B')], [F('A'), P('B')])]).verdict, 'flaky');
 });
 
-test('Jest çıktısı: aynı dosyayı çalıştıran iki proje birbirinin sonucunu örtmez', () => {
-  const two = (first, second, exitCode) => ({ status: 'ok', exitCode, ...parseJest({ testResults: [
-    { name: 'shared.test.js', status: first.some(a => a.status === 'failed') ? 'failed' : 'passed', assertionResults: first },
-    { name: 'shared.test.js', status: second.some(a => a.status === 'failed') ? 'failed' : 'passed', assertionResults: second }] }, '.') });
-  const before = two([F('t')], [P('t')], 1);
+test('Jest çıktısı: aynı dosyayı çalıştıran iki projenin sonuçları birbirini ezmez ama aday karara bağlanmaz', () => {
+  const suite = list => ({ name: 'shared.test.js', status: !list.length || list.some(a => a.status === 'failed') ? 'failed' : 'passed', assertionResults: list });
+  const other = { name: 'other.test.js', status: 'passed', assertionResults: [P('o')] };
+  const report = (suites, exitCode) => ({ status: 'ok', exitCode, ...parseJest({ testResults: suites }, '.') });
+  const before = report([suite([F('t')]), suite([P('t')])], 1);
   assert.strictEqual(before.per.size, 2);
   assert.strictEqual(before.failed, 1);
-  assert.deepStrictEqual(verdictOf([{ after: two([P('t')], [P('t')], 0), before }]), { verdict: 'valid', failToPass: 1, passToPass: 1, loadFailuresBefore: 0, notRunAfter: 0 });
-  // İkinci projede dosya yüklenemedi: yalnızca o projenin testleri kalmış sayılır.
-  const loadFail = { status: 'ok', exitCode: 1, ...parseJest({ testResults: [{ name: 'shared.test.js', status: 'passed', assertionResults: [P('t')] }, { name: 'shared.test.js', status: 'failed', assertionResults: [] }] }, '.') };
-  assert.strictEqual(verdictOf([{ after: two([P('t')], [P('t')], 0), before: loadFail }]).failToPass, 1);
+  assert.strictEqual(before.repeatedFiles, 1);
+  assert.strictEqual(report([other, suite([P('t')])], 0).repeatedFiles, 0);
+  // Raporda proje adı yoktur: hangi girdinin hangisinin karşılığı olduğu bilinemez, bu yüzden karar verilmez.
+  const bothPass = () => report([suite([P('t'), P('u')]), suite([P('t'), P('u')])], 0);
+  assert.deepStrictEqual(verdictOf([{ after: bothPass(), before }]), { verdict: 'repeated-suites' });
+  // Tekrar yalnızca bir ağaçta ya da yalnızca bir tekrarda olsa da.
+  const single = (list, exitCode) => report([suite(list)], exitCode);
+  assert.strictEqual(verdictOf([{ after: single([P('t')], 0), before }]).verdict, 'repeated-suites');
+  assert.strictEqual(verdictOf([{ after: single([P('t')], 0), before: single([F('t')], 1) }, { after: bothPass(), before: single([F('t')], 1) }]).verdict, 'repeated-suites');
+  // İncelemede bulunan iki durum: (1) araya başka dosya girmiş, sırası değişen kararlı raporlar kararsız sayılıyordu;
+  const A = suite([F('t'), P('u')]), B = suite([P('t'), P('u')]);
+  assert.strictEqual(verdictOf([{ after: bothPass(), before: report([A, other, B], 1) }, { after: bothPass(), before: report([B, other, A], 1) }]).verdict, 'repeated-suites');
+  // (2) bir projede kalan t, PR ağacında o projeden kaybolunca öteki projenin zaten geçen t'siyle eşleşip "düzeldi" sayılıyordu.
+  assert.strictEqual(verdictOf([{ after: report([suite([P('u')]), B], 0), before: report([A, B], 1) }]).verdict, 'repeated-suites');
+  // Tek projeli rapor etkilenmez.
+  assert.deepStrictEqual(verdictOf([{ after: report([other, suite([P('t')])], 0), before: report([other, suite([F('t')])], 1) }]),
+    { verdict: 'valid', failToPass: 1, passToPass: 1, loadFailuresBefore: 0, notRunAfter: 0 });
 });
 
 test('süre: süre dolunca çalıştırıcının açtığı alt süreçler de öldürülür', { skip: (!POSIX || !TOOLS) && 'POSIX ve git gerekir' }, async () => {
@@ -738,19 +765,6 @@ test('çıktı klasörü: başkalarının yazabildiği üst klasörün altında 
   fs.chmodSync(home2, 0o777);
   assert.throws(() => privateOut(path.join(home2, PRIVATE_AUTHOR_DIR, 'a', 'b'), home2), /ev klasörü/);
   assert.deepStrictEqual(fs.readdirSync(path.join(home2, PRIVATE_AUTHOR_DIR)), []);
-});
-
-test('Jest çıktısı: aynı dosyayı çalıştıran projelerin rapordaki sırası değişse de karar değişmez', () => {
-  const suite = list => ({ name: 'shared.test.js', status: list.some(a => a.status === 'failed') ? 'failed' : 'passed', assertionResults: list });
-  const report = (suites, exitCode) => ({ status: 'ok', exitCode, ...parseJest({ testResults: [{ name: 'other.test.js', status: 'passed', assertionResults: [P('o')] }, ...suites] }, '.') });
-  const A = suite([F('t'), P('u')]), B = suite([P('t'), P('u')]);
-  const after = () => report([suite([P('t'), P('u')]), suite([P('t'), P('u')])], 0);
-  // A projesinde t her tekrarda kalıyor, B'de geçiyor; yalnızca rapordaki sıra değişiyor.
-  const stable = verdictOf([{ after: after(), before: report([A, B], 1) }, { after: after(), before: report([B, A], 1) }]);
-  assert.deepStrictEqual(stable, { verdict: 'valid', failToPass: 1, passToPass: 4, loadFailuresBefore: 0, notRunAfter: 0 });
-  // İçerik gerçekten değişirse (ikinci tekrarda iki projede de kalıyor) kararsızdır.
-  const AA = suite([F('t'), P('u')]);
-  assert.strictEqual(verdictOf([{ after: after(), before: report([A, B], 1) }, { after: after(), before: report([A, AA], 1) }]).verdict, 'flaky');
 });
 
 test('bitiş: çalıştırıcı kendiliğinden bittiğinde açık bıraktığı alt süreçler öldürülür', { skip: (!POSIX || !TOOLS) && 'POSIX ve git gerekir' }, async () => {
