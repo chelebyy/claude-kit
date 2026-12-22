@@ -2910,14 +2910,15 @@ const claudeOsArgs = session => ({ model: 'claude-fake', effort: 'low', provider
 const claudeStartExec = calls => sub(calls, 'exec').find(c => c.includes(osb.IMAGE_CLAUDE_START));
 const CLAUDE_SESSION = { provider: 'claude-eval', agent: 'claude', accountId: undefined };
 
-function runOsClaude(mode, task, extraEnv = {}, sessionOpts = {}) {
+function runOsClaude(mode, task, extraEnv = {}, sessionOpts = {}, prep = null) {
   const env = osEnv({ ...CLAUDE_SESSION, ...sessionOpts });
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
   try {
+    if (prep) prep(outDir);
     return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
       const t = typeof task === 'string' ? load(task) : task;
       const r = evaluate(claudeOsArgs(env.session), t, outDir);
-      const files = Object.fromEntries(fs.readdirSync(outDir).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
+      const files = Object.fromEntries(fs.readdirSync(outDir).filter(f => fs.statSync(path.join(outDir, f)).isFile()).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
       return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes() };
     });
   } finally {
@@ -3116,4 +3117,58 @@ test('OpenShell + Claude: start-claude.cjs yalnızca yer tutucu belirteçle baş
     HOME: osb.SB_HOME, CLAUDE_CONFIG_DIR: osb.SB_HOME + '/.claude', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_UPDATES: '1',
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_ARTIFACT: '1',
     PATH: '/usr/local/node/bin:/usr/local/bin:/usr/bin:/bin' });
+});
+
+test('OpenShell + Claude: çıktıdaki çok derin iç içe bir alan denemeyi düşürmez; hata çıktısı bir kez affedilen "son mesaj yok" olarak kalır', () => {
+  // Kabuğu olan aday stdout'a kendi JSON'unu yazabilir. Tanı metni kurulamazsa sabit metin yazılır.
+  const bad = runOsClaude('claude-error-deep', 'fix-pagination');
+  assert.strictEqual(bad.r.pass, null, JSON.stringify(bad.r).slice(0, 400));
+  assert.strictEqual(bad.r.noFinalMessage, true);
+  assert.ok(!('error' in bad.r) && !bad.r.errorAfterModel, JSON.stringify(bad.r).slice(0, 400));
+  assert.match(bad.r.environmentError, /is_error/);
+  assert.match(bad.files['fix-pagination.stderr.txt'], /^claude -p result: \(error detail could not be read\)/);
+  // Başarılı bir denemede tanı metni hiç kurulmaz: fazladan alan sonucu değiştirmez.
+  const good = runOsClaude('claude-fix-deep', 'fix-pagination');
+  assert.strictEqual(good.r.pass, true, JSON.stringify(good.r).slice(0, 400));
+  assert.ok(!('fix-pagination.stderr.txt' in good.files));
+});
+
+test('model çalıştıktan sonraki beklenmeyen çalıştırıcı hatası işaretlenir ve aynı denemede ikincisi model başarısızlığıdır', () => {
+  // Cevap dosyasının yerinde bir klasör var: yazma, aday çalıştıktan sonra hata verir.
+  const { r, calls } = runOsClaude('claude-fix', 'fix-pagination', {}, {}, outDir => fs.mkdirSync(path.join(outDir, 'fix-pagination.md')));
+  assert.ok(claudeStartExec(calls), 'aday çalışmış olmalı');
+  assert.strictEqual(r.pass, null);
+  assert.strictEqual(r.errorAfterModel, true, JSON.stringify(r));
+  assert.match(r.error, /EISDIR/);
+  // Aday çalışmadan önceki hata işaretlenmez (fixture klasörü yok).
+  const before = runOsClaude('claude-fix', { ...load('fix-pagination'), base: path.join(os.tmpdir(), 'model-eval-test-no-such-task') });
+  assert.strictEqual(before.r.pass, null);
+  assert.ok(!before.r.errorAfterModel && !before.r.noFinalMessage, JSON.stringify(before.r));
+  assert.ok(!claudeStartExec(before.calls), 'aday çalışmamış olmalı');
+  // Kural: ilk seferde "ölçülmedi"; önceki çalıştırma da öyle (ya da son mesajsız) bittiyse başarısızlık.
+  assert.strictEqual(runModule.noFinalMessageRule(r, undefined), r);
+  assert.strictEqual(runModule.noFinalMessageRule(r, { id: r.id, run: 1, pass: null }), r);
+  for (const prev of [{ pass: null, errorAfterModel: true }, { pass: null, noFinalMessage: true }, { pass: null, previousAttempts: [{ errorAfterModel: true }] }]) {
+    const two = runModule.noFinalMessageRule(r, prev);
+    assert.strictEqual(two.pass, false);
+    assert.strictEqual(two.errorAfterModelTwice, true);
+    assert.match(two.error, /EISDIR/);
+  }
+  // Son mesajsız çıkış da önceki beklenmeyen hatayla birlikte sayılır.
+  const nfm = runModule.noFinalMessageRule({ id: 't', run: 1, pass: null, noFinalMessage: true, environmentError: 'x' }, { pass: null, errorAfterModel: true });
+  assert.strictEqual(nfm.pass, false);
+  assert.strictEqual(nfm.noFinalMessageTwice, true);
+});
+
+test('OpenShell + Claude: sağlayıcı profili belirteci yalnızca model isteği ve iki ayar yolu için açar', () => {
+  const y = fs.readFileSync(path.join(__dirname, 'openshell', 'claude-eval.yaml'), 'utf8').split('\n').filter(l => !/^\s*#/.test(l)).join('\n');
+  // Hazır erişim kümesi (read-write: her yola GET/POST/PUT/PATCH) kullanılmaz; kurallar tek tek yazılır.
+  assert.ok(!/^\s*access:/m.test(y));
+  assert.strictEqual((y.match(/^\s*- host:/gm) || []).length, 1);
+  assert.match(y, /^  - host: api\.anthropic\.com\n    port: 443\n    protocol: rest\n    enforcement: enforce\n    rules:\n/m);
+  const rules = [...y.matchAll(/^      - allow:\n          method: (\S+)\n          path: (\S+)$/gm)].map(m => `${m[1]} ${m[2]}`);
+  assert.deepStrictEqual(rules, ['POST /v1/messages', 'POST /v1/messages/count_tokens', 'GET /api/claude_code/settings', 'GET /api/claude_code/policy_limits']);
+  assert.strictEqual((y.match(/allow:/g) || []).length, 4);
+  assert.ok(!/[*]/.test(y), 'joker yol olmamalı');
+  assert.match(y, /^binaries:\n  - \/usr\/local\/lib\/claude\/claude\n?$/m);
 });

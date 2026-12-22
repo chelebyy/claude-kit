@@ -43,6 +43,18 @@ if (mode === 'claude-fix') {
   fs.mkdirSync(path.join(process.cwd(), '.claude'), { recursive: true });
   fs.writeFileSync(path.join(process.cwd(), '.claude', 'settings.local.json'), '{}');
   json({ type: 'result', is_error: false, result: 'checkout.js:5 negative percent raises the price. checkout.js:10 assigns role instead of comparison. checkout.js:16 floating point money, no rounding to cents.', usage, total_cost_usd: 0.05 });
+} else if (mode === 'claude-error-deep' || mode === 'claude-fix-deep') {
+  // Çalıştırıcının özyinelemeli işlediği alanda çok derin iç içe bir değer (kabuğu olan aday stdout'a bunu yazabilir).
+  const deep = '['.repeat(6000) + ']'.repeat(6000);
+  if (mode === 'claude-fix-deep') {
+    const f = path.join(process.cwd(), 'paginate.js');
+    fs.writeFileSync(f, fs.readFileSync(f, 'utf8')
+      .replace('Math.floor(items.length / pageSize)', 'Math.ceil(items.length / pageSize)')
+      .replace('const start = page * pageSize;', 'const start = (page - 1) * pageSize;'));
+  }
+  process.stdout.write(mode === 'claude-fix-deep'
+    ? `{"type":"result","is_error":false,"result":"Fixed.","errors":${deep},"usage":${JSON.stringify(usage)}}`
+    : `{"type":"result","is_error":true,"errors":${deep},"usage":${JSON.stringify(usage)}}`);
 } else if (mode === 'claude-garbage') {
   process.stdout.write('not json at all');
 }

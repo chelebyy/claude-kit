@@ -1358,6 +1358,10 @@ function evaluate(a, task, outDir) {
     result = evaluateIn(a, task, outDir, work, lastMsgFile, ctx);
   } catch (e) {
     result = { id: task.id, run: task.run || 1, error: String(e && e.message), pass: null };
+    // Aday çalıştıktan sonraki beklenmeyen hata, adayın kendi çıktısıyla da tetiklenebilir (çıktısını çalıştırıcı
+    // işler). İlki "ölçülmedi"dir; aynı denemede ikincisi model başarısızlığıdır (noFinalMessageRule), yoksa aday
+    // başarısız bir denemeyi sınırsızca "ölçülmedi"ye çevirebilirdi.
+    if (ctx.modelRan) result.errorAfterModel = true;
   }
   if (ctx.osCleanup && ctx.osCleanup.length) markCleanup(result, ctx.osCleanup);
   // Zaman aşımından sonra codex'in alt süreci klasörü bir süre tutabilir (Windows'ta EBUSY).
@@ -1406,6 +1410,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, ...(isClaude ? { cwd: work } : {}) });
       durationMs = Date.now() - t0;
     }
+    ctx.modelRan = true;
     // OpenShell'de hesap kimliği, WSL hazırlık yolları ve sandbox'ın çalışma klasörü de yer tutucuyla yazılır.
     const redact = t => (isOS ? a.openshell.redactAnswer(redactLocalPaths(t, work)) : redactLocalPaths(t, work));
     let answer = '';
@@ -1435,8 +1440,14 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       ? j.result
       // Yollar JSON'a çevrilmeden önce gizlenir: JSON \ karakterini çiftler, sonra yol tanınmaz.
       : JSON.stringify(redactDeep({ subtype: j.subtype, is_error: j.is_error, result: j.result, errors: j.errors }, work)));
-    const claudeDiag = !isClaude ? '' : claudeOut ? `claude -p result: ${claudeDetail(claudeOut).slice(0, 4000)}\n` : `claude -p stdout (unparsed): ${r.stdout.slice(-4000)}\n`;
-    if (codexFailed) fs.writeFileSync(stderrFile, maskSecrets(redact(claudeDiag + r.stderr.slice(-8000))));
+    // Bu JSON adayın elindedir (kabuğu varsa stdout'a kendisi de yazabilir): çok derin iç içe bir değer özyinelemeyi
+    // taşırır. Tanı metni yalnızca gerektiğinde kurulur ve kurulamazsa sabit bir metin yazılır; hata denemeyi düşürmez.
+    const claudeDiag = () => {
+      if (!isClaude) return '';
+      if (!claudeOut) return `claude -p stdout (unparsed): ${r.stdout.slice(-4000)}\n`;
+      try { return `claude -p result: ${claudeDetail(claudeOut).slice(0, 4000)}\n`; } catch { return 'claude -p result: (error detail could not be read)\n'; }
+    };
+    if (codexFailed) fs.writeFileSync(stderrFile, maskSecrets(redact(claudeDiag() + r.stderr.slice(-8000))));
     else fs.rmSync(stderrFile, { force: true });
 
     let files;
@@ -1888,13 +1899,17 @@ function priorTimeouts(prev) {
 // Aday kendi codex sürecini öldürerek ölçülmüş bir denemeyi sınırsızca "ölçülmedi"ye çeviremesin (zaman aşımı kuralının eşi).
 function priorNoFinalMessage(prev) {
   if (!prev) return 0;
-  const one = r => (r && r.noFinalMessage ? 1 : 0);
+  const one = r => (r && (r.noFinalMessage || r.errorAfterModel) ? 1 : 0);
   return one(prev) + (Array.isArray(prev.previousAttempts) ? prev.previousAttempts.reduce((s, p) => s + one(p), 0) : 0);
 }
+// Model çalıştıktan sonraki beklenmeyen çalıştırıcı hatası (errorAfterModel) aynı hakkı paylaşır: ikisi de adayın
+// tetikleyebildiği "ölçülmedi" sonuçlarıdır ve deneme başına toplam bir kez affedilir.
 function noFinalMessageRule(r, prev) {
-  if (r.pass !== null || !r.noFinalMessage || priorNoFinalMessage(prev) < 1) return r;
+  if (r.pass !== null || !(r.noFinalMessage || r.errorAfterModel) || priorNoFinalMessage(prev) < 1) return r;
   const { environmentError, ...rest } = r;
-  return { ...rest, pass: false, noFinalMessageTwice: true, error: environmentError };
+  return r.noFinalMessage
+    ? { ...rest, pass: false, noFinalMessageTwice: true, error: environmentError }
+    : { ...rest, pass: false, errorAfterModelTwice: true };
 }
 function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
   const first = runOnce();

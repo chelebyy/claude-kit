@@ -20,7 +20,21 @@ endpoints:
   - host: api.anthropic.com
     port: 443
     protocol: rest
-    access: read-write
     enforcement: enforce
+    # Only what a headless run was seen to need (2026-12-23, Claude Code 2.1.356). The candidate has a shell and can
+    # start this binary itself: the token must not reach other API paths (files, batches, sessions, account data).
+    rules:
+      - allow:
+          method: POST
+          path: /v1/messages
+      - allow:
+          method: POST
+          path: /v1/messages/count_tokens
+      - allow:
+          method: GET
+          path: /api/claude_code/settings
+      - allow:
+          method: GET
+          path: /api/claude_code/policy_limits
 binaries:
   - /usr/local/lib/claude/claude
