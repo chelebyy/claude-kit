@@ -52,41 +52,91 @@ function safeRel(file) {
   return file.split(/[\\/]/).every(p => p && p !== '.' && p !== '..');
 }
 
-// Bir dosya ya da klasör ve bütün üst klasörleri bu hesabın ya da root'un olmalı ve başkaları yazamamalı (POSIX).
-// Yapışkan bitli (sticky) bir klasörde başkası var olan girdiyi değiştiremez ama bu araç öyle bir yere güvenmez.
+// Bir girdi başkalarına kapalıdır: kendisi ve bütün üst klasörleri bu hesabın ya da root'un ve grup ile diğerleri yazamıyor.
+// Yapışkan bitli (sticky) bir üst klasör (ör. /tmp) başkalarınca yazılabilir olsa da kabul edilir: orada bir girdiyi
+// yalnızca girdinin sahibi, klasörün sahibi ya da root değiştirebilir; alttaki girdinin sahibi bir önceki adımda
+// denetlenmiştir. Girdinin kendisi için bu istisna yoktur. Yol gerçek yol olmalıdır (içinde bağlantı varsa kapalı sayılmaz).
 function closedToOthers(real, uid = process.getuid()) {
-  for (let p = real; ; p = path.dirname(p)) {
+  for (let p = real, first = true; ; p = path.dirname(p), first = false) {
     let st;
     try { st = fs.lstatSync(p); } catch { return false; }
-    if (st.isSymbolicLink() || (st.uid !== uid && st.uid !== 0) || (st.mode & 0o022)) return false;
+    if (st.isSymbolicLink() || (st.uid !== uid && st.uid !== 0)) return false;
+    if ((st.mode & 0o022) && (first || !st.isDirectory() || !(st.mode & 0o1000))) return false;
     if (path.dirname(p) === p) return true;
   }
 }
 
+// Bir program yolunu güvenilir gerçek yoluna çözer; güvenilir değilse null. POSIX'te bağlantılar adım adım izlenir ve her
+// adımda girdinin bulunduğu klasör başkalarına kapalı olmalıdır: yoksa başkası o klasöre aynı adla, güvenilir başka bir
+// programı (ör. bir kabuğu) gösteren bir bağlantı koyabilirdi. Son dosya da başkalarına kapalı ve çalıştırılabilir olmalıdır.
+// Windows'ta sahiplik bitleri yoktur; orada yalnızca gerçek yola çözülür (README, "Sınırlar").
+function trustedFile(file, uid = IS_WIN ? null : process.getuid()) {
+  try {
+    if (IS_WIN) { const real = fs.realpathSync.native(file); return fs.statSync(real).isFile() ? real : null; }
+    let cur = file;
+    for (let hop = 0; hop < 40; hop++) {
+      const dir = fs.realpathSync.native(path.dirname(cur));
+      cur = path.join(dir, path.basename(cur));
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        if ((st.uid !== uid && st.uid !== 0) || !closedToOthers(dir, uid)) return null;
+        cur = path.resolve(dir, fs.readlinkSync(cur));
+        continue;
+      }
+      if (!st.isFile() || !closedToOthers(cur, uid)) return null;
+      fs.accessSync(cur, fs.constants.X_OK);
+      return cur;
+    }
+  } catch {}
+  return null;
+}
+
 // git ve tar yalın adla çalıştırılmaz (PATH'in başına konmuş aynı adlı bir program bu hesabın yetkisiyle çalışırdı): ad,
-// PATH'in yalnızca mutlak girdilerinde aranır, gerçek yoluna çözülür ve POSIX'te o dosya ile üst klasörleri bu hesabın ya da
-// root'un olmalı, başkaları yazamamalıdır. İlk bulunan aday güvenilir değilse sonrakine geçilmez, araç durur.
-// Windows'ta sahiplik bitleri yoktur; orada yalnızca mutlak yola çözme yapılır (README, "Sınırlar").
+// PATH'in yalnızca mutlak girdilerinde aranır; güvenilir olmayan aday atlanır (çalıştırılmaz), güvenilir ilk aday kullanılır.
 const toolCache = new Map();
 function trustedTool(name, envPath = process.env.PATH, cache = toolCache) {
   const key = `${name}\0${envPath}`;
   if (cache.has(key)) return cache.get(key);
   for (const dir of String(envPath || '').split(path.delimiter)) {
     if (!dir || !path.isAbsolute(dir)) continue;
-    const file = path.join(dir, IS_WIN ? `${name}.exe` : name);
-    let real;
-    try { fs.accessSync(file, fs.constants.X_OK); real = fs.realpathSync.native(file); if (!fs.statSync(real).isFile()) continue; } catch { continue; }
-    if (!IS_WIN && !closedToOthers(real)) throw new MineError(`${name} güvenilir bir yerde değil (dosya ya da bir üst klasörü başkalarınca yazılabilir)`);
+    const real = trustedFile(path.join(dir, IS_WIN ? `${name}.exe` : name));
+    if (!real) continue;
     cache.set(key, real);
     return real;
   }
-  throw new MineError(`${name} bulunamadı`);
+  throw new MineError(`güvenilir bir ${name} bulunamadı (PATH'te yok ya da bulunduğu yer başkalarınca yazılabilir)`);
 }
 
-// git ve tar'a geçen ortam: başka bir depoya, ayara ya da seçeneğe yönlendiren değişkenler çıkarılır.
+// git ve tar'a geçen ortam:
+//  - başka bir depoya, ayara ya da seçeneğe yönlendiren değişkenler (GIT_*, TAR_OPTIONS, TAPE) çıkarılır;
+//  - PATH yalnızca mutlak ve (POSIX'te) başkalarına kapalı klasörlerden oluşur: git'in kendi başlattığı yardımcılar da
+//    (ör. ssh) güvenilmeyen bir klasörden çalışmaz;
+//  - git eksik nesneleri uzaktan indirmez (GIT_NO_LAZY_FETCH) ve isteğe bağlı kilit dosyası yazmaz (GIT_OPTIONAL_LOCKS):
+//    depoya hiçbir şey yazılmaz. Kısmi klonlar ayrıca baştan reddedilir (partialClone).
+const pathCache = new Map();
+function trustedPath(envPath) {
+  const key = String(envPath || '');
+  if (!pathCache.has(key)) {
+    pathCache.set(key, key.split(path.delimiter).filter(dir => {
+      if (!dir || !path.isAbsolute(dir)) return false;
+      if (IS_WIN) return true;
+      try { return closedToOthers(fs.realpathSync.native(dir)); } catch { return false; }
+    }).join(path.delimiter));
+  }
+  return pathCache.get(key);
+}
 function toolEnv(env = process.env) {
   const out = {};
-  for (const [k, v] of Object.entries(env)) if (!/^(GIT_|TAR_OPTIONS$|TAPE$)/i.test(k)) out[k] = v;
+  let pathKey = 'PATH';
+  for (const [k, v] of Object.entries(env)) {
+    if (/^(GIT_|TAR_OPTIONS$|TAPE$)/i.test(k)) continue;
+    if (/^PATH$/i.test(k)) { pathKey = k; continue; }
+    out[k] = v;
+  }
+  out[pathKey] = trustedPath(env[pathKey]);
+  out.GIT_NO_LAZY_FETCH = '1';
+  out.GIT_OPTIONAL_LOCKS = '0';
+  out.GIT_TERMINAL_PROMPT = '0';
   return out;
 }
 
@@ -95,6 +145,15 @@ function git(repo, args, opts = {}) {
     { encoding: opts.encoding === undefined ? 'utf8' : opts.encoding, maxBuffer: 256 * 1024 * 1024, windowsHide: true, env: toolEnv() });
   if (r.error || r.status !== 0) throw new MineError('git çalışmadı');
   return r.stdout;
+}
+
+// Kısmi klon (partial clone): eksik nesneler okunurken git onları uzaktan indirip depoya yazar. GIT_NO_LAZY_FETCH yeni
+// git sürümlerinde bunu kapatır; eski sürümler değişkeni tanımadığı için kısmi klon ayarı olan depo hiç işlenmez.
+function partialClone(repo) {
+  const r = spawnSync(trustedTool('git'), ['-C', repo, 'config', '--get-regexp', '^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$'],
+    { encoding: 'utf8', windowsHide: true, env: toolEnv() });
+  if (r.error || (r.status !== 0 && r.status !== 1)) throw new MineError('git çalışmadı');
+  return r.status === 0;
 }
 
 // İki gerçek yol aynıysa ya da biri ötekinin içindeyse kesişir. Windows ve macOS'ta dosya adları harf ayrımı yapmaz.
@@ -131,25 +190,32 @@ function privateOut(out, home = os.homedir(), protect = []) {
     rest.unshift(path.basename(existing));
     existing = up;
   }
-  const planned = path.join(fs.realpathSync.native(existing), ...rest);
+  const realExisting = fs.realpathSync.native(existing);
+  const planned = path.join(realExisting, ...rest);
   if (!inside(planned)) throw outside();
   if (clash(planned)) throw new MineError('--out; depo, .git ya da --deps klasörüyle kesişemez');
-  fs.mkdirSync(planned, { recursive: true, mode: 0o700 });
-  const real = fs.realpathSync.native(planned);
-  if (!inside(real) || !fs.statSync(real).isDirectory()) throw outside();
-  if (clash(real)) throw new MineError('--out; depo, .git ya da --deps klasörüyle kesişemez');
-  if (!IS_WIN) {
+  // Sahiplik denetimi oluşturmadan ÖNCE de yapılır: başkasının yazabildiği bir üst klasörde eksik bir parça, denetimle
+  // oluşturma arasında dışarıyı gösteren bir bağlantıyla değiştirilebilir ve klasörler orada oluşurdu.
+  const ownedChain = start => {
+    if (IS_WIN) return;
     const uid = process.getuid();
     const closed = (dir, rootOk) => {
       const st = fs.lstatSync(dir);
       return st.isDirectory() && (st.uid === uid || (rootOk && st.uid === 0)) && !(st.mode & 0o022);
     };
-    for (let dir = real; ; dir = path.dirname(dir)) {
+    if (!closed(realHome, true)) throw new MineError('ev klasörü bu hesabın değil ya da başkaları yazabiliyor');
+    for (let dir = start; ; dir = path.dirname(dir)) {
       if (!closed(dir, false)) throw new MineError('--out ya da bir üst klasörü bu hesabın değil ya da başkaları yazabiliyor');
       if (dir === root) break;
     }
-    if (!closed(realHome, true)) throw new MineError('ev klasörü bu hesabın değil ya da başkaları yazabiliyor');
-  }
+  };
+  // planned özel kökün içinde olduğu için var olan en derin üst klasör kökün kendisi ya da içidir.
+  ownedChain(realExisting === realHome ? root : realExisting);
+  fs.mkdirSync(planned, { recursive: true, mode: 0o700 });
+  const real = fs.realpathSync.native(planned);
+  if (!inside(real) || !fs.statSync(real).isDirectory()) throw outside();
+  if (clash(real)) throw new MineError('--out; depo, .git ya da --deps klasörüyle kesişemez');
+  ownedChain(real);
   return real;
 }
 
@@ -285,8 +351,14 @@ function parseJest(json, cwd) {
   const per = new Map();
   const loadFailed = new Set();
   const files = new Map();
-  for (const suite of json.testResults || []) {
-    const file = path.relative(cwd, String(suite.name || '')).replace(/\\/g, '/');
+  // Aynı dosyayı birden çok proje çalıştırdıysa raporda o dosya birden çok kez geçer ve proje adı raporda yoktur. Sıra
+  // numarası rapordaki sıraya göre verilseydi, sırası değişen iki özdeş rapor farklı görünürdü; bu yüzden aynı dosyanın
+  // girdileri içeriklerine (durum ve test sonuçları) göre sıralanıp öyle numaralanır.
+  const fileOf = suite => path.relative(cwd, String(suite.name || '')).replace(/\\/g, '/');
+  const signature = suite => JSON.stringify([String(suite.status), (suite.assertionResults || []).map(a => [String(a.fullName || a.title || ''), String(a.status)])]);
+  const ordered = (json.testResults || []).map((suite, i) => ({ suite, i, file: fileOf(suite), sig: signature(suite) }))
+    .sort((x, y) => (x.file === y.file ? (x.sig < y.sig ? -1 : x.sig > y.sig ? 1 : x.i - y.i) : x.i - y.i));
+  for (const { suite, file } of ordered) {
     const occurrence = (files.get(file) || 0) + 1;
     files.set(file, occurrence);
     const list = suite.assertionResults || [];
@@ -330,10 +402,14 @@ function runJest(cwd, deps, files, outFile, timeoutMs) {
     live.add(child);
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
-    child.on('error', () => { clearTimeout(timer); live.delete(child); resolve({ status: 'runner-error' }); });
+    // Çalıştırıcı kendiliğinden bittiğinde de grubunda kalan süreçler (testin açıp kapatmadığı yardımcılar) öldürülür;
+    // yoksa ağaç silinirken çalışmaya devam ederlerdi. Windows'ta biten sürecin ağacı bulunamaz (README, "Sınırlar").
+    const reap = () => { if (!IS_WIN && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} } };
+    child.on('error', () => { clearTimeout(timer); live.delete(child); reap(); resolve({ status: 'runner-error' }); });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       live.delete(child);
+      reap();
       let json = null;
       try { json = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch {}
       fs.rmSync(outFile, { force: true });
@@ -515,6 +591,7 @@ async function main(argv, { home = os.homedir(), log = console.log } = {}) {
     try { jest = fs.statSync(path.join(deps, 'jest', 'bin', 'jest.js')); } catch {}
     if (!jest || !jest.isFile()) throw new MineError('--deps altında jest/bin/jest.js yok');
   }
+  if (partialClone(repo)) throw new MineError('kısmi klon (partial clone) desteklenmez: eksik nesneler indirilirken depoya yazılırdı');
   // --out oluşturulmadan önce deponun ve --deps'in yerleri bilinir: çıktı onların içine (ya da üstüne) kurulamaz.
   const out = privateOut(a.out, home, [...repoPaths(repo), ...(deps ? [deps] : [])]);
   if (a.cmd === 'mine') {
@@ -545,4 +622,4 @@ if (require.main === module) {
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${publicMessage(e)}`); process.exitCode = 2; });
 }
 
-module.exports = { trustedTool, toolEnv, closedToOthers, overlaps, repoPaths, killAll, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
+module.exports = { trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, repoPaths, killAll, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
