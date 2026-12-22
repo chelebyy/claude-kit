@@ -2,12 +2,13 @@
 // Kendi deponun geçmişinden görev adayı çıkarır: birleşmiş her PR bir adaydır (önceki commit başlangıç ağacı, PR'ın kendi
 // testleri gizli kontrol). Aday ancak testleri önceki ağaçta kalıyor ve PR'ın ağacında geçiyorsa geçerlidir.
 // Kullanım:
-//   node claude/models/eval/mine.cjs mine --repo <depo> --out <klasör> [--skip-head <düzenli ifade>]
+//   node claude/models/eval/mine.cjs mine --repo <depo> --out <klasör> [--skip-head <metin>]
 //   node claude/models/eval/mine.cjs validate --repo <depo> --out <klasör> --deps <node_modules klasörü>
 //     [--repeats <1-5; varsayılan 3>] [--jobs <1-8; varsayılan 4>] [--only <PR no,PR no…>]
 // --out, hesabın ev klasöründeki model-eval-private/ altında olmalıdır: adayların listesi (candidates.json) ve doğrulama
 // sonucu (validation.json) oraya yazılır, ağaçlar orada açılıp silinir. Depoya hiçbir şey yazılmaz (git log, diff, archive).
 // Ekrana yalnızca sayılar ve PR numaraları basılır; PR metni, dal adı ya da dosya adı basılmaz.
+// --skip-head düz metindir: başlık dalının adında geçiyorsa o birleştirme atlanır (ör. /release/).
 // GÜVEN SINIRI: depo ve --deps kullanıcının kendi, güvendiği kodudur. validate, deponun testlerini ve --deps altındaki
 // test çalıştırıcısını ana makinede, yalıtım olmadan çalıştırır; git archive de deponun ayarındaki filtreleri çalıştırabilir.
 // Güvenilmeyen bir depoda ya da bir adayın (modelin) yazdığı yamayı sınamak için kullanma: aday yamaları yalnızca
@@ -51,18 +52,77 @@ function safeRel(file) {
   return file.split(/[\\/]/).every(p => p && p !== '.' && p !== '..');
 }
 
+// Bir dosya ya da klasör ve bütün üst klasörleri bu hesabın ya da root'un olmalı ve başkaları yazamamalı (POSIX).
+// Yapışkan bitli (sticky) bir klasörde başkası var olan girdiyi değiştiremez ama bu araç öyle bir yere güvenmez.
+function closedToOthers(real, uid = process.getuid()) {
+  for (let p = real; ; p = path.dirname(p)) {
+    let st;
+    try { st = fs.lstatSync(p); } catch { return false; }
+    if (st.isSymbolicLink() || (st.uid !== uid && st.uid !== 0) || (st.mode & 0o022)) return false;
+    if (path.dirname(p) === p) return true;
+  }
+}
+
+// git ve tar yalın adla çalıştırılmaz (PATH'in başına konmuş aynı adlı bir program bu hesabın yetkisiyle çalışırdı): ad,
+// PATH'in yalnızca mutlak girdilerinde aranır, gerçek yoluna çözülür ve POSIX'te o dosya ile üst klasörleri bu hesabın ya da
+// root'un olmalı, başkaları yazamamalıdır. İlk bulunan aday güvenilir değilse sonrakine geçilmez, araç durur.
+// Windows'ta sahiplik bitleri yoktur; orada yalnızca mutlak yola çözme yapılır (README, "Sınırlar").
+const toolCache = new Map();
+function trustedTool(name, envPath = process.env.PATH, cache = toolCache) {
+  const key = `${name}\0${envPath}`;
+  if (cache.has(key)) return cache.get(key);
+  for (const dir of String(envPath || '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const file = path.join(dir, IS_WIN ? `${name}.exe` : name);
+    let real;
+    try { fs.accessSync(file, fs.constants.X_OK); real = fs.realpathSync.native(file); if (!fs.statSync(real).isFile()) continue; } catch { continue; }
+    if (!IS_WIN && !closedToOthers(real)) throw new MineError(`${name} güvenilir bir yerde değil (dosya ya da bir üst klasörü başkalarınca yazılabilir)`);
+    cache.set(key, real);
+    return real;
+  }
+  throw new MineError(`${name} bulunamadı`);
+}
+
+// git ve tar'a geçen ortam: başka bir depoya, ayara ya da seçeneğe yönlendiren değişkenler çıkarılır.
+function toolEnv(env = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) if (!/^(GIT_|TAR_OPTIONS$|TAPE$)/i.test(k)) out[k] = v;
+  return out;
+}
+
 function git(repo, args, opts = {}) {
-  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', repo, ...args],
-    { encoding: opts.encoding === undefined ? 'utf8' : opts.encoding, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
+  const r = spawnSync(trustedTool('git'), ['-c', 'core.fsmonitor=false', '-C', repo, ...args],
+    { encoding: opts.encoding === undefined ? 'utf8' : opts.encoding, maxBuffer: 256 * 1024 * 1024, windowsHide: true, env: toolEnv() });
   if (r.error || r.status !== 0) throw new MineError('git çalışmadı');
   return r.stdout;
 }
 
-// --out yalnızca özel kökün içinde (kökün kendisi değil) bir klasör olabilir. Denetim klasör oluşturulmadan önce, var olan
-// en derin üst klasörün gerçek yolu üzerinden yapılır (kökün dışında hiçbir şey oluşturulmaz), oluşturulduktan sonra yinelenir.
-function privateOut(out, home = os.homedir()) {
-  const root = fs.realpathSync.native(path.join(home, PRIVATE_AUTHOR_DIR));
+// İki gerçek yol aynıysa ya da biri ötekinin içindeyse kesişir. Windows ve macOS'ta dosya adları harf ayrımı yapmaz.
+const FOLD = IS_WIN || process.platform === 'darwin';
+function overlaps(a, b) {
+  const norm = p => (FOLD ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const within = (x, y) => { const r = path.relative(y, x); return r === '' || (r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r)); };
+  return within(norm(a), norm(b)) || within(norm(b), norm(a));
+}
+
+// --out yalnızca özel kökün içinde (kökün kendisi değil) bir klasör olabilir.
+//  - Özel kök (~/model-eval-private) gerçek bir klasör olmalı; bağlantıysa reddedilir (gerçek yola çevirmek bunu gizlerdi).
+//  - Denetim klasör oluşturulmadan önce, var olan en derin üst klasörün gerçek yolu üzerinden yapılır (kökün dışında hiçbir
+//    şey oluşturulmaz), oluşturulduktan sonra yinelenir.
+//  - protect: --out'un kesişmemesi gereken gerçek yollar (depo, .git klasörleri, --deps); o da oluşturmadan önce denetlenir.
+//  - POSIX'te ev klasöründen --out'a kadar her klasör bu hesabın olmalı (ev klasörü root'un da olabilir) ve başkası
+//    yazamamalı: yoksa başka bir hesap, denetimden sonra bir klasörü dışarıyı gösteren bir bağlantıyla değiştirebilir.
+//    (Aynı hesabın başka bir süreci zaten her yere yazabilir; Node'da klasör tanıtıcısına bağlı yazma olmadığı için o yarış
+//    kapatılamaz.) Windows'ta sahiplik bitleri yoktur; orada bu denetim yapılamaz (README, "Sınırlar").
+function privateOut(out, home = os.homedir(), protect = []) {
+  const outside = () => new MineError(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
+  const realHome = fs.realpathSync.native(home);
+  const root = path.join(realHome, PRIVATE_AUTHOR_DIR);
+  let rootSt = null;
+  try { rootSt = fs.lstatSync(root); } catch {}
+  if (!rootSt || !rootSt.isDirectory()) throw new MineError(`~/${PRIVATE_AUTHOR_DIR} gerçek bir klasör olmalı (yok ya da bir bağlantı)`);
   const inside = p => { const rel = path.relative(root, p); return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel); };
+  const clash = p => protect.some(q => overlaps(p, q));
   let existing = path.resolve(out);
   const rest = [];
   while (!fs.existsSync(existing)) {
@@ -72,22 +132,36 @@ function privateOut(out, home = os.homedir()) {
     existing = up;
   }
   const planned = path.join(fs.realpathSync.native(existing), ...rest);
-  if (!inside(planned)) throw new MineError(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
+  if (!inside(planned)) throw outside();
+  if (clash(planned)) throw new MineError('--out; depo, .git ya da --deps klasörüyle kesişemez');
   fs.mkdirSync(planned, { recursive: true, mode: 0o700 });
   const real = fs.realpathSync.native(planned);
-  if (!inside(real) || !fs.statSync(real).isDirectory()) throw new MineError(`--out, ~/${PRIVATE_AUTHOR_DIR} altında bir klasör olmalı`);
-  // Özel kökten --out'a kadar her klasör bu hesabın olmalı ve başkası yazamamalı: yoksa başka bir hesap, denetimden sonra
-  // bir klasörü dışarıyı gösteren bir bağlantıyla değiştirebilir. (Aynı hesabın başka bir süreci zaten her yere yazabilir;
-  // Node'da klasör tanıtıcısına bağlı yazma olmadığı için o yarış kapatılamaz.) Windows'ta sahiplik bitleri yoktur.
+  if (!inside(real) || !fs.statSync(real).isDirectory()) throw outside();
+  if (clash(real)) throw new MineError('--out; depo, .git ya da --deps klasörüyle kesişemez');
   if (!IS_WIN) {
     const uid = process.getuid();
-    for (let dir = real; ; dir = path.dirname(dir)) {
+    const closed = (dir, rootOk) => {
       const st = fs.lstatSync(dir);
-      if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o022)) throw new MineError('--out ya da bir üst klasörü bu hesabın değil ya da başkaları yazabiliyor');
+      return st.isDirectory() && (st.uid === uid || (rootOk && st.uid === 0)) && !(st.mode & 0o022);
+    };
+    for (let dir = real; ; dir = path.dirname(dir)) {
+      if (!closed(dir, false)) throw new MineError('--out ya da bir üst klasörü bu hesabın değil ya da başkaları yazabiliyor');
       if (dir === root) break;
     }
+    if (!closed(realHome, true)) throw new MineError('ev klasörü bu hesabın değil ya da başkaları yazabiliyor');
   }
   return real;
+}
+
+// Deponun yazılmaması gereken yerleri: çalışma ağacı ve git klasörleri (worktree'de ikisi ayrı yerdedir).
+function repoPaths(repo) {
+  const out = [repo];
+  for (const flag of ['--absolute-git-dir', '--git-common-dir']) {
+    const p = git(repo, ['rev-parse', flag]).replace(/\r?\n$/, '');
+    if (!p) continue;
+    try { out.push(fs.realpathSync.native(path.resolve(repo, p))); } catch { throw new MineError('git klasörü çözülemedi'); }
+  }
+  return out;
 }
 
 function mine(repo, { skipHead = null } = {}) {
@@ -101,7 +175,7 @@ function mine(repo, { skipHead = null } = {}) {
     const parent = (parents || '').split(' ')[0];
     if (!m || seen.has(sha) || !SHA_RE.test(sha) || !SHA_RE.test(parent)) continue;
     seen.add(sha);
-    if (skipHead && skipHead.test(m[2])) continue;
+    if (skipHead && m[2].includes(skipHead)) continue;
     const stat = git(repo, ['diff', '--numstat', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', parent, sha]);
     const rec = { pr: Number(m[1]), sha, parent, date: date.slice(0, 10), code: { files: 0, added: 0, deleted: 0 }, tests: [], support: [], depsChanged: false };
     for (const entry of stat.split('\0')) {
@@ -137,7 +211,7 @@ function exportTree(repo, sha, dest) {
   fs.mkdirSync(dest, { recursive: true });
   const tar = dest + '.tar';
   git(repo, ['archive', '--format=tar', '-o', tar, sha]);
-  const r = spawnSync('tar', ['-xf', tar, '-C', dest], { windowsHide: true });
+  const r = spawnSync(trustedTool('tar'), ['-xf', tar, '-C', dest], { windowsHide: true, env: toolEnv() });
   fs.rmSync(tar, { force: true });
   if (r.error || r.status !== 0) throw new MineError('ağaç açılamadı (tar)');
 }
@@ -198,34 +272,53 @@ function overlayTestSide(after, before, files) {
   return present;
 }
 
-// Jest'in --json çıktısı → test başına durum. Anahtar dosya, test adı ve o adın sıra numarasıdır (aynı adlı testler
-// birbirinin üzerine yazmaz). Dosyanın durumu yalnızca 'failed' ise başarısızdır: Jest atlanan test içeren ama geçen
-// dosyaya 'focused', tümü atlanan dosyaya 'skipped' der. Başarısız dosya iki ayrı durumdur:
+// Jest'in --json çıktısı → test başına durum. Anahtar: dosya, o dosyanın raporda kaçıncı kez geçtiği, test adı ve o adın
+// sıra numarası. Aynı adlı testler ve aynı dosyayı çalıştıran birden çok Jest projesi birbirinin üzerine yazmaz.
+// Dosyanın durumu yalnızca 'failed' ise başarısızdır: Jest atlanan test içeren ama geçen dosyaya 'focused', tümü atlanan
+// dosyaya 'skipped' der. Başarısız dosya iki ayrı durumdur:
 //  - hiç test bildirmedi (yüklenemedi): loadFailed kümesine girer; önceki ağaçta bu dosyanın testleri "kalmış" sayılır.
 //  - testlerini bildirdi, hiçbiri kalmadı ama dosya kaldı (ör. afterAll hatası): yalnızca "<suite>" girdisi başarısızdır.
-const keyOf = (file, name, n) => JSON.stringify([file, name, n]);
+const keyOf = (file, occurrence, name, n) => JSON.stringify([file, occurrence, name, n]);
+const suiteOf = key => JSON.stringify(JSON.parse(key).slice(0, 2));
 const SUITE = '<suite>';
 function parseJest(json, cwd) {
   const per = new Map();
   const loadFailed = new Set();
+  const files = new Map();
   for (const suite of json.testResults || []) {
     const file = path.relative(cwd, String(suite.name || '')).replace(/\\/g, '/');
+    const occurrence = (files.get(file) || 0) + 1;
+    files.set(file, occurrence);
     const list = suite.assertionResults || [];
     const seen = new Map();
     for (const a of list) {
       const name = String(a.fullName || a.title || '');
       const n = (seen.get(name) || 0) + 1;
       seen.set(name, n);
-      per.set(keyOf(file, name, n), String(a.status));
+      per.set(keyOf(file, occurrence, name, n), String(a.status));
     }
     if (suite.status !== 'failed') continue;
-    if (!list.length) { per.set(keyOf(file, SUITE, 0), 'failed'); loadFailed.add(file); }
-    else if (!list.some(a => a.status === 'failed')) per.set(keyOf(file, SUITE, 0), 'failed');
+    if (!list.length) { per.set(keyOf(file, occurrence, SUITE, 0), 'failed'); loadFailed.add(JSON.stringify([file, occurrence])); }
+    else if (!list.some(a => a.status === 'failed')) per.set(keyOf(file, occurrence, SUITE, 0), 'failed');
   }
   const statuses = [...per.values()];
   return { per, loadFailed, loadFailures: loadFailed.size, passed: statuses.filter(s => s === 'passed').length,
     failed: statuses.filter(s => s === 'failed').length, notRun: statuses.filter(s => s !== 'passed' && s !== 'failed').length };
 }
+
+// Çalışan test süreçleri: süre dolunca ya da araç kesilince süreç ağacıyla birlikte öldürülür. Jest işçi süreçleri açar;
+// yalnızca ana süreci öldürmek takılı kalmış bir işçiyi yetim bırakırdı. POSIX'te çocuk kendi süreç grubunda başlar ve grup
+// öldürülür; Windows'ta taskkill /T ağacı kapatır.
+const live = new Set();
+function killTree(child) {
+  if (IS_WIN) {
+    const r = spawnSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    if (r.error || r.status !== 0) child.kill('SIGKILL');
+    return;
+  }
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+}
+const killAll = () => { for (const child of live) killTree(child); };
 
 // Süre dolduysa ya da süreç bir sinyalle bittiyse rapor yazılmış olsa da sonuç sayılmaz (açık kalan bir tutamaç yüzünden
 // bitmeyen çalıştırma "geçti" olmasın). Çıkış kodu da saklanır: PR'ın ağacında 0 olmalıdır.
@@ -233,12 +326,14 @@ function runJest(cwd, deps, files, outFile, timeoutMs) {
   return new Promise(resolve => {
     const bin = path.join(deps, 'jest', 'bin', 'jest.js');
     const args = [bin, '--ci', '--silent', '--json', '--outputFile', outFile, '--runTestsByPath', ...files.map(f => `./${f}`)];
-    const child = spawn(process.execPath, args, { cwd, env: { ...process.env, CI: '1' }, stdio: 'ignore', windowsHide: true });
+    const child = spawn(process.execPath, args, { cwd, env: { ...process.env, CI: '1' }, stdio: 'ignore', windowsHide: true, detached: !IS_WIN });
+    live.add(child);
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
-    child.on('error', () => { clearTimeout(timer); resolve({ status: 'runner-error' }); });
+    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
+    child.on('error', () => { clearTimeout(timer); live.delete(child); resolve({ status: 'runner-error' }); });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
+      live.delete(child);
       let json = null;
       try { json = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch {}
       fs.rmSync(outFile, { force: true });
@@ -251,7 +346,8 @@ function runJest(cwd, deps, files, outFile, timeoutMs) {
 
 // Bir adayın kararı. PR'ın ağacında her tekrarda: çıkış kodu 0, kalan test yok, en az bir test geçiyor. Önceki ağaçta
 // "kalan" test, orada gerçekten başarısız olan ya da dosyası yüklenemediği için hiç bildirilmeyen testtir; atlanan
-// (skipped, pending, todo) test kalmış sayılmaz. Kalanların kümesi her tekrarda aynı olmalıdır.
+// (skipped, pending, todo) test kalmış sayılmaz. Tekrarlar arasında üç şey aynı olmalıdır: PR'ın ağacında geçen testler,
+// önceki ağaçta kalan bütün testler (PR'ın ağacında atlananlar dahil) ve ikisinden çıkan "önce kalıyor, sonra geçiyor" kümesi.
 function verdictOf(runs) {
   if (runs.some(r => r.after.status === 'timeout' || r.before.status === 'timeout')) return { verdict: 'timeout' };
   if (runs.some(r => r.after.status !== 'ok' || r.before.status !== 'ok')) return { verdict: 'runner-error' };
@@ -261,11 +357,13 @@ function verdictOf(runs) {
   const failedBefore = (r, key) => {
     const st = r.before.per.get(key);
     if (st !== undefined) return st === 'failed';
-    return r.before.loadFailed.has(JSON.parse(key)[0]);
+    return r.before.loadFailed.has(suiteOf(key));
   };
+  const withStatus = (side, status) => [...side.per].filter(([, v]) => v === status).map(([k]) => k).sort().join('\n');
   const f2pOf = r => [...r.after.per].filter(([k, v]) => v === 'passed' && failedBefore(r, k)).map(([k]) => k).sort();
   const sets = runs.map(f2pOf);
-  if (sets.some(s => s.join('\n') !== sets[0].join('\n'))) return { verdict: 'flaky' };
+  const same = pick => runs.every(r => pick(r) === pick(runs[0]));
+  if (!same(r => withStatus(r.after, 'passed')) || !same(r => withStatus(r.before, 'failed')) || sets.some(s => s.join('\n') !== sets[0].join('\n'))) return { verdict: 'flaky' };
   const first = runs[0];
   const passToPass = [...first.after.per].filter(([k, v]) => v === 'passed' && first.before.per.get(k) === 'passed').length;
   return { verdict: sets[0].length ? 'valid' : 'tests-pass-before', failToPass: sets[0].length, passToPass,
@@ -388,7 +486,7 @@ function parseArgs(argv) {
     if (k === '--repo') a.repo = val();
     else if (k === '--out') a.out = val();
     else if (k === '--deps') a.deps = val();
-    else if (k === '--skip-head') { try { a.skipHead = new RegExp(val()); } catch (e) { if (e instanceof MineError) throw e; throw new MineError('--skip-head geçerli bir düzenli ifade değil'); } }
+    else if (k === '--skip-head') a.skipHead = val();
     else if (k === '--repeats') a.repeats = Number(val());
     else if (k === '--jobs') a.jobs = Number(val());
     else if (k === '--only') a.only = new Set(val().split(',').map(Number));
@@ -399,6 +497,9 @@ function parseArgs(argv) {
   if (!Number.isInteger(a.repeats) || a.repeats < 1 || a.repeats > 5) throw new MineError('--repeats 1-5 arasında bir tam sayı olmalı');
   if (!Number.isInteger(a.jobs) || a.jobs < 1 || a.jobs > 8) throw new MineError('--jobs 1-8 arasında bir tam sayı olmalı');
   if (a.only && [...a.only].some(n => !Number.isInteger(n) || n < 1)) throw new MineError('--only: virgülle ayrılmış PR numaraları');
+  // Düz metin: başlık dalının adında geçiyorsa atlanır. Düzenli ifade değildir (kullanıcının yazdığı bir ifade, geçmişteki
+  // uzun bir dal adında sonsuza yakın sürebilirdi).
+  if (a.skipHead !== undefined && (!a.skipHead || a.skipHead.length > 200)) throw new MineError('--skip-head: 1-200 karakterlik bir metin');
   if (a.cmd === 'validate' && !a.deps) throw new MineError('validate için --deps (node_modules klasörü) gerekir');
   if (a.cmd === 'mine' && a.deps) throw new MineError('--deps yalnızca validate ile kullanılır');
   return a;
@@ -407,7 +508,15 @@ function parseArgs(argv) {
 async function main(argv, { home = os.homedir(), log = console.log } = {}) {
   const a = parseArgs(argv);
   const repo = fs.realpathSync.native(a.repo);
-  const out = privateOut(a.out, home);
+  let deps = null;
+  if (a.cmd === 'validate') {
+    deps = fs.realpathSync.native(a.deps);
+    let jest = null;
+    try { jest = fs.statSync(path.join(deps, 'jest', 'bin', 'jest.js')); } catch {}
+    if (!jest || !jest.isFile()) throw new MineError('--deps altında jest/bin/jest.js yok');
+  }
+  // --out oluşturulmadan önce deponun ve --deps'in yerleri bilinir: çıktı onların içine (ya da üstüne) kurulamaz.
+  const out = privateOut(a.out, home, [...repoPaths(repo), ...(deps ? [deps] : [])]);
   if (a.cmd === 'mine') {
     const list = mine(repo, { skipHead: a.skipHead || null });
     if (list.length > MAX_CANDIDATES) throw new MineError(`aday listesi sınırı (${MAX_CANDIDATES}) aşıldı; --skip-head ile daralt`);
@@ -417,10 +526,6 @@ async function main(argv, { home = os.homedir(), log = console.log } = {}) {
     log(`boyut (kod + test): ${JSON.stringify(countBy(cands, sizeOf))} | bağımlılık değiştiren: ${cands.filter(c => c.depsChanged).length}`);
     return 0;
   }
-  const deps = fs.realpathSync.native(a.deps);
-  let jest = null;
-  try { jest = fs.statSync(path.join(deps, 'jest', 'bin', 'jest.js')); } catch {}
-  if (!jest || !jest.isFile()) throw new MineError('--deps altında jest/bin/jest.js yok');
   const list = readOut(out, 'candidates.json');
   const work = fs.mkdtempSync(path.join(out, 'work-'));
   let results;
@@ -435,7 +540,9 @@ async function main(argv, { home = os.homedir(), log = console.log } = {}) {
 }
 
 if (require.main === module) {
+  // Araç kesilirse kendi süreç gruplarındaki test süreçleri de kapatılır (yoksa çalışmaya devam ederlerdi).
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { killAll(); process.exit(130); });
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${publicMessage(e)}`); process.exitCode = 2; });
 }
 
-module.exports = { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
+module.exports = { trustedTool, toolEnv, closedToOthers, overlaps, repoPaths, killAll, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };

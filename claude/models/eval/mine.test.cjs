@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const mineModule = require('./mine.cjs');
-const { MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
+const { trustedTool, toolEnv, closedToOthers, overlaps, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
 const { PRIVATE_AUTHOR_DIR } = require('./run.cjs');
 
 const has = cmd => { const r = spawnSync(cmd, ['--version'], { windowsHide: true }); return !r.error && r.status === 0; };
@@ -102,7 +102,7 @@ test('boyut: dosya ve satır sayısına göre', () => {
   assert.strictEqual(sizeOf(c(16, 10, 0)), 'xlarge');
 });
 
-const K = (file, name, n) => JSON.stringify([file, name, n]);
+const K = (file, name, n, occurrence = 1) => JSON.stringify([file, occurrence, name, n]);
 const P = n => ({ fullName: n, status: 'passed' }), F = n => ({ fullName: n, status: 'failed' }), S = n => ({ fullName: n, status: 'pending' });
 // Tek dosyalı bir çalıştırma: after/before = test sonuçları listesi ya da { status, list, exitCode }.
 const side = (x, exitCode) => {
@@ -192,6 +192,11 @@ test('seçenekler: bilinmeyen seçenek, eksik değer ve sınır dışı sayılar
   assert.throws(() => parseArgs(['validate', '--repo', 'r', '--out', 'o', '--deps', 'd', '--jobs', '0']), /--jobs/);
   assert.throws(() => parseArgs(['validate', '--repo', 'r', '--out', 'o', '--deps', 'd', '--only', '1,x']), /--only/);
   assert.deepStrictEqual([...parseArgs(['validate', '--repo', 'r', '--out', 'o', '--deps', 'd', '--only', '3,7']).only], [3, 7]);
+  // --skip-head düz metindir: düzenli ifade derlenmez, boş ya da çok uzun değer reddedilir.
+  assert.strictEqual(parseArgs(['mine', '--repo', 'r', '--out', 'o', '--skip-head', '^(a+)+$']).skipHead, '^(a+)+$');
+  assert.strictEqual(parseArgs(['mine', '--repo', 'r', '--out', 'o', '--skip-head', '(']).skipHead, '(');
+  assert.throws(() => parseArgs(['mine', '--repo', 'r', '--out', 'o', '--skip-head', '']), /--skip-head/);
+  assert.throws(() => parseArgs(['mine', '--repo', 'r', '--out', 'o', '--skip-head', 'x'.repeat(201)]), /--skip-head/);
 });
 
 test('çıktı klasörü: yalnızca özel kökün içinde; dışarıda hiçbir klasör oluşturulmaz', () => {
@@ -291,7 +296,9 @@ test('geçmişten adaylar ve doğrulama (gerçek git, sahte jest)', { skip: !TOO
   assert.deepStrictEqual(six.tests, ['src/value.test.js']);
   assert.deepStrictEqual(six.support, ['src/test-utils/helper.js']);
   assert.deepStrictEqual(all.find(c => c.pr === 1).code, { files: 1, added: 1, deleted: 0 });
-  const list = mine(repo, { skipHead: /\/release\// });
+  const list = mine(repo, { skipHead: '/release/' });
+  // Düz metindir: düzenli ifade gibi yazılmış bir değer hiçbir dalı atlamaz.
+  assert.strictEqual(mine(repo, { skipHead: 'release.1' }).length, 9);
   assert.deepStrictEqual(list.map(c => c.pr), [1, 2, 3, 4, 5, 6, 8, 9]);
 
   const deps = fakeDeps();
@@ -454,8 +461,10 @@ test('candidates.json: biçimi bozuk girdi hiçbir klasör oluşturulmadan redde
   fs.mkdirSync(path.join(home, 'victim'));
   fs.writeFileSync(path.join(out, 'candidates.json'), JSON.stringify([{ ...ok, pr: '/../../../victim/x' }]));
   const lines = [];
-  const err = await main(['validate', '--repo', home, '--out', out, '--deps', fakeDeps()], { home, log: s => lines.push(s) }).then(() => null, e => e);
+  if (!TOOLS) return;
+  const err = await main(['validate', '--repo', makeRepo().repo, '--out', out, '--deps', fakeDeps()], { home, log: s => lines.push(s) }).then(() => null, e => e);
   assert.ok(err instanceof MineError);
+  assert.match(err.message, /beklenen biçimde değil/);
   assert.deepStrictEqual(fs.readdirSync(path.join(home, 'victim')), []);
   assert.deepStrictEqual(fs.readdirSync(out), ['candidates.json']);
   assert.deepStrictEqual(lines, []);
@@ -472,10 +481,12 @@ test('hata iletileri: yol, girdi ya da dosya içeriği ekrana gitmez', async () 
     ['validate', '--repo', home, '--out', out, '--deps', path.join(home, secret)]]) {
     assert.doesNotMatch(await shown(argv), new RegExp(secret));
   }
-  fs.mkdirSync(out, { recursive: true });
-  fs.writeFileSync(path.join(out, 'candidates.json'), `${secret}\u001b[31m{`);
-  const msg = await shown(['validate', '--repo', home, '--out', out, '--deps', fakeDeps()]);
-  assert.strictEqual(msg, 'candidates.json okunamadı');
+  if (TOOLS) {
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'candidates.json'), `${secret}\u001b[31m{`);
+    const msg = await shown(['validate', '--repo', makeRepo().repo, '--out', out, '--deps', fakeDeps()]);
+    assert.strictEqual(msg, 'candidates.json okunamadı');
+  }
   assert.strictEqual(publicMessage(new Error(`x ${secret}`)), 'beklenmeyen hata (ayrıntı gösterilmez)');
   assert.strictEqual(publicMessage(Object.assign(new Error('x'), { code: `E\n${secret}` })), 'beklenmeyen hata (ayrıntı gösterilmez)');
 });
@@ -519,4 +530,133 @@ test('candidates.json: yazanı olmayan bir FIFO beklemeden reddedilir', { skip: 
   const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 5000 });
   assert.strictEqual(r.signal, null, 'FIFO açılırken beklenmemeli');
   assert.strictEqual(r.stdout.trim(), 'candidates.json normal bir dosya değil');
+});
+
+const POSIX = process.platform !== 'win32';
+
+test('araçlar: git ve tar PATH\'in başındaki yazılabilir bir klasörden çalıştırılmaz', { skip: !POSIX && 'sahiplik bitleri yok' }, () => {
+  const open = tmp('mine-path-open-'), closed = tmp('mine-path-closed-'), empty = tmp('mine-path-empty-');
+  for (const d of [open, closed]) { fs.writeFileSync(path.join(d, 'git'), '#!/bin/sh\nexit 0\n'); fs.chmodSync(path.join(d, 'git'), 0o755); }
+  fs.chmodSync(open, 0o777);
+  // Kapalı klasördeki program kabul edilir; göreli ve boş PATH girdileri atlanır.
+  assert.strictEqual(trustedTool('git', ['', 'rel/bin', empty, closed].join(':'), new Map()), path.join(closed, 'git'));
+  // Başkalarının yazabildiği klasördeki ilk aday: sonrakine geçilmez, durulur.
+  assert.throws(() => trustedTool('git', [open, closed].join(':'), new Map()), /güvenilir bir yerde değil/);
+  // Dosyanın kendisi başkalarınca yazılabiliyorsa da.
+  fs.chmodSync(open, 0o700); fs.chmodSync(path.join(open, 'git'), 0o777);
+  assert.throws(() => trustedTool('git', open, new Map()), /güvenilir bir yerde değil/);
+  // Güvenilir klasörden yazılabilir bir yere bağlantı: gerçek yol denetlenir.
+  fs.chmodSync(path.join(open, 'git'), 0o755); fs.chmodSync(open, 0o777);
+  const viaLink = tmp('mine-path-link-');
+  fs.symlinkSync(path.join(open, 'git'), path.join(viaLink, 'git'));
+  assert.throws(() => trustedTool('git', viaLink, new Map()), /güvenilir bir yerde değil/);
+  assert.throws(() => trustedTool('git', empty, new Map()), /bulunamadı/);
+  assert.strictEqual(closedToOthers(closed), true);
+  assert.strictEqual(closedToOthers(open), false);
+});
+
+test('araçlar: git ve tar\'a yönlendiren ortam değişkenleri geçmez', { skip: !TOOLS && 'git ya da tar yok' }, () => {
+  assert.deepStrictEqual(toolEnv({ PATH: '/x', GIT_DIR: '/a', GIT_WORK_TREE: '/b', GIT_CONFIG_COUNT: '1', TAR_OPTIONS: '--x', HOME: '/h' }), { PATH: '/x', HOME: '/h' });
+  const { repo, pr } = makeRepo();
+  pr(1, 'o/fix', { 'src/lib.js': 'exports.value = () => 3;\n', 'src/v.test.js': "test('v', () => {});\n" });
+  const other = makeRepo().repo;
+  const saved = { GIT_DIR: process.env.GIT_DIR, GIT_WORK_TREE: process.env.GIT_WORK_TREE };
+  process.env.GIT_DIR = path.join(other, '.git'); process.env.GIT_WORK_TREE = other;
+  try { assert.deepStrictEqual(mine(repo).map(c => c.pr), [1]); } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test('çıktı klasörü: depo, .git ya da bağımlılık klasörüyle kesişemez ve oralarda hiçbir şey oluşturulmaz', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
+  assert.strictEqual(overlaps('/a/b', '/a/b'), true);
+  assert.strictEqual(overlaps('/a/b/c', '/a/b'), true);
+  assert.strictEqual(overlaps('/a', '/a/b'), true);
+  assert.strictEqual(overlaps('/a/bc', '/a/b'), false);
+  const home = tmp('mine-home-');
+  const root = path.join(home, PRIVATE_AUTHOR_DIR);
+  fs.mkdirSync(root);
+  // Depo özel kökün içinde: --out olarak deponun kendisi, bir alt klasörü, .git'in altı ya da depoyu içeren klasör verilemez.
+  const { repo, pr } = makeRepo();
+  pr(1, 'o/fix', { 'src/lib.js': 'exports.value = () => 3;\n', 'src/v.test.js': "test('v', () => {});\n" });
+  const inRoot = path.join(root, 'holder', 'repo');
+  fs.mkdirSync(path.dirname(inRoot));
+  fs.renameSync(repo, inRoot);
+  const deps = path.join(root, 'deps');
+  fs.cpSync(fakeDeps(), deps, { recursive: true });
+  const log = () => {};
+  const snapshot = d => fs.readdirSync(d, { recursive: true }).map(String).sort().join('\n');
+  const repoBefore = snapshot(inRoot), depsBefore = snapshot(deps);
+  for (const out of [inRoot, path.join(inRoot, 'out'), path.join(inRoot, '.git', 'out'), path.join(root, 'holder')]) {
+    await assert.rejects(main(['mine', '--repo', inRoot, '--out', out], { home, log }), /kesişemez/);
+  }
+  for (const out of [deps, path.join(deps, 'out')]) {
+    await assert.rejects(main(['validate', '--repo', inRoot, '--out', out, '--deps', deps], { home, log }), /kesişemez/);
+  }
+  assert.strictEqual(snapshot(inRoot), repoBefore);
+  assert.strictEqual(snapshot(deps), depsBefore);
+  // Kesişmeyen bir klasör kabul edilir.
+  assert.strictEqual(await main(['mine', '--repo', inRoot, '--out', path.join(root, 'set')], { home, log }), 0);
+});
+
+test('çıktı klasörü: özel kök bir bağlantıysa ya da ev klasörünü başkaları yazabiliyorsa reddedilir', { skip: !POSIX && 'sahiplik bitleri yok' }, () => {
+  const home = tmp('mine-home-');
+  const elsewhere = tmp('mine-else-');
+  if (link(elsewhere, path.join(home, PRIVATE_AUTHOR_DIR), 'dir')) {
+    assert.throws(() => privateOut(path.join(home, PRIVATE_AUTHOR_DIR, 'set'), home), /gerçek bir klasör olmalı/);
+    assert.deepStrictEqual(fs.readdirSync(elsewhere), []);
+    fs.rmSync(path.join(home, PRIVATE_AUTHOR_DIR));
+  }
+  assert.throws(() => privateOut(path.join(home, PRIVATE_AUTHOR_DIR, 'set'), home), /gerçek bir klasör olmalı/);
+  fs.mkdirSync(path.join(home, PRIVATE_AUTHOR_DIR), { mode: 0o700 });
+  fs.chmodSync(home, 0o777);
+  assert.throws(() => privateOut(path.join(home, PRIVATE_AUTHOR_DIR, 'set'), home), /ev klasörü/);
+  fs.chmodSync(home, 0o755);
+  assert.strictEqual(privateOut(path.join(home, PRIVATE_AUTHOR_DIR, 'set'), home), path.join(home, PRIVATE_AUTHOR_DIR, 'set'));
+});
+
+test('karar: önceki ağaçta kalanların tamamı tekrarlar arasında aynı olmalı (PR ağacında atlanan test dahil)', () => {
+  // A her tekrarda kalıyor; B PR ağacında atlanıyor, önceki ağaçta bir tekrarda geçip ötekinde kalıyor.
+  assert.strictEqual(verdictOf([run([P('A'), S('B')], [F('A'), P('B')]), run([P('A'), S('B')], [F('A'), F('B')])]).verdict, 'flaky');
+  assert.strictEqual(verdictOf([run([P('A'), S('B')], [F('A'), P('B')]), run([P('A'), S('B')], [F('A'), P('B')])]).verdict, 'valid');
+  // PR ağacında bir tekrarda geçen, ötekinde atlanan test.
+  assert.strictEqual(verdictOf([run([P('A'), P('B')], [F('A'), P('B')]), run([P('A'), S('B')], [F('A'), P('B')])]).verdict, 'flaky');
+});
+
+test('Jest çıktısı: aynı dosyayı çalıştıran iki proje birbirinin sonucunu örtmez', () => {
+  const two = (first, second, exitCode) => ({ status: 'ok', exitCode, ...parseJest({ testResults: [
+    { name: 'shared.test.js', status: first.some(a => a.status === 'failed') ? 'failed' : 'passed', assertionResults: first },
+    { name: 'shared.test.js', status: second.some(a => a.status === 'failed') ? 'failed' : 'passed', assertionResults: second }] }, '.') });
+  const before = two([F('t')], [P('t')], 1);
+  assert.strictEqual(before.per.size, 2);
+  assert.strictEqual(before.failed, 1);
+  assert.deepStrictEqual(verdictOf([{ after: two([P('t')], [P('t')], 0), before }]), { verdict: 'valid', failToPass: 1, passToPass: 1, loadFailuresBefore: 0, notRunAfter: 0 });
+  // İkinci projede dosya yüklenemedi: yalnızca o projenin testleri kalmış sayılır.
+  const loadFail = { status: 'ok', exitCode: 1, ...parseJest({ testResults: [{ name: 'shared.test.js', status: 'passed', assertionResults: [P('t')] }, { name: 'shared.test.js', status: 'failed', assertionResults: [] }] }, '.') };
+  assert.strictEqual(verdictOf([{ after: two([P('t')], [P('t')], 0), before: loadFail }]).failToPass, 1);
+});
+
+test('süre: süre dolunca çalıştırıcının açtığı alt süreçler de öldürülür', { skip: (!POSIX || !TOOLS) && 'POSIX ve git gerekir' }, async () => {
+  const { repo, pr } = makeRepo();
+  pr(1, 'o/fix', { 'src/lib.js': 'exports.value = () => 3;\n', 'src/v.test.js': "test('v', () => {});\n" });
+  const deps = fakeDeps();
+  const pidDir = tmp('mine-pids-');
+  // Sahte jest bir işçi süreç açar (Jest'in işçileri gibi) ve ikisi de takılı kalır.
+  fs.writeFileSync(path.join(deps, 'jest', 'bin', 'jest.js'), `
+const { spawn } = require('child_process'), fs = require('fs'), path = require('path');
+const w = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+fs.writeFileSync(path.join(${JSON.stringify(pidDir)}, String(w.pid)), '');
+setInterval(() => {}, 1000);
+`);
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  let pids = [];
+  try {
+    const results = await validate(repo, mine(repo), { deps, work: tmp('mine-work-'), repeats: 1, jobs: 1, timeoutMs: 1500 });
+    assert.strictEqual(results[0].verdict, 'timeout');
+    pids = fs.readdirSync(pidDir).map(Number);
+    assert.ok(pids.length >= 1);
+    await new Promise(r => setTimeout(r, 300));
+    assert.deepStrictEqual(pids.filter(alive), [], 'işçi süreçler kalmamalı');
+  } finally {
+    for (const pid of fs.readdirSync(pidDir).map(Number)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+  }
 });
