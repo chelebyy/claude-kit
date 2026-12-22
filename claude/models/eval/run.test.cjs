@@ -3292,7 +3292,10 @@ test('yakalama sınırını aşan aday çıktısı sayılan bir sonuçtur: stdou
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
     try {
       const r = withEnv({ FAKE_MODE: mode }, () => evaluate(claudeArgsFor, load('review-readonly'), outDir));
-      assert.strictEqual(r.exitStatus, 0, mode + ' ' + JSON.stringify(r).slice(0, 300));
+      // Windows'ta durdurma sinyali karşılanamaz (süreç koşulsuz sonlanır): taşan süreçte çıkış kodu olmaz, 0 ile çıkış
+      // durumu orada ölçülmez; geçmeme beklentisi her platformda aynıdır.
+      const stopped = process.platform === 'win32' && want === false;
+      assert.strictEqual(r.exitStatus, stopped ? null : 0, mode + ' ' + JSON.stringify(r).slice(0, 300));
       assert.deepStrictEqual(r.misses, [], mode);
       assert.strictEqual(r.pass, want, mode + ' ' + JSON.stringify(r).slice(0, 300));
     } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
