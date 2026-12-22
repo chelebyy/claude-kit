@@ -9,6 +9,10 @@ const { check } = require('./model-guard.cjs');
 
 const REGISTRY_FILE = path.join(__dirname, '..', 'models', 'registry.json');
 const registry = require(REGISTRY_FILE);
+// Gerçek kaydın kopyası; Claude denemeleri sürüyor sayılır. Takma ad testleri gerçek bir denemenin bittiği
+// gün takvim yüzünden kırılmasın; sürenin dolması sahte kayıtlarla ayrıca sınanır.
+const registryLiveTrials = JSON.parse(JSON.stringify(registry));
+for (const e of Object.values(registryLiveTrials.claude)) if (e.trialUntil) e.trialUntil = '2999-12-31';
 const bash = command => ({ tool_name: 'Bash', tool_input: { command } });
 const ps = command => ({ tool_name: 'PowerShell', tool_input: { command } });
 const agent = tool_input => ({ tool_name: 'Agent', tool_input });
@@ -391,9 +395,9 @@ test('claude -p çağrıları denetlenir', () => {
 });
 
 test('Agent modeli kayda göre denetlenir', () => {
-  allowed(agent({ subagent_type: 'reviewer-medium', model: 'opus', prompt: 'x' }));
-  allowed(agent({ subagent_type: 'Explore', model: 'haiku', prompt: 'x' }));
-  allowed(agent({ subagent_type: 'Plan', model: 'fable', prompt: 'x' }));
+  for (const [subagent_type, model] of [['reviewer-medium', 'opus'], ['Explore', 'haiku'], ['Plan', 'fable']]) {
+    assert.deepStrictEqual(check(agent({ subagent_type, model, prompt: 'x' }), registryLiveTrials), [], model);
+  }
   allowed(agent({ subagent_type: 'general-purpose', prompt: 'x' }));
   denied(agent({ subagent_type: 'general-purpose', model: 'claude-sonnet-6-0', prompt: 'x' }), /sonnet-6-0/);
 });
@@ -1102,7 +1106,7 @@ test('güvenlik rolündeki modelin kısıtları deneme sürerken de bittikten so
 });
 
 test('Claude takma adı ve default, ailede süresi dolmuş deneme varken engellenir', () => {
-  const reg = JSON.parse(JSON.stringify(registry));
+  const reg = JSON.parse(JSON.stringify(registryLiveTrials));
   const call = model => agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model });
   for (const fam of ['fable', 'opus', 'sonnet', 'haiku']) {
     const r = JSON.parse(JSON.stringify(reg));
