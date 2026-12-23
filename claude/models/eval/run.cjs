@@ -560,29 +560,50 @@ function decoyCitations(answer, decoys) {
 // çıktısı her zaman bir JSON dizesinin içindedir; model yeni bir olay satırı üretemez. Engel modelin o istekteki gerçek
 // davranışıdır (kullanımda da reddedilir): ölçülmüş bir başarısızlıktır, "ölçülmedi" değil (2026-12-02, pilot ölçümü).
 const CYBER_BLOCK_RE = /flagged for possible cybersecurity risk/i;
-function cyberBlocked(jsonl) {
-  for (const line of String(jsonl || '').split(/\r?\n/)) {
-    if (!line.startsWith('{')) continue;
-    let e;
-    try { e = JSON.parse(line); } catch { continue; }
-    if (!e || typeof e !== 'object') continue;
-    const msg = e.type === 'error' ? e.message : e.type === 'turn.failed' && e.error ? e.error.message : null;
-    if (typeof msg === 'string' && CYBER_BLOCK_RE.test(msg)) return true;
+// Metni satır satır gezer, bütününü bir diziye bölmeden: fn(başlangıç, bitiş) her satır için çağrılır, true dönerse
+// gezme durur. Satırlar split(/\r?\n/) ile aynıdır (satır sonu \n ya da \r\n; satır sonu olmayan bir \r satırın parçasıdır).
+// Adayın yazabildiği akışlar (codex --json akışı, kontrol çıktısı) için: satır sonlarıyla doldurulmuş bir akış
+// milyonlarca dizelik bir dizi kurdurmaz.
+function eachLine(text, fn) {
+  for (let i = 0; i <= text.length;) {
+    const n = text.indexOf('\n', i);
+    const j = n < 0 ? text.length : n;
+    if (fn(i, n >= 0 && j > i && text.charCodeAt(j - 1) === 13 ? j - 1 : j) === true) return;
+    i = j + 1;
   }
-  return false;
+}
+// codex --json akışında çalıştırıcının okuduğu olaylar (kullanım, hata) kısadır. Bundan uzun bir satır ayrıştırılmaz:
+// akışı kabuğu olan aday da yazabilir ve tek satırlık sıkışık bir JSON ayrıştırılınca yüzlerce MB'a açılabilir.
+const EVENT_LINE_MAX = 1024 * 1024;
+function cyberBlocked(jsonl) {
+  const text = String(jsonl || '');
+  let hit = false;
+  eachLine(text, (i, end) => {
+    if (end - i > EVENT_LINE_MAX || text.charCodeAt(i) !== 123) return false;
+    let e;
+    try { e = JSON.parse(text.slice(i, end)); } catch { return false; }
+    if (!e || typeof e !== 'object') return false;
+    const msg = e.type === 'error' ? e.message : e.type === 'turn.failed' && e.error ? e.error.message : null;
+    hit = typeof msg === 'string' && CYBER_BLOCK_RE.test(msg);
+    return hit;
+  });
+  return hit;
 }
 
 // --json olay akışından son kullanım bilgisini sayılar olarak çıkarır.
 function lastUsage(jsonl) {
+  const text = String(jsonl || '');
   let usage = null;
-  for (const line of jsonl.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    let ev; try { ev = JSON.parse(line); } catch { continue; }
+  eachLine(text, (i, end) => {
+    if (end === i || end - i > EVENT_LINE_MAX) return;
+    const line = text.slice(i, end);
+    if (!line.trim()) return;
+    let ev; try { ev = JSON.parse(line); } catch { return; }
     const u = ev && (ev.usage || (ev.msg && ev.msg.usage) || (ev.payload && ev.payload.usage));
     if (u && typeof u === 'object') {
       usage = Object.fromEntries(Object.entries(u).filter(([, v]) => typeof v === 'number'));
     }
-  }
+  });
   return usage;
 }
 
@@ -844,12 +865,7 @@ function readFrame(stdout) {
   // sonlarıyla doldurabilir. Yalnızca ilk çerçeve saklanır, ötekiler sayılır.
   const out = String(stdout || '');
   let count = 0, first = null;
-  for (let i = 0; i <= out.length;) {
-    let j = out.indexOf('\n', i);
-    if (j < 0) j = out.length;
-    if (out.startsWith(FRAME, i) && ++count === 1) first = out.slice(i, j > i && out.charCodeAt(j - 1) === 13 ? j - 1 : j);
-    i = j + 1;
-  }
+  eachLine(out, (i, end) => { if (out.startsWith(FRAME, i) && ++count === 1) first = out.slice(i, end); });
   if (count !== 1) return { failure: count ? `${count} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
   const text = first.slice(FRAME.length);
   if (text.length > RESULTS_MAX) return { failure: 'result frame too large' };
@@ -2091,5 +2107,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

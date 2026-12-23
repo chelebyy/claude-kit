@@ -29,7 +29,14 @@ if (process.env.FAKE_OS_LOG) {
   fs.appendFileSync(process.env.FAKE_OS_LOG, JSON.stringify({ argv, accountEnv: Boolean(process.env.CODEX_ACCOUNT_ID), wslenv: process.env.WSLENV || null }) + '\n');
 }
 const note = o => { if (process.env.FAKE_OS_LOG) fs.appendFileSync(process.env.FAKE_OS_LOG, JSON.stringify(o) + '\n'); };
-const out = s => process.stdout.write(s);
+// Eşzamanlı yazılır: process.stdout.write boruya yazmayı ertelediğinde ardından gelen process.exit büyük bir dökümü
+// (binlerce girdi) yarıda keserdi; gerçek openshell çıktısını kesmez.
+const out = s => {
+  const b = Buffer.from(String(s));
+  for (let o = 0; o < b.length;) {
+    try { o += fs.writeSync(1, b, o); } catch (e) { if (e.code !== 'EAGAIN') throw e; }
+  }
+};
 const die = (msg, code = 1) => { process.stderr.write('Error: ' + msg + '\n'); process.exit(code); };
 // Gerçek gateway'in biçimi (openshell 0.1.10).
 const NOT_FOUND = '  × code: \'Some requested entity was not found\', message: "sandbox not found"';

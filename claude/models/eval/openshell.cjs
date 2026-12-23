@@ -141,9 +141,11 @@ const layerProbe = readOnly => 'const fs=require("fs");const D=e=>e&&["EACCES","
 const WORK_MAX_ENTRIES = 20000;
 const WORK_MAX_BYTES = 256 * 1024 * 1024;
 const ANSWER_MAX = 8 * 1024 * 1024;
-// Adayın elindeki çıktılar için yakalama sınırları (bayt; spawnSync sınırda süreci öldürür, ENOBUFS). Döküm: en çok
-// WORK_MAX_ENTRIES girdi beklenir, daha büyük bir döküm zaten sınırı aşmıştır. Kontrol: run.cjs CAPTURE_MAX.check ile aynı.
-const LISTING_CAPTURE_MAX = 32 * 1024 * 1024;
+// Adayın elindeki çıktılar için yakalama sınırları (bayt; spawnSync sınırda süreci öldürür, ENOBUFS). Döküm: girdi
+// sınırı (WORK_MAX_ENTRIES) içindeki her ağaç sığmalı, yani sınır yalnızca bellek sınırıdır: 20 000 girdi, en uzun
+// yolla (PATH_MAX 4096) ve kayıt başına 128 baytlık payla (tür, sayılar ya da özet, kök) 85 MB'ın altındadır.
+// Kontrol: run.cjs CAPTURE_MAX.check ile aynı.
+const LISTING_CAPTURE_MAX = 96 * 1024 * 1024;
 const CHECK_CAPTURE_MAX = 64 * 1024 * 1024;
 // Model çalışmasından sonra tek tek indirilen (fixture'dakinden farklı) dosya sayısının sınırı.
 const DOWNLOAD_MAX_FILES = 2000;
@@ -213,7 +215,7 @@ function realSpawn(distro) {
 // Aynı kod hem sandbox'ta (aday ya da kontrol sandbox'ı) hem WSL'de (indirilen kopya) çalışır; türler ve bağlantı
 // sayısı Linux tarafında okunur (\\wsl$ üzerinden Windows'un gördüğü türe güvenilmez).
 function manifest(run, root, limits = false) {
-  // Sınır istendiğinde (adayın klasörü) dökümün kendisi de sınırlı yakalanır.
+  // Sınır istendiğinde (adayın ya da kontrol sürecinin yazabildiği klasör) dökümün kendisi de sınırlı yakalanır.
   const cap = limits ? { maxBuffer: LISTING_CAPTURE_MAX } : undefined;
   const l = run([BIN.find, root, '-mindepth', '1', '-printf', '%y\\t%n\\t%s\\t%P\\0'], cap);
   if (limits && l.error && l.error.code === 'ENOBUFS') return { tooLarge: 'listing larger than ' + LISTING_CAPTURE_MAX + ' bytes' };
@@ -240,11 +242,19 @@ function manifest(run, root, limits = false) {
   if (h.error || h.status !== 0) return { error: 'hashing failed (' + (h.error ? h.error.code || h.error.message : 'exit ' + h.status) + ')' };
   const prefix = root.endsWith('/') ? root : root + '/';
   const sums = new Map();
-  for (const rec of String(h.stdout).split('\0')) {
+  // Döküm gibi kayıt kayıt okunur: iki komut arasında ağaç büyürse (geride kalan bir süreç) özet çıktısı da girdi
+  // sınırını geçemez.
+  const hs = String(h.stdout);
+  for (let i = 0; i < hs.length;) {
+    let j = hs.indexOf('\0', i);
+    if (j < 0) j = hs.length;
+    const rec = hs.slice(i, j);
+    i = j + 1;
     if (!rec) continue;
     const m = /^([0-9a-f]{64}) {2}([\s\S]+)$/.exec(rec);
     if (!m || !m[2].startsWith(prefix)) return { error: 'unexpected hash output' };
     sums.set(m[2].slice(prefix.length), m[1]);
+    if (limits && sums.size > WORK_MAX_ENTRIES) return { tooLarge: 'more than ' + WORK_MAX_ENTRIES + ' hashed files' };
   }
   // after: run.cjs snapshot() biçimi (göreli yol -> SHA-256 ya da non-regular-entry); klasörler ayrı.
   const after = new Map();
@@ -746,8 +756,10 @@ class OpenShellSession {
   fetchResults(box, t, ld, want) {
     if (typeof want !== 'string' || !/^results(-step\d+)?\.json$/.test(want)) return;
     const hid = t.sb + '/' + this.hiddenDir;
-    const m = manifest(this.inBox(box), hid);
-    if (m.error) return;
+    // Klasöre kontrol sırasında çalışan aday kodu yazabilir: döküm sınırlarla alınır (girdi sayısı, boyut, yakalama).
+    // Sınırı aşan klasörden sonuç alınmaz ("sonuç yok" başarısızlığı).
+    const m = manifest(this.inBox(box), hid, true);
+    if (m.error || m.tooLarge) return;
     const e = m.entries.get(want);
     const names = e && e.type === 'f' ? [want] : [];
     const bufs = this.transfer(box, names.map(n => ({ rel: hid.slice(SB_ROOT.length + 1) + '/' + n, max: this.resultsMax, want: m.sums.get(n) })), box.dir + '/res/' + t.name);

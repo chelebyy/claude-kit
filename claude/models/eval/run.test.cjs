@@ -3218,6 +3218,21 @@ test('OpenShell klasör dökümü girdi sınırını okurken dener: sınır aş�
   const got = osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? ok : '' }), '/sandbox/work', true);
   assert.ok(!got.error && !got.tooLarge, JSON.stringify(got).slice(0, 200));
   assert.strictEqual(got.entries.size, osb.WORK_MAX_ENTRIES);
+  // Özet çıktısı da kayıt kayıt okunur: iki komut arasında büyüyen ağaç (döküm küçük, özet çıktısı sınırın üstünde)
+  // sınırda durur, sonraki bozuk kayda gelinmez. Sınır istenmediğinde sonuna kadar okunur; küçük çıktı eskisi gibidir.
+  const sum = i => 'a'.repeat(64) + '  /sandbox/work/f' + i + '\0';
+  const grown = Array.from({ length: osb.WORK_MAX_ENTRIES + 1 }, (_, i) => sum(i)).join('') + 'bozuk kayıt\0';
+  const small = argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) : grown });
+  assert.deepStrictEqual(osb.manifest(small, '/sandbox/work', true), { tooLarge: `more than ${osb.WORK_MAX_ENTRIES} hashed files` });
+  assert.deepStrictEqual(osb.manifest(small, '/sandbox/work', false), { error: 'unexpected hash output' });
+  // Tam sınırdaki özet çıktısı kabul edilir.
+  const edge = osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) : Array.from({ length: osb.WORK_MAX_ENTRIES }, (_, i) => sum(i)).join('') }), '/sandbox/work', true);
+  assert.ok(!edge.error && !edge.tooLarge && edge.sums.size === osb.WORK_MAX_ENTRIES, JSON.stringify(edge).slice(0, 200));
+  const two = osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) + rec(1) + 'd\t2\t0\tsub\0' : '\0' + sum(0) + sum(1) }), '/sandbox/work', true);
+  assert.deepStrictEqual([...two.sums], [['f0', 'a'.repeat(64)], ['f1', 'a'.repeat(64)]]);
+  assert.deepStrictEqual([...two.after], [['f0', 'a'.repeat(64)], ['f1', 'a'.repeat(64)]]);
+  assert.deepStrictEqual([...two.dirs], ['sub']);
+  assert.deepStrictEqual(osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) : 'a'.repeat(64) + '  /elsewhere/f0\0' }), '/sandbox/work', true), { error: 'unexpected hash output' });
 });
 
 // Sahte gateway'i çağırırken verilen seçenekleri kaydeden oturum (yakalama sınırları).
@@ -3236,7 +3251,8 @@ test('adayın elindeki çıktılar sınırlı yakalanır: aday ve kontrol süre�
   const capOf = (seen, pred) => seen.filter(c => pred(c.argv)).map(c => c.maxBuffer);
   const isExec = a => a[0] === 'openshell' && a[1] === 'sandbox' && a[2] === 'exec';
   const listing = a => isExec(a) && a.includes(osb.BIN.find);
-  // Claude adayı: başlatma 32 MB; kontrol süreci 64 MB; adayın klasörünün dökümü 32 MB.
+  // Claude adayı: başlatma 32 MB; kontrol süreci 64 MB; adayın klasörünün dökümü 96 MB (girdi sınırındaki her ağaç sığar).
+  assert.ok(osb.LISTING_CAPTURE_MAX >= osb.WORK_MAX_ENTRIES * (4096 + 128) && osb.LISTING_CAPTURE_MAX <= 128 * MB, String(osb.LISTING_CAPTURE_MAX));
   const seenC = [];
   const c = runOsClaude('claude-fix', 'fix-pagination', {}, { spawn: recordingSpawn(seenC) });
   assert.strictEqual(c.r.pass, true, JSON.stringify(c.r));
@@ -3323,11 +3339,15 @@ test('kontrol çıktısındaki çerçeve: satır satır tarama önceki uygulamay
   const old = stdout => {
     const frames = String(stdout || '').split(/\r?\n/).filter(l => l.startsWith(F));
     if (frames.length !== 1) return { failure: frames.length ? `${frames.length} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
+    if (frames[0].length - F.length > runModule.RESULTS_MAX) return { failure: 'result frame too large' };
     try { return { data: JSON.parse(frames[0].slice(F.length)) }; } catch { return { failure: 'result frame is not valid JSON' }; }
   };
-  const cases = ['', 'x', F + '[1]', F + '[1]\n', 'a\n' + F + '{"a":1}\r\nb\r\n', '\n\n' + F + '2\n\n', ' ' + F + '[1]\n', 'a' + F + '[1]\n', F + '[1]\n' + F + '[2]\n' + F + '[3]',
+  const edge0 = '"' + 'x'.repeat(runModule.RESULTS_MAX - 2) + '"';
+  const cases = [F + edge0 + '\r', F + edge0 + '\r\r\n', F + '1\r', '\r', F + '1\r' + F + '2\n', '', 'x', F + '[1]', F + '[1]\n', 'a\n' + F + '{"a":1}\r\nb\r\n', '\n\n' + F + '2\n\n', ' ' + F + '[1]\n', 'a' + F + '[1]\n', F + '[1]\n' + F + '[2]\n' + F + '[3]',
     F + '\n', F + 'not json\n', '\r\n' + F + '"s"\r', undefined, null];
-  for (const c of cases) assert.deepStrictEqual(runModule.readFrame(c), old(c), JSON.stringify(c));
+  for (const c of cases) assert.deepStrictEqual(runModule.readFrame(c), old(c), String(JSON.stringify(c)).slice(0, 80));
+  // Sınırdaki çerçeveden sonra satır sonu olmayan tek bir \r çerçeveye sayılır (önceki uygulamadaki gibi): bir karakter fazladır.
+  assert.deepStrictEqual(runModule.readFrame(F + edge0 + '\r'), { failure: 'result frame too large' });
   // Sınırdaki çerçeve CRLF ile bitse de kabul edilir (satır sonu çerçeveye sayılmaz); bir karakter fazlası reddedilir.
   const edge = '"' + 'x'.repeat(runModule.RESULTS_MAX - 2) + '"';
   assert.strictEqual(runModule.readFrame(F + edge + '\r\n').data.length, runModule.RESULTS_MAX - 2);
@@ -3396,3 +3416,77 @@ test('Claude adayı: sonucun bildirdiği model kimlikleri kaydedilir (adayın be
     assert.ok(!('modelsReported' in runModule.summaryOf({ a, stamp: '2026-01-01', taskVersions: {}, results: [plain], tasks: [load('review-readonly')], environment: null })));
   } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
 });
+
+test('satır gezme split(/\\r?\\n/) ile aynı satırları verir ve erken durabilir (tek başına \\r satırın parçasıdır)', () => {
+  const lines = t => { const out = []; runModule.eachLine(t, (i, j) => { out.push(t.slice(i, j)); }); return out; };
+  const cases = ['', 'a', '\n', '\r', '\r\n', 'a\r', 'a\r\n', 'a\nb', 'a\r\nb\r', '\n\n', '\r\r\n', 'a\n\r\nb\n', '\r\n\r\n\r', 'x\ry\n', '\n\r'];
+  for (const c of cases) assert.deepStrictEqual(lines(c), c.split(/\r?\n/), JSON.stringify(c));
+  // Rastgele girdiler (sabit tohum).
+  let seed = 12345;
+  const rnd = n => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  for (let k = 0; k < 20000; k++) {
+    let t = '';
+    for (let n = rnd(12); n > 0; n--) t += ['\n', '\r', '\r\n', 'a', 'b{', ''][rnd(6)];
+    assert.deepStrictEqual(lines(t), t.split(/\r?\n/), JSON.stringify(t));
+  }
+  const seen = [];
+  runModule.eachLine('a\nb\nc', (i, j) => { seen.push(i + ':' + j); return i === 2; });
+  assert.deepStrictEqual(seen, ['0:1', '2:3']);
+});
+
+test('codex olay akışı sınırlı ayrıştırılır: uzun satır okunmaz, satır sonu seli diziye bölünmez; kısa olaylar eskisi gibi okunur', () => {
+  const { cyberBlocked, lastUsage, EVENT_LINE_MAX } = runModule;
+  assert.strictEqual(EVENT_LINE_MAX, 1024 * 1024);
+  const block = pad => JSON.stringify({ type: 'error', message: 'This request was flagged for possible cybersecurity risk.', pad });
+  const usage = (n, pad) => JSON.stringify({ type: 'turn.completed', usage: { input_tokens: n, output_tokens: 2, note: 'x' }, pad });
+  // Önceki davranış kısa olaylarda aynen sürer.
+  assert.strictEqual(cyberBlocked('x\r\n' + block('') + '\r\n'), true);
+  assert.strictEqual(cyberBlocked(JSON.stringify({ type: 'turn.failed', error: { message: 'flagged for possible cybersecurity risk' } })), true);
+  assert.strictEqual(cyberBlocked(JSON.stringify({ type: 'item.completed', item: { text: 'flagged for possible cybersecurity risk' } }) + '\n'), false);
+  assert.strictEqual(cyberBlocked(' ' + block('')), false, 'satır { ile başlamalı (eskisi gibi)');
+  assert.strictEqual(cyberBlocked(''), false);
+  assert.strictEqual(cyberBlocked(undefined), false);
+  assert.deepStrictEqual(lastUsage('junk\n' + usage(1, '') + '\r\n\n' + usage(7, '') + '\nnot json'), { input_tokens: 7, output_tokens: 2 });
+  assert.deepStrictEqual(lastUsage(JSON.stringify({ msg: { usage: { a: 1 } } }) + '\n' + JSON.stringify({ payload: { usage: { b: 2 } } })), { b: 2 });
+  assert.strictEqual(lastUsage(''), null);
+  // Sınır: tam sınırdaki satır okunur, bir karakter uzunu okunmaz.
+  const at = n => block('p'.repeat(n - block('').length));
+  assert.strictEqual(at(EVENT_LINE_MAX).length, EVENT_LINE_MAX);
+  assert.strictEqual(cyberBlocked(at(EVENT_LINE_MAX)), true);
+  assert.strictEqual(cyberBlocked(at(EVENT_LINE_MAX + 1) + '\n'), false);
+  const big = usage(99, 'p'.repeat(EVENT_LINE_MAX));
+  assert.deepStrictEqual(lastUsage(usage(5, '') + '\n' + big + '\n'), { input_tokens: 5, output_tokens: 2 });
+  // Uzun satır atlanır ama akışın geri kalanı okunur.
+  assert.strictEqual(cyberBlocked(at(EVENT_LINE_MAX + 1) + '\n' + block('')), true);
+  // Tek satırlık sıkışık JSON (milyonlarca değer) ayrıştırılmaz; satır sonu seli ve çok sayıda kısa olay hızlı biter.
+  const dense = '{"type":"error","message":"flagged for possible cybersecurity risk","a":[' + '[],'.repeat(8 * 1024 * 1024) + '0]}';
+  const flood = '\n'.repeat(32 * 1024 * 1024);
+  const t0 = Date.now();
+  assert.strictEqual(cyberBlocked(dense), false);
+  assert.strictEqual(lastUsage(dense), null);
+  assert.strictEqual(cyberBlocked(flood + block('')), true);
+  assert.deepStrictEqual(lastUsage(flood + usage(3, '') + flood), { input_tokens: 3, output_tokens: 2 });
+  assert.ok(Date.now() - t0 < 20000, 'sınırlı ayrıştırma saniyeler içinde bitmeli: ' + (Date.now() - t0) + ' ms');
+});
+
+test('OpenShell: kontrol sürecinin sonuç klasörü sınırlarla dökülür; klasörü dolduran kontrol kodu sonuç bırakmamış sayılır', () => {
+  // Adım kodu sonucunu yazar ve aynı klasöre girdi sınırından (20 000) fazla dosya bırakır.
+  const many = stepTask("const fs = require('fs'), path = require('path');\nfor (let i = 0; i < 20001; i++) fs.writeFileSync(path.join(__dirname, 'f' + i), '');\nfs.writeFileSync(path.join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 30000);
+  const ok = stepTask("require('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 5000);
+  try {
+    const seen = [];
+    const a = runOs('fix', ok, {}, { spawn: recordingSpawn(seen) });
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    // Sonuç klasörünün iki döküm komutu da yakalama sınırıyla çalışır.
+    const hid = seen.filter(c => c.argv[0] === 'openshell' && c.argv[2] === 'exec' && c.argv.includes(osb.BIN.find) && c.argv.some(x => /^\/sandbox\/c[0-9a-f]{16}\/__hidden__$/.test(String(x))));
+    assert.ok(hid.length >= 4 && hid.every(c => c.maxBuffer === osb.LISTING_CAPTURE_MAX), JSON.stringify(hid.map(c => c.maxBuffer)));
+    const b = runOs('fix', many);
+    assert.strictEqual(b.r.checkPassed, false, JSON.stringify(b.r));
+    assert.strictEqual(b.r.pass, false);
+    assert.ok(!b.r.checkTimedOut, JSON.stringify(b.r));
+  } finally {
+    fs.rmSync(ok.base, { recursive: true, force: true });
+    fs.rmSync(many.base, { recursive: true, force: true });
+  }
+});
+
