@@ -3476,6 +3476,11 @@ test('OpenShell: kontrol sürecinin sonuç klasörü sınırlarla dökülür; kl
   const leave = n => stepTask("const fs = require('fs'), path = require('path');\nfor (let i = 0; i < " + n + "; i++) fs.writeFileSync(path.join(__dirname, 'f' + i), '');\nfs.writeFileSync(path.join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 30000);
   const many = leave(osb.WORK_MAX_ENTRIES);
   const edge = leave(osb.WORK_MAX_ENTRIES - 1);
+  // Bayt sınırı: adım, sonucunun (6 bayt) yanına seyrek bir dosya bırakır. Yüklenen gizli dosyaların boyutu sayılmaz:
+  // 256 MB - 6 baytlık dosya tam sınırdadır, bir bayt büyüğü sınırı aşar.
+  const sized = n => stepTask("const fs = require('fs'), path = require('path');\nfs.writeFileSync(path.join(__dirname, 'results-step0.json'), JSON.stringify('done'));\nfs.writeFileSync(path.join(__dirname, 'big.bin'), '');\nfs.truncateSync(path.join(__dirname, 'big.bin'), " + n + ");\n", 30000);
+  const bigEdge = sized(osb.WORK_MAX_BYTES - 6);
+  const bigOver = sized(osb.WORK_MAX_BYTES - 5);
   const ok = stepTask("require('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 5000);
   try {
     const seen = [];
@@ -3490,44 +3495,59 @@ test('OpenShell: kontrol sürecinin sonuç klasörü sınırlarla dökülür; kl
     assert.strictEqual(b.r.checkPassed, false, JSON.stringify(b.r));
     assert.strictEqual(b.r.pass, false);
     assert.ok(!b.r.checkTimedOut, JSON.stringify(b.r));
+    const be = runOs('fix', bigEdge);
+    assert.strictEqual(be.r.checkPassed, true, 'bayt sınırındaki klasör (yüklenen gizli dosyalar sayılmadan 256 MB) kabul edilir: ' + JSON.stringify(be.r));
+    const bo = runOs('fix', bigOver);
+    assert.strictEqual(bo.r.checkPassed, false, JSON.stringify(bo.r));
+    assert.ok(!bo.r.checkTimedOut && (bo.r.verifyFailures || []).some(f => /no results-step0\.json/.test(f)), JSON.stringify(bo.r));
   } finally {
     fs.rmSync(ok.base, { recursive: true, force: true });
     fs.rmSync(many.base, { recursive: true, force: true });
     fs.rmSync(edge.base, { recursive: true, force: true });
+    fs.rmSync(bigEdge.base, { recursive: true, force: true });
+    fs.rmSync(bigOver.base, { recursive: true, force: true });
   }
 });
 
-test('OpenShell klasör dökümü: sonuç klasörünün sınırları yüklenen gizli dosyaları saymaz, bayt sınırı yoktur; aynı ada çözülen kayıtlar hatadır', () => {
+test('OpenShell klasör dökümü: sonuç klasörünün sınırları yüklenen gizli dosyaları (sayı ve boyut) saymaz; aynı ada çözülen kayıtlar hatadır', () => {
   const MB = 1024 * 1024;
   // Sınırlar: yüklenen gizli girdi sayısı kadar genişler; yakalama sınırı 256 MB'ı geçmez.
-  assert.deepStrictEqual(osb.resultLimits(0), { entries: osb.WORK_MAX_ENTRIES, capture: osb.LISTING_CAPTURE_MAX });
-  assert.deepStrictEqual(osb.resultLimits(3), { entries: osb.WORK_MAX_ENTRIES + 3, capture: osb.LISTING_CAPTURE_MAX + 3 * osb.LISTING_RECORD_MAX });
-  assert.deepStrictEqual(osb.resultLimits(1000000), { entries: osb.WORK_MAX_ENTRIES + 1000000, capture: 256 * MB });
+  assert.deepStrictEqual(osb.resultLimits(0), { entries: osb.WORK_MAX_ENTRIES, bytes: osb.WORK_MAX_BYTES, capture: osb.LISTING_CAPTURE_MAX });
+  assert.deepStrictEqual(osb.resultLimits(3, 700), { entries: osb.WORK_MAX_ENTRIES + 3, bytes: osb.WORK_MAX_BYTES + 700, capture: osb.LISTING_CAPTURE_MAX + 3 * osb.LISTING_RECORD_MAX });
+  assert.deepStrictEqual(osb.resultLimits(1000000, 5), { entries: osb.WORK_MAX_ENTRIES + 1000000, bytes: osb.WORK_MAX_BYTES + 5, capture: 256 * MB });
   assert.strictEqual(osb.LISTING_RECORD_MAX, 4096 + 128);
   // Yüklenen ağacın gizli klasör altındaki girdileri: dosyalar ve klasörler, klasörün kendisi ve benzer adlı komşular hariç.
-  const tree = { dirs: new Set(['__hidden__/a/b', 'x', '__hidden__']), files: new Map([['__hidden__/c.js', 1], ['__hidden__/a/d', 1], ['p.js', 1], ['__hidden__x/y', 1]]) };
+  const B = n => Buffer.alloc(n);
+  const tree = { dirs: new Set(['__hidden__/a/b', 'x', '__hidden__']), files: new Map([['__hidden__/c.js', B(3)], ['__hidden__/a/d', B(40)], ['p.js', B(500)], ['__hidden__x/y', B(6000)]]) };
   assert.strictEqual(osb.entriesUnder(tree, '__hidden__'), 4);
-  assert.strictEqual(osb.entriesUnder({ dirs: new Set(), files: new Map([['p.js', 1]]) }, '__hidden__'), 0);
-  // Nesne biçimindeki sınır: girdi sınırı verilen sayıdır, yakalama sınırı komutlara geçer, bayt sınırı yoktur.
+  assert.strictEqual(osb.bytesUnder(tree, '__hidden__'), 43);
+  assert.strictEqual(osb.entriesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]) }, '__hidden__'), 0);
+  assert.strictEqual(osb.bytesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]) }, '__hidden__'), 0);
+  // Nesne biçimindeki sınır: girdi ve bayt sınırı verilen sayılardır, yakalama sınırı komutlara geçer. Görevin yüklenen
+  // 256 MB'lık gizli verisi ve yanındaki sonuç dosyası, o veri sayılmadığı için kabul edilir.
   const big = `f\t1\t${osb.WORK_MAX_BYTES}\tdata.bin\0f\t1\t5\tresults.json\0`;
   const sums = 'a'.repeat(64) + '  /sandbox/c/__hidden__/data.bin\0' + 'b'.repeat(64) + '  /sandbox/c/__hidden__/results.json\0';
   const seen = [];
   const run = (argv, opts) => { seen.push(opts); return { status: 0, stdout: argv.includes('-printf') ? big : sums }; };
-  const got = osb.manifest(run, '/sandbox/c/__hidden__', { entries: 2, capture: 12345 });
+  const got = osb.manifest(run, '/sandbox/c/__hidden__', { entries: 2, bytes: osb.WORK_MAX_BYTES + 5, capture: 12345 });
   assert.ok(!got.error && !got.tooLarge && got.entries.size === 2 && got.sums.get('results.json') === 'b'.repeat(64), JSON.stringify(got).slice(0, 200));
   assert.deepStrictEqual(seen, [{ maxBuffer: 12345 }, { maxBuffer: 12345 }]);
   // Aynı döküm adayın klasörünün sınırlarıyla (true) bayt sınırını aşar; girdi sınırı bir eksikken de reddedilir.
   assert.deepStrictEqual(osb.manifest(run, '/sandbox/c/__hidden__', true), { tooLarge: `2 entries, ${osb.WORK_MAX_BYTES + 5} bytes` });
-  assert.deepStrictEqual(osb.manifest(run, '/sandbox/c/__hidden__', { entries: 1, capture: 12345 }), { tooLarge: 'more than 1 entries' });
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/c/__hidden__', { entries: 1, bytes: Infinity, capture: 12345 }), { tooLarge: 'more than 1 entries' });
+  // Bayt sınırı bir bayt aşılınca özet komutu hiç çalışmaz (aday kodunun yazdığı veri okunmaz).
+  seen.length = 0;
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/c/__hidden__', { entries: 2, bytes: osb.WORK_MAX_BYTES + 4, capture: 12345 }), { tooLarge: `2 entries, ${osb.WORK_MAX_BYTES + 5} bytes` });
+  assert.strictEqual(seen.length, 1);
   const enobufs = () => ({ status: null, stdout: '', error: Object.assign(new Error('x'), { code: 'ENOBUFS' }) });
-  assert.deepStrictEqual(osb.manifest(enobufs, '/sandbox/c/__hidden__', { entries: 2, capture: 12345 }), { tooLarge: 'listing larger than 12345 bytes' });
+  assert.deepStrictEqual(osb.manifest(enobufs, '/sandbox/c/__hidden__', { entries: 2, bytes: 9, capture: 12345 }), { tooLarge: 'listing larger than 12345 bytes' });
   // Özet çıktısında da aynı girdi sınırı.
   const three = sums + 'c'.repeat(64) + '  /sandbox/c/__hidden__/late\0';
-  assert.deepStrictEqual(osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? big : three }), '/sandbox/c/__hidden__', { entries: 2, capture: 12345 }), { tooLarge: 'more than 2 hashed files' });
+  assert.deepStrictEqual(osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? big : three }), '/sandbox/c/__hidden__', { entries: 2, bytes: Infinity, capture: 12345 }), { tooLarge: 'more than 2 hashed files' });
   // Aynı ada çözülen kayıtlar: girdi sınırının üstünde sayıda kayıt tek bir ada düşse de döküm kabul edilmez
   // (sınırla da sınırsız da), özet çıktısında da.
   const same = Array.from({ length: osb.WORK_MAX_ENTRIES + 1 }, () => 'f\t1\t0\t\ufffd\ufffd\ufffd\0').join('');
-  for (const limits of [true, false, { entries: 5, capture: 12345 }]) {
+  for (const limits of [true, false, { entries: 5, bytes: 9, capture: 12345 }]) {
     assert.deepStrictEqual(osb.manifest(() => ({ status: 0, stdout: same }), '/sandbox/c/__hidden__', limits), { error: 'two entries with the same decoded name' }, JSON.stringify(limits));
     assert.deepStrictEqual(osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? 'f\t1\t0\tx\0' : ('a'.repeat(64) + '  /sandbox/c/__hidden__/x\0').repeat(2) }), '/sandbox/c/__hidden__', limits),
       { error: 'two hashed files with the same decoded name' }, JSON.stringify(limits));
