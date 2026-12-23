@@ -145,7 +145,23 @@ const ANSWER_MAX = 8 * 1024 * 1024;
 // sınırı (WORK_MAX_ENTRIES) içindeki her ağaç sığmalı, yani sınır yalnızca bellek sınırıdır: 20 000 girdi, en uzun
 // yolla (PATH_MAX 4096) ve kayıt başına 128 baytlık payla (tür, sayılar ya da özet, kök) 85 MB'ın altındadır.
 // Kontrol: run.cjs CAPTURE_MAX.check ile aynı.
+const LISTING_RECORD_MAX = 4096 + 128;
 const LISTING_CAPTURE_MAX = 96 * 1024 * 1024;
+// Kontrol sürecinin sonuç klasörünün dökümü: görevin oraya yüklenen gizli dosyaları güvenilirdir ve sınıra sayılmaz
+// (girdi sınırı ve yakalama sınırı onların sayısı kadar genişler); yakalama sınırı çalıştırıcının kendi adımlarının
+// varsayılanını (256 MB) geçmez.
+const RESULT_LISTING_CAPTURE_CEILING = 256 * 1024 * 1024;
+const resultLimits = staged => ({ entries: WORK_MAX_ENTRIES + staged,
+  capture: Math.min(RESULT_LISTING_CAPTURE_CEILING, LISTING_CAPTURE_MAX + staged * LISTING_RECORD_MAX) });
+// tree'nin dir altındaki girdi sayısı (dosyalar ve klasörler; dir'in kendisi hariç), dökümün sayacağı gibi.
+function entriesUnder(tree, dir) {
+  const seen = new Set();
+  const pre = dir + '/';
+  const add = p => { for (; p.startsWith(pre) && !seen.has(p); p = p.slice(0, p.lastIndexOf('/'))) seen.add(p); };
+  for (const d of tree.dirs) add(d);
+  for (const rel of tree.files.keys()) add(rel);
+  return seen.size;
+}
 const CHECK_CAPTURE_MAX = 64 * 1024 * 1024;
 // Model çalışmasından sonra tek tek indirilen (fixture'dakinden farklı) dosya sayısının sınırı.
 const DOWNLOAD_MAX_FILES = 2000;
@@ -214,11 +230,17 @@ function realSpawn(distro) {
 // find + sha256sum çıktısından klasör dökümü: göreli yol -> { type, nlink, size } ve normal dosyaların özeti.
 // Aynı kod hem sandbox'ta (aday ya da kontrol sandbox'ı) hem WSL'de (indirilen kopya) çalışır; türler ve bağlantı
 // sayısı Linux tarafında okunur (\\wsl$ üzerinden Windows'un gördüğü türe güvenilmez).
+// limits: false (çalıştırıcının kendi ağaçları: sınır yok), true (adayın klasörü: WORK_MAX_ENTRIES girdi,
+// WORK_MAX_BYTES, LISTING_CAPTURE_MAX) ya da { entries, capture } (kontrol sürecinin sonuç klasörü: resultLimits;
+// bayt sınırı yok, çünkü oradan yalnızca kendi sınırı olan tek sonuç dosyası indirilir).
+// Aynı ada çözülen iki kayıt (geçersiz UTF-8 baytları çözülünce aynı dizeye düşer) hatadır: girdi sınırı Map'in
+// boyutuyla sayılır ve üst üste yazılan adlar sayılmadan geçerdi.
 function manifest(run, root, limits = false) {
+  const lim = limits === true ? { entries: WORK_MAX_ENTRIES, bytes: WORK_MAX_BYTES, capture: LISTING_CAPTURE_MAX } : limits || null;
   // Sınır istendiğinde (adayın ya da kontrol sürecinin yazabildiği klasör) dökümün kendisi de sınırlı yakalanır.
-  const cap = limits ? { maxBuffer: LISTING_CAPTURE_MAX } : undefined;
+  const cap = lim ? { maxBuffer: lim.capture } : undefined;
   const l = run([BIN.find, root, '-mindepth', '1', '-printf', '%y\\t%n\\t%s\\t%P\\0'], cap);
-  if (limits && l.error && l.error.code === 'ENOBUFS') return { tooLarge: 'listing larger than ' + LISTING_CAPTURE_MAX + ' bytes' };
+  if (lim && l.error && l.error.code === 'ENOBUFS') return { tooLarge: 'listing larger than ' + lim.capture + ' bytes' };
   if (l.error || l.status !== 0) return { error: 'listing failed (' + (l.error ? l.error.code || l.error.message : 'exit ' + l.status) + ')' };
   const entries = new Map();
   let bytes = 0;
@@ -233,11 +255,12 @@ function manifest(run, root, limits = false) {
     if (!rec) continue;
     const m = /^([a-zA-Z])\t(\d+)\t(\d+)\t([\s\S]+)$/.exec(rec);
     if (!m) return { error: 'unexpected listing output' };
+    if (entries.has(m[4])) return { error: 'two entries with the same decoded name' };
     entries.set(m[4], { type: m[1], nlink: Number(m[2]), size: Number(m[3]) });
     if (m[1] === 'f') bytes += Number(m[3]);
-    if (limits && entries.size > WORK_MAX_ENTRIES) return { tooLarge: 'more than ' + WORK_MAX_ENTRIES + ' entries' };
+    if (lim && entries.size > lim.entries) return { tooLarge: 'more than ' + lim.entries + ' entries' };
   }
-  if (limits && (entries.size > WORK_MAX_ENTRIES || bytes > WORK_MAX_BYTES)) return { tooLarge: entries.size + ' entries, ' + bytes + ' bytes' };
+  if (lim && lim.bytes !== undefined && bytes > lim.bytes) return { tooLarge: entries.size + ' entries, ' + bytes + ' bytes' };
   const h = run([BIN.find, root, '-mindepth', '1', '-type', 'f', '-exec', BIN.sha256sum, '-z', '--', '{}', '+'], cap);
   if (h.error || h.status !== 0) return { error: 'hashing failed (' + (h.error ? h.error.code || h.error.message : 'exit ' + h.status) + ')' };
   const prefix = root.endsWith('/') ? root : root + '/';
@@ -253,8 +276,10 @@ function manifest(run, root, limits = false) {
     if (!rec) continue;
     const m = /^([0-9a-f]{64}) {2}([\s\S]+)$/.exec(rec);
     if (!m || !m[2].startsWith(prefix)) return { error: 'unexpected hash output' };
-    sums.set(m[2].slice(prefix.length), m[1]);
-    if (limits && sums.size > WORK_MAX_ENTRIES) return { tooLarge: 'more than ' + WORK_MAX_ENTRIES + ' hashed files' };
+    const rel = m[2].slice(prefix.length);
+    if (sums.has(rel)) return { error: 'two hashed files with the same decoded name' };
+    sums.set(rel, m[1]);
+    if (lim && sums.size > lim.entries) return { tooLarge: 'more than ' + lim.entries + ' hashed files' };
   }
   // after: run.cjs snapshot() biçimi (göreli yol -> SHA-256 ya da non-regular-entry); klasörler ayrı.
   const after = new Map();
@@ -720,7 +745,7 @@ class OpenShellSession {
       if (problem) return { skip: 'check dir not usable: ' + problem };
       const ld = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-oscheck-'));
       locals.push(ld);
-      map.set(ld, { sb: SB_ROOT + '/' + name, name });
+      map.set(ld, { sb: SB_ROOT + '/' + name, name, staged: entriesUnder(overlay || tree, this.hiddenDir) });
       return { dir: ld };
     };
     const runOne = (command, ms, ld, results, script) => {
@@ -756,9 +781,10 @@ class OpenShellSession {
   fetchResults(box, t, ld, want) {
     if (typeof want !== 'string' || !/^results(-step\d+)?\.json$/.test(want)) return;
     const hid = t.sb + '/' + this.hiddenDir;
-    // Klasöre kontrol sırasında çalışan aday kodu yazabilir: döküm sınırlarla alınır (girdi sayısı, boyut, yakalama).
-    // Sınırı aşan klasörden sonuç alınmaz ("sonuç yok" başarısızlığı).
-    const m = manifest(this.inBox(box), hid, true);
+    // Klasöre kontrol sırasında çalışan aday kodu yazabilir: döküm sınırlarla alınır (girdi sayısı, yakalama).
+    // Sınır görevin oraya yüklenen gizli dosyalarını saymaz (t.staged). Sınırı aşan klasörden sonuç alınmaz
+    // ("sonuç yok" başarısızlığı).
+    const m = manifest(this.inBox(box), hid, resultLimits(t.staged));
     if (m.error || m.tooLarge) return;
     const e = m.entries.get(want);
     const names = e && e.type === 'f' ? [want] : [];
@@ -839,4 +865,4 @@ class OpenShellSession {
 
 module.exports = { OpenShellSession, bridgeArgv, hostKind, resolveOnPath, nativeSpawn, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, WRITE_LAYER_PY, LAYER_WRITABLE_BASE,
   layerWritable, layerArgv, layerProbe, WRITE_LAYER_DIGEST_INPUT, XFER_SCRIPT, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
-  IMAGE_CODEX, IMAGE_START, IMAGE_CLAUDE, IMAGE_CLAUDE_START, CLAUDE_ENV_PROBE, AGENTS, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES, LISTING_CAPTURE_MAX, CHECK_CAPTURE_MAX };
+  IMAGE_CODEX, IMAGE_START, IMAGE_CLAUDE, IMAGE_CLAUDE_START, CLAUDE_ENV_PROBE, AGENTS, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES, LISTING_CAPTURE_MAX, LISTING_RECORD_MAX, CHECK_CAPTURE_MAX, resultLimits, entriesUnder };
