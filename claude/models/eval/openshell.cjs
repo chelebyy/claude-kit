@@ -147,26 +147,31 @@ const ANSWER_MAX = 8 * 1024 * 1024;
 // Kontrol: run.cjs CAPTURE_MAX.check ile aynı.
 const LISTING_RECORD_MAX = 4096 + 128;
 const LISTING_CAPTURE_MAX = 96 * 1024 * 1024;
-// Kontrol sürecinin sonuç klasörünün dökümü: görevin oraya yüklenen gizli dosyaları güvenilirdir ve sınıra sayılmaz
-// (girdi, bayt ve yakalama sınırı onların sayısı ve boyutu kadar genişler); yakalama sınırı çalıştırıcının kendi
-// adımlarının varsayılanını (256 MB) geçmez. Bayt sınırı özet komutunun okuyacağı veriyi sınırlar: kontrol sırasında
+// Kontrol sürecinin sonuç klasörünün dökümü: görevin oraya yüklenen kendi gizli dosyaları (ağacın owned kümesi: görevin
+// hidden/ klasöründen gelenler) güvenilirdir ve sınıra sayılmaz (girdi, bayt ve yakalama sınırı onların sayısı ve boyutu
+// kadar genişler). Adayın o adla bıraktığı dosyalar (hidden/ klasörü olmayan görevde kontrol ağacına girer) owned
+// kümesinde değildir: sınıra sayılır, payı genişletmez. Yakalama sınırı çalıştırıcının kendi adımlarının varsayılanını
+// (256 MB) geçmez. Bayt sınırı özet komutunun okuyacağı veriyi sınırlar: kontrol sırasında
 // çalışan aday kodu klasöre ne yazarsa yazsın, sınırın üstündeki ağaç özetlenmeden reddedilir.
 const RESULT_LISTING_CAPTURE_CEILING = 256 * 1024 * 1024;
 const resultLimits = (staged, stagedBytes = 0) => ({ entries: WORK_MAX_ENTRIES + staged, bytes: WORK_MAX_BYTES + stagedBytes,
   capture: Math.min(RESULT_LISTING_CAPTURE_CEILING, LISTING_CAPTURE_MAX + staged * LISTING_RECORD_MAX) });
-// tree'nin dir altındaki girdi sayısı (dosyalar ve klasörler; dir'in kendisi hariç), dökümün sayacağı gibi.
+// tree.owned'daki (görevin kendi gizli dosyaları ve klasörleri; yoksa hiçbiri) yolların dir altındaki girdi sayısı:
+// dosyalar ve klasörler (ara klasörler dahil, dir'in kendisi hariç), dökümün sayacağı gibi.
 function entriesUnder(tree, dir) {
+  const own = tree.owned instanceof Set ? tree.owned : new Set();
   const seen = new Set();
   const pre = dir + '/';
   const add = p => { for (; p.startsWith(pre) && !seen.has(p); p = p.slice(0, p.lastIndexOf('/'))) seen.add(p); };
-  for (const d of tree.dirs) add(d);
-  for (const rel of tree.files.keys()) add(rel);
+  for (const d of tree.dirs) if (own.has(d)) add(d);
+  for (const rel of tree.files.keys()) if (own.has(rel)) add(rel);
   return seen.size;
 }
-// tree'nin dir altındaki dosyalarının toplam boyutu.
+// tree.owned'daki dosyaların dir altındaki toplam boyutu.
 function bytesUnder(tree, dir) {
+  const own = tree.owned instanceof Set ? tree.owned : new Set();
   let n = 0;
-  for (const [rel, buf] of tree.files) if (rel.startsWith(dir + '/')) n += buf.length;
+  for (const [rel, buf] of tree.files) if (own.has(rel) && rel.startsWith(dir + '/')) n += buf.length;
   return n;
 }
 const CHECK_CAPTURE_MAX = 64 * 1024 * 1024;
@@ -722,7 +727,8 @@ class OpenShellSession {
     return res;
   }
 
-  // Kontrol sandbox'ı: sağlayıcısız, ağsız. tree: { files: Map(göreli yol -> içerik), dirs } (gizli dosyalar dahil).
+  // Kontrol sandbox'ı: sağlayıcısız, ağsız. tree: { files: Map(göreli yol -> içerik), dirs, owned } (gizli dosyalar dahil;
+  // owned: görevin kendi gizli dosya ve klasörlerinin yolları, sonuç klasörünün sınırına sayılmazlar: resultLimits).
   // Dönüş { sandboxError } ya da run.cjs runChecks için { dirs, runOne, close }. Her süreç kendi klasöründe
   // (/sandbox/c<rastgele>, yeni bir yükleme) ve Node izin modeliyle çalışır: okuma ve yazma yalnızca o klasör, ağ ve alt
   // süreç kapalı (Windows'taki kontrolle aynı kurallar). Sonuç dosyaları süreç biter bitmez indirilip doğrulanır.

@@ -3509,6 +3509,102 @@ test('OpenShell: kontrol sürecinin sonuç klasörü sınırlarla dökülür; kl
   }
 });
 
+test('OpenShell: hidden/ klasörü olmayan görevde adayın __hidden__/ altına bıraktıkları sonuç klasörünün payını genişletmez', () => {
+  // Görevin gizli dosyası yok: kontrol (fixture'daki collect.js) sonucunu __hidden__/results.json'a yazar. Aday da o klasöre
+  // kendi dosyasını bırakır (sahte modelin writes-hidden kipi: test.js). O dosya kontrol ağacına girer ama görevin değildir:
+  // sınıra sayılır, payı genişletmez.
+  const own = "console.log('ok');\n".length;
+  const plain = (extra, timeoutMs) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-plain-task-'));
+    fs.mkdirSync(path.join(base, 'fixture'));
+    fs.copyFileSync(path.join(tasksDir, 'fix-pagination', 'fixture', 'paginate.js'), path.join(base, 'fixture', 'paginate.js'));
+    fs.writeFileSync(path.join(base, 'fixture', 'collect.js'), "const fs = require('fs'), path = require('path');\nconst hid = path.join(__dirname, '__hidden__');\nfs.mkdirSync(hid, { recursive: true });\n" + extra + "fs.writeFileSync(path.join(hid, 'results.json'), JSON.stringify('done'));\n");
+    fs.mkdirSync(path.join(base, 'verify'));
+    fs.writeFileSync(path.join(base, 'verify', 'v.js'), "exports.verify = r => ({ ok: r === 'done', failures: ['wrong: ' + JSON.stringify(r)] });\n");
+    return { id: 'plain-demo', kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', timeoutSec: 60, base, prompt: 'fix', check: { command: 'node collect.js', verify: 'v.js', timeoutMs } };
+  };
+  const leave = n => plain("for (let i = 0; i < " + n + "; i++) fs.writeFileSync(path.join(hid, 'f' + i), '');\n", 30000);
+  const sized = n => plain("fs.writeFileSync(path.join(hid, 'big.bin'), '');\nfs.truncateSync(path.join(hid, 'big.bin'), " + n + ");\n", 30000);
+  // Klasörde adayın test.js'i ve sonuç dosyası vardır: 19 998 dosya daha sınırdadır (20 000), 19 999 bir fazlasıdır.
+  // Boyutta da öyle: adayın dosyası (19 bayt) ve sonuç (6 bayt) sayılır.
+  const tasks = { ok: plain('', 5000), edge: leave(osb.WORK_MAX_ENTRIES - 2), many: leave(osb.WORK_MAX_ENTRIES - 1), bigEdge: sized(osb.WORK_MAX_BYTES - 6 - own), bigOver: sized(osb.WORK_MAX_BYTES - 6 - own + 1) };
+  try {
+    const hidCalls = seen => seen.filter(c => c.argv[0] === 'openshell' && c.argv[2] === 'exec' && c.argv.includes(osb.BIN.find) && c.argv.some(x => /^\/sandbox\/c[0-9a-f]{16}\/__hidden__$/.test(String(x))));
+    const seen = [];
+    const a = runOs('writes-hidden', tasks.ok, {}, { spawn: recordingSpawn(seen) });
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    assert.ok(a.entries.some(e => e.upload && e.files.includes('__hidden__/test.js')), 'adayın dosyası kontrol ağacına girmiş olmalı');
+    // Yakalama sınırı adayın dosyası kadar genişlemez.
+    assert.ok(hidCalls(seen).length >= 2 && hidCalls(seen).every(c => c.maxBuffer === osb.LISTING_CAPTURE_MAX), JSON.stringify(hidCalls(seen).map(c => c.maxBuffer)));
+    assert.strictEqual(runOs('writes-hidden', tasks.edge).r.checkPassed, true, 'sınırdaki klasör (adayın dosyası sayılarak 20 000 girdi) kabul edilir');
+    const b = runOs('writes-hidden', tasks.many);
+    assert.strictEqual(b.r.checkPassed, false, JSON.stringify(b.r));
+    assert.ok(!b.r.checkTimedOut && (b.r.verifyFailures || []).some(f => /no results\.json/.test(f)), JSON.stringify(b.r));
+    assert.strictEqual(runOs('writes-hidden', tasks.bigEdge).r.checkPassed, true, 'bayt sınırındaki klasör (adayın dosyası sayılarak 256 MB) kabul edilir');
+    const bo = runOs('writes-hidden', tasks.bigOver);
+    assert.strictEqual(bo.r.checkPassed, false, JSON.stringify(bo.r));
+    assert.ok(!bo.r.checkTimedOut && (bo.r.verifyFailures || []).some(f => /no results\.json/.test(f)), JSON.stringify(bo.r));
+    // Aday o klasöre bir şey bırakmadıysa aynı görevde sınır bir girdi ileridedir (yalnızca sonuç dosyası sayılır).
+    assert.strictEqual(runOs('ok-no-op', tasks.many).r.checkPassed, true, 'aday dosya bırakmadıysa 19 999 dosya ve sonuç sınırdadır');
+  } finally {
+    for (const t of Object.values(tasks)) fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('kontrol ağacının owned kümesi: yalnızca görevin hidden/ dosyaları; adayın __hidden__/ altına bıraktıkları ve sürücü dosyaları girmez', () => {
+  const { openshellCheckTree, treeWithFiles } = runModule;
+  const sha = b => require('crypto').createHash('sha256').update(b).digest('hex');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-owned-task-'));
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-owned-work-'));
+  try {
+    for (const [rel, text] of [['a.js', 'a'], ['__hidden__/mine.js', 'candidate'], ['__hidden__/sub/x', 'cc']]) {
+      fs.mkdirSync(path.dirname(path.join(work, rel)), { recursive: true });
+      fs.writeFileSync(path.join(work, rel), text);
+    }
+    const after = new Map(['a.js', '__hidden__/mine.js', '__hidden__/sub/x'].map(rel => [rel, sha(fs.readFileSync(path.join(work, rel)))]));
+    // hidden/ klasörü olmayan görev: adayın dosyaları ağaçtadır, owned boştur.
+    const none = openshellCheckTree({ base, check: {} }, work, after);
+    assert.deepStrictEqual([...none.tree.files.keys()].sort(), ['__hidden__/mine.js', '__hidden__/sub/x', 'a.js']);
+    assert.deepStrictEqual([...none.tree.owned], []);
+    assert.strictEqual(osb.entriesUnder(none.tree, '__hidden__'), 0);
+    assert.strictEqual(osb.bytesUnder(none.tree, '__hidden__'), 0);
+    // hidden/ klasörü olan görev: owned tam olarak görevin dosyalarıdır.
+    fs.mkdirSync(path.join(base, 'hidden', 'data'), { recursive: true });
+    fs.writeFileSync(path.join(base, 'hidden', 't.js'), 'task');
+    fs.writeFileSync(path.join(base, 'hidden', 'data', 'in.json'), '[1,2,3]');
+    const own = openshellCheckTree({ base, check: {} }, work, new Map([['a.js', after.get('a.js')]]));
+    assert.deepStrictEqual([...own.tree.owned].sort(), ['__hidden__/data/in.json', '__hidden__/t.js']);
+    assert.strictEqual(osb.entriesUnder(own.tree, '__hidden__'), 3);
+    assert.strictEqual(osb.bytesUnder(own.tree, '__hidden__'), 11);
+    // Sürücülü görevde gizli dosyalar ağaca girmez: owned boştur; süreç kopyası owned'ı taşır, files girdisini eklemez.
+    const drv = openshellCheckTree({ base, check: { driver: true } }, work, new Map([['a.js', after.get('a.js')]]));
+    assert.deepStrictEqual([...drv.tree.owned], []);
+    const copy = treeWithFiles({ base }, own.tree, { 'in/x.json': 'data/in.json' });
+    assert.deepStrictEqual([...copy.owned].sort(), [...own.tree.owned].sort());
+    assert.notStrictEqual(copy.owned, own.tree.owned);
+    assert.ok(copy.files.has('in/x.json'));
+    assert.strictEqual(osb.entriesUnder(copy, '__hidden__'), 3);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('OpenShell: validate-tasks görevin gizli dosyalarını owned olarak yükler (sonuç klasörü payı onlar kadar genişler)', () => {
+  const t = stepTask("require('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 5000);
+  const seen = [];
+  const env = osEnv({ spawn: recordingSpawn(seen) });
+  try {
+    const d = validateTask(t, { openshell: env.session });
+    assert.ok(d.length && /^fixture: /.test(d[0]) && !/passed/.test(d[0]), JSON.stringify(d));
+    const hid = seen.filter(c => c.argv[0] === 'openshell' && c.argv[2] === 'exec' && c.argv.includes(osb.BIN.find) && c.argv.some(x => /^\/sandbox\/c[0-9a-f]{16}\/__hidden__$/.test(String(x))));
+    assert.ok(hid.length >= 4 && hid.every(c => c.maxBuffer === osb.LISTING_CAPTURE_MAX + 2 * osb.LISTING_RECORD_MAX), JSON.stringify(hid.map(c => c.maxBuffer)));
+  } finally {
+    env.cleanup();
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
 test('OpenShell klasör dökümü: sonuç klasörünün sınırları yüklenen gizli dosyaları (sayı ve boyut) saymaz; aynı ada çözülen kayıtlar hatadır', () => {
   const MB = 1024 * 1024;
   // Sınırlar: yüklenen gizli girdi sayısı kadar genişler; yakalama sınırı 256 MB'ı geçmez.
@@ -3518,11 +3614,22 @@ test('OpenShell klasör dökümü: sonuç klasörünün sınırları yüklenen g
   assert.strictEqual(osb.LISTING_RECORD_MAX, 4096 + 128);
   // Yüklenen ağacın gizli klasör altındaki girdileri: dosyalar ve klasörler, klasörün kendisi ve benzer adlı komşular hariç.
   const B = n => Buffer.alloc(n);
-  const tree = { dirs: new Set(['__hidden__/a/b', 'x', '__hidden__']), files: new Map([['__hidden__/c.js', B(3)], ['__hidden__/a/d', B(40)], ['p.js', B(500)], ['__hidden__x/y', B(6000)]]) };
+  // Yalnızca görevin kendi yolları (owned) sayılır.
+  const all = { dirs: new Set(['__hidden__/a/b', 'x', '__hidden__']), files: new Map([['__hidden__/c.js', B(3)], ['__hidden__/a/d', B(40)], ['p.js', B(500)], ['__hidden__x/y', B(6000)]]) };
+  const tree = { ...all, owned: new Set([...all.dirs, ...all.files.keys()]) };
   assert.strictEqual(osb.entriesUnder(tree, '__hidden__'), 4);
   assert.strictEqual(osb.bytesUnder(tree, '__hidden__'), 43);
-  assert.strictEqual(osb.entriesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]) }, '__hidden__'), 0);
-  assert.strictEqual(osb.bytesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]) }, '__hidden__'), 0);
+  assert.strictEqual(osb.entriesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]), owned: new Set(['p.js']) }, '__hidden__'), 0);
+  assert.strictEqual(osb.bytesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]), owned: new Set(['p.js']) }, '__hidden__'), 0);
+  // owned kümesi olmayan (ya da küme olmayan) ağaçta hiçbir şey görevin sayılmaz: adayın o adla bıraktıkları payı genişletmez.
+  for (const owned of [undefined, null, [...all.files.keys()], new Set()]) {
+    assert.strictEqual(osb.entriesUnder({ ...all, owned }, '__hidden__'), 0, String(owned));
+    assert.strictEqual(osb.bytesUnder({ ...all, owned }, '__hidden__'), 0, String(owned));
+  }
+  // Karışık ağaç: görevin dosyası ile adayın aynı klasöre bıraktıkları; yalnızca görevinki ve onun ara klasörleri sayılır.
+  const mixed = { ...all, owned: new Set(['__hidden__/a/d']) };
+  assert.strictEqual(osb.entriesUnder(mixed, '__hidden__'), 2);
+  assert.strictEqual(osb.bytesUnder(mixed, '__hidden__'), 40);
   // Nesne biçimindeki sınır: girdi ve bayt sınırı verilen sayılardır, yakalama sınırı komutlara geçer. Görevin yüklenen
   // 256 MB'lık gizli verisi ve yanındaki sonuç dosyası, o veri sayılmadığı için kabul edilir.
   const big = `f\t1\t${osb.WORK_MAX_BYTES}\tdata.bin\0f\t1\t5\tresults.json\0`;

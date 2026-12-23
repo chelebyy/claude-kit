@@ -1202,6 +1202,9 @@ function openshellCheckTree(task, work, after) {
     if (crypto.createHash('sha256').update(buf).digest('hex') !== hash) return { drift: rel };
     files.set(rel, buf);
   }
+  // owned: yalnızca görevin kendi gizli dosyaları. Adayın __hidden__/ altına bıraktıkları (hidden/ klasörü olmayan görevde
+  // ağaca girer) bu kümede değildir ve kontrolün sonuç klasörü sınırını genişletmez (openshell.cjs resultLimits).
+  const owned = new Set();
   const src = path.join(task.base, 'hidden');
   // Sürücülü görevde gizli dosyalar kontrol ağacına girmez (driverScript).
   if (!task.check.driver && fs.existsSync(src)) {
@@ -1209,15 +1212,16 @@ function openshellCheckTree(task, work, after) {
       for (const [rel, hash] of snapshot(src)) {
         if (hash === 'non-regular-entry') return { hiddenProblem: `${rel}: not a regular file` };
         files.set(`${HIDDEN_DIR}/${rel}`, fs.readFileSync(path.join(src, ...rel.split('/'))));
+        owned.add(`${HIDDEN_DIR}/${rel}`);
       }
     } catch (e) { return { hiddenProblem: e.code || e.message }; }
   }
-  return { tree: { files, dirs: new Set() } };
+  return { tree: { files, dirs: new Set(), owned } };
 }
 
 // Sürücülü görevin bir süreci için ağacın kopyası: files girdisindeki dosyalar hidden/'dan konur (var olanın yerine).
 function treeWithFiles(task, tree, files) {
-  const t = { files: new Map(tree.files), dirs: new Set(tree.dirs) };
+  const t = { files: new Map(tree.files), dirs: new Set(tree.dirs), owned: new Set(tree.owned || []) };
   for (const [dst, src] of Object.entries(files)) {
     t.files.set(dst, fs.readFileSync(path.join(task.base, 'hidden', ...src.split('/'))));
     const parts = dst.split('/');
