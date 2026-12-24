@@ -80,19 +80,19 @@ claude -p --model claude-mythos-5-2 --effort high --output-format json --no-sess
 
 ## Findings only one side reports
 
-The referee rulings are for this log only, and they never hold up a delivery; they can follow it.
-
-They change nothing for a finding of a mandatory reviewer. Such a finding is handled by the existing review rules. One rated `yüksek` or `kritik` is set aside only through the existing objection path: back to the reviewer that reported it, with the evidence, and to the user if they still disagree. A referee ruling does not replace that path.
-
 Every finding that the incumbent or a valid shadow run reports alone goes to the referees. Claude does not filter them first.
 
-1. An executable check, where one exists: a test or a command. A check that shows the failure confirms the finding. A check that does not show it refutes nothing, and the finding goes on to step 2.
-2. Two blind referees, who are not told which model reported the finding: a Claude Opus reviewer (`reviewer-high`) and the Codex frontier model (read-only, without MCP). Both real: real. Both not real: not real.
+1. An executable check, where one exists: a test or a command. A check that does not show the failure refutes nothing, and the finding goes on to step 2.
+2. Two blind referees, who are not told which model reported the finding: a Claude Opus reviewer (`reviewer-high`) and the Codex frontier model (read-only, without MCP).
 3. A split, a refusal or an incomplete answer from a referee goes to the user.
 
-A "real" ruling reopens a finding that Claude had set aside: it is fixed under the normal rules, and if the change was already delivered the user is told at once. A "not real" ruling closes nothing for a finding of a mandatory reviewer.
-
 Fable is not a referee in this trial: it shares its base model with Mythos.
+
+Refereeing never holds up a delivery; it can follow it.
+
+**A result that confirms a finding is binding.** A finding that the check in step 1 shows, or that both referees rule "real", is real, whoever reported it and even if Claude had set it aside before. It is fixed under the normal rules and the fix is re-reviewed. If the change was already delivered, the user is told at once.
+
+**A result that does not confirm a finding closes nothing.** It is written to this log only. A finding of a mandatory reviewer is still handled by the existing review rules: one rated `yüksek` or `kritik` is set aside only through the existing objection path, back to the reviewer that reported it, with the evidence, and to the user if they still disagree.
 
 ## Log
 
