@@ -228,6 +228,7 @@ function main(argv) {
     console.log(JSON.stringify({ round: m.name, dryRun: true, runs: plan }, null, 2));
     return 0;
   }
+  fs.mkdirSync(m.results, { recursive: true });
   const release = acquireLock(m);
   try {
     let events = readLog(m);

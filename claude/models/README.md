@@ -9,7 +9,7 @@
 | `registry.json` | Tek doğruluk kaynağı: hangi model hangi rolde, hangi eforlarla, hangi kanıtla. Kurulu yeri `~/.claude/models/registry.json`; Claude da Codex de buradan okur. |
 | `../hooks/model-watch.cjs` | SessionStart hook'u. `codex debug models` kataloğunu kayıtla karşılaştırır: kayıtta olmayan görünür bir model ya da katalogdan kaybolan onaylı bir model varsa kullanıcıya ve modele bildirir; yoksa sessizdir. Claude için onaylı model kimliklerini bağlama yazar. |
 | `../hooks/model-guard.cjs` | PreToolUse hook'u. Claude Code'un Bash, PowerShell ve Agent çağrılarında kayıtta `approved` olmayan bir modeli engeller (aşağıda "Engelin kapsamı"). |
-| `eval/` | Kendi değerlendirme setimiz. Yalnızca yeni bir model geldiğinde elle çalıştırılır. `eval/mine.cjs` kendi deponun geçmişinden görev adayı çıkarır (aşağıda "Geçmişten görev çıkarma"). `eval/openshell.cjs` ve `eval/openshell/` OpenShell arka ucudur (aşağıda "OpenShell arka ucu"). |
+| `eval/` | Kendi değerlendirme setimiz. Yalnızca yeni bir model geldiğinde elle çalıştırılır. `eval/mine.cjs` kendi deponun geçmişinden görev adayı çıkarır (aşağıda "Geçmişten görev çıkarma"). `eval/round.cjs` bir koşu listesini tek komutla çalıştırır ve kaldığı yerden sürdürür (aşağıda "Ölçüm turu"). `eval/openshell.cjs` ve `eval/openshell/` OpenShell arka ucudur (aşağıda "OpenShell arka ucu"). |
 
 ## Engelin kapsamı
 
@@ -278,6 +278,48 @@ Sınırlar:
 - **Aynı dosyayı çalıştıran birden çok Jest projesi:** desteklenmez. Jest'in raporunda proje adı yoktur, yani bir dosyanın önceki ağaçtaki ve PR ağacındaki sonuçları eşleştirilemez; raporda aynı dosya birden çok kez geçiyorsa aday `repeated-suites` kararıyla dışarıda kalır.
 - **Aynı hesabın başka süreci:** çıktı klasörünü çalışma sırasında değiştirebilen, aynı hesapla çalışan bir sürece karşı koruma yoktur (o süreç zaten her yere yazabilir). Aracı aynı `--out` ile aynı anda iki kez çalıştırma.
 - Şimdilik yalnızca Jest (`--deps` altında `jest/bin/jest.js`).
+
+## Ölçüm turu
+
+Birden çok koşuyu (aday ve görevdeki model, birkaç efor) tek komutla, sırayla çalıştırmak ve kesilince kaldığı yerden sürdürmek için `eval/round.cjs`. Deneme çalıştırmaz ve sonuç yazmaz: her koşu için `run.cjs`'i ayrı bir süreç olarak başlatır. Ölçüm kuralları (zaman aşımı, "ölçülmedi" hakkı, güvenlik rolü sınırı, ortam ve görev sürümü denetimi, yerel yolların gizlenmesi) `run.cjs`'tedir ve burada yinelenmez. Kayıt kuralı değişmez: turdaki modelleri ve eforları yine sen seçersin; betik bir modeli onaylamaz, karar vermez ve `stats.cjs`'i çalıştırmaz.
+
+```bash
+node claude/models/eval/round.cjs --manifest <tur.json> [--dry-run] [--resume-provider <codex|claude>]...
+```
+
+Koşu listesi (manifest) bir JSON dosyasıdır; bilinmeyen alan reddedilir:
+
+```json
+{
+  "name": "2027-01-ortak-tur",
+  "tasks": "/…/gorev-seti",
+  "results": "/…/sonuclar",
+  "split": "frozen",
+  "repeats": 3,
+  "backend": "openshell",
+  "runs": [
+    { "model": "<görevdeki model>", "effort": "high", "tier": "default", "reuse": "/…/sonuclar/2026-12-30-<model>-high-frozen-openshell" },
+    { "model": "<aday>", "effort": "high", "tier": "default" },
+    { "model": "<claude-aday>", "effort": "high", "openshellProvider": "claude-eval" }
+  ]
+}
+```
+
+- Tur düzeyindeki alanlar (`tasks`, `results`, `split`, `repeats`, `backend`, `untrusted`, `openshellImage`, `openshellDistro`) bütün koşularda ortaktır; koşu düzeyindekiler (`model`, `effort`, `tier`, `cyber`, `task`, `openshellProvider`, `openshellCodexHome`, `codexWindowsSandbox`, `codexAuthStore`, `reuse`) `run.cjs`'in aynı adlı seçenekleridir. Hiçbir koşu başlamadan önce bütün koşular `run.cjs`'in argüman denetiminden geçer; aynı sonuç klasörüne yazacak iki koşu reddedilir.
+- **Gün sabittir.** Tur, ilk başladığı günün adını taşıyan sonuç klasörlerine yazar (`run.cjs --date`). Başka bir gün süren tur aynı klasörlere devam eder; ölçülmüş denemeler yeniden çalışmaz (`run.cjs`'in kendi kuralı).
+- **Kota koruması.** Koşular `run.cjs --stop-on-unmeasured` ile çalışır: bir deneme "ölçülmedi" bitince koşu orada durur (çıkış kodu 3) ve kalan denemeler başlamaz. Aynı sağlayıcının (`codex` ya da `claude`) sonraki koşuları da başlamaz; öteki sağlayıcının koşuları sürer. Durmuş sağlayıcı, sen nedeni sonuç klasöründen (`summary.json`, `.stderr.txt`) okuyup giderdikten sonra `--resume-provider <sağlayıcı>` ile açılır; kullanım sınırında bu, sınırın kalktığını aday ortamının dışından doğruladıktan sonra demektir. Karar çıktıdaki metne bakmaz: "ölçülmedi" biten her deneme durdurur (kullanım sınırı, ortam hatası, ilk zaman aşımından sonra kalan yarım deneme). Durmak hiçbir denemeye hak kazandırmaz: son mesajsız çıkış hakkı deneme başına birdir ve sınır sürerken açılan koşuda aynı denemenin ikinci son mesajsız çıkışı model başarısızlığıdır. Bu yüzden bir sürdürmede en çok bir deneme yanar; seçenek olmadan kalan bütün denemeler haklarını harcardı.
+- **Eski sonucu yeniden kullanma.** `reuse` verilen koşu çalıştırılmaz; gösterilen sonuç klasörü o koşunun yerine geçer. Klasör ancak şu şartlarla kabul edilir: model, efor, katman, cyber programı, bölüm, tekrar sayısı ve görev sürümleri aynı; bugünkü ortam (`run.cjs --plan`) kayıtlı ortamla aynı (çalıştırıcının commit'i, kod özeti aynıyken, ve hesap izi farklı olabilir; "OpenShell arka ucu" bölümündeki karşılaştırma kuralıyla aynı); planlanan her deneme ölçülmüş olarak kayıtlı ve planda olmayan deneme yok. Şartlardan biri tutmuyorsa tur durur; betik kendiliğinden yeniden ölçmeye geçmez. Klasör kopyalanmaz ve değiştirilmez. Görev seti ya da çalıştırıcı kodu (`run.cjs`, `stats.cjs`, `openshell.cjs`) değiştiyse eski sonuç yeniden kullanılamaz; bu seçenekleri getiren değişiklik de `run.cjs`'i değiştirdiği için ondan önce ölçülmüş sonuçlar yeniden kullanılamaz.
+- **Tur günlüğü.** `<sonuç kökü>/round-<ad>.jsonl`, yalnızca eklenir: turun başı (manifestin SHA-256 özeti ve sabit gün), her koşunun başı ve sonu, durmalar, açmalar, yeniden kullanımlar. Manifest tur başladıktan sonra değişirse tur durur: plan ilk denemeden önce sabittir. Yeni bir plan yeni bir tur adı ister.
+- `--dry-run` yalnızca planı (her koşunun `run.cjs` argümanlarını) yazar. `run.cjs --plan`, bir koşunun bugünkü ortamını, görev sürümlerini ve deneme listesini hiçbir şey çalıştırmadan ve yazmadan verir (OpenShell'de araç sürümlerini okumak için kısa bir kontrol kutusu açar; model çağrılmaz).
+- Çıkış kodu: 0 (bütün koşular ölçüldü ya da yeniden kullanıldı), 3 (en az bir sağlayıcı durdu), 1 (hata; tur durdu).
+
+Sınırlar:
+
+- Koşular sıralıdır; eşzamanlı çalıştırma yoktur (süre bir ölçüttür ve eşzamanlı koşular birbirinin süresini etkiler).
+- Tur günlüğü ve manifest özeti kurcalamaya karşı koruma değildir: aynı hesapla çalışan bir süreç ikisini de yeniden yazabilir. Günlük, kesilen turu sürdürmek ve sonuç yazısında ne olduğunu göstermek içindir.
+- Betik "ölçülmedi"nin nedenini sınıflandırmaz ve sağlayıcının sınırının kalkıp kalkmadığını yoklamaz; ikisi de senindir.
+- Tur süreci öldürülürse `round-<ad>.lock` kalır; başka bir tur süreci olmadığından emin olunca elle silinir. Yarım kalan koşunun kendi `.lock` dosyası için `run.cjs`'in kuralı geçerlidir.
+- Koşu sırası (hangi görev hangi araçta önce) ve reddedilen erişim isteklerinin günlüğü kaydedilmez.
 
 ## OpenShell arka ucu
 

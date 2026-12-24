@@ -286,3 +286,43 @@ test('run.cjs --date: sonuç klasörünün gününü sabitler; bozuk ya da gelec
   assert.throws(() => run.parseArgs([...base, '--plan', '--dry-run']), /--plan ile --dry-run/);
   assert.strictEqual(run.resultDirName({ model: 'm', effort: 'high', cyber: 'standard', split: 'frozen', backend: 'openshell' }, '2026-01-05'), '2026-01-05-m-high-standard-frozen-openshell');
 });
+
+// run.cjs'in iki seçeneği doğrudan (round.cjs olmadan), ayrı bir süreçte: çıkış kodu ve diske yazılanlar.
+function runDirect(t, mode, ...args) {
+  const { spawnSync } = require('child_process');
+  return spawnSync(process.execPath, [round.testHooks.runner, '--model', 'claude-haiku-5-5', '--effort', 'low', '--tasks', t.tasks, '--results', t.results, '--repeats', '2', ...args],
+    { encoding: 'utf8', env: { ...process.env, FAKE_REGISTRY: t.registry, FAKE_PLATFORM: 'win32', FAKE_MODE_CLAUDE: mode } });
+}
+
+test('run.cjs --plan: planı yazar, sonuç köküne hiçbir şey yazmaz ve modeli çağırmaz', () => {
+  const t = setup([CLAUDE]);
+  try {
+    const r = runDirect(t, 'claude-error', '--plan', '--date', '2026-01-05');
+    assert.strictEqual(r.status, 0, r.stderr);
+    const plan = JSON.parse(r.stdout);
+    assert.strictEqual(plan.plan, true);
+    assert.strictEqual(path.basename(plan.dir), '2026-01-05-claude-haiku-5-5-low');
+    assert.deepStrictEqual(plan.attempts, ['fix-pagination#1', 'fix-pagination#2']);
+    assert.strictEqual(plan.repeats, 2);
+    assert.ok(plan.environment && plan.environment.taskSet && plan.taskVersions['fix-pagination']);
+    assert.deepStrictEqual(fs.readdirSync(t.results), [], 'sonuç köküne hiçbir şey yazılmamalı');
+  } finally { t.done(); }
+});
+
+test('run.cjs --stop-on-unmeasured: ilk ölçülmeyen denemede 3 koduyla durur; seçenek yokken bugünkü gibi sürer', () => {
+  const t = setup([CLAUDE]);
+  try {
+    const stop = runDirect(t, 'claude-error', '--stop-on-unmeasured', '--date', '2026-01-05');
+    assert.strictEqual(stop.status, run.STOPPED_EXIT);
+    assert.match(stop.stderr, /stopped after fix-pagination#1/);
+    assert.deepStrictEqual(attempts(summaryIn(t, '2026-01-05-claude-haiku-5-5-low')), ['fix-pagination#1:null']);
+    assert.ok(!fs.existsSync(path.join(t.results, '2026-01-05-claude-haiku-5-5-low', '.lock')), 'kilit bırakılmalı');
+    // Seçenek yokken: iki deneme de çalışır (ikisi de "ölçülmedi") ve çıkış kodu 0'dır.
+    const t2 = setup([CLAUDE]);
+    try {
+      const all = runDirect(t2, 'claude-error', '--date', '2026-01-05');
+      assert.strictEqual(all.status, 0, all.stderr);
+      assert.deepStrictEqual(attempts(summaryIn(t2, '2026-01-05-claude-haiku-5-5-low')), ['fix-pagination#1:null', 'fix-pagination#2:null']);
+    } finally { t2.done(); }
+  } finally { t.done(); }
+});
