@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const mineModule = require('./mine.cjs');
-const { treeLinks, linksPreserved, trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
+const { archiveLinks, linksPreserved, exportTree, trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
 const { PRIVATE_AUTHOR_DIR } = require('./run.cjs');
 
 const has = cmd => { const r = spawnSync(cmd, ['--version'], { windowsHide: true }); return !r.error && r.status === 0; };
@@ -441,16 +441,18 @@ test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık 
   // Ölçülen durum gerçekten kuruldu: önceki ağaçta bağlantı, PR'ın ağacında klasör.
   assert.match(out(['ls-tree', 'main^1', '__fixtures__']), /^120000 blob /);
   assert.match(out(['ls-tree', 'main', '__fixtures__']), /^040000 tree /);
-  assert.deepStrictEqual(treeLinks(repo, out(['rev-parse', 'main^1'])), ['__fixtures__']);
-  assert.deepStrictEqual(treeLinks(repo, out(['rev-parse', 'main'])), []);
+  // Aracın beklediği bağlantılar arşivden okunur: önceki ağacın arşivinde bağlantı var, PR'ın ağacınınkinde yok.
+  const probe = tmp('mine-probe-');
+  out(['archive', '--format=tar', '-o', path.join(probe, 'before.tar'), 'main^1']);
+  out(['archive', '--format=tar', '-o', path.join(probe, 'after.tar'), 'main']);
+  assert.deepStrictEqual(archiveLinks(path.join(probe, 'before.tar')).map(String), ['__fixtures__']);
+  assert.deepStrictEqual(archiveLinks(path.join(probe, 'after.tar')), []);
   const WIN = process.platform === 'win32';
   if (!WIN) {
     // Aracın kullandığı tar önceki ağacı açınca bağlantı gerçekten dışarıyı gösteren, içinden geçilebilen bir bağlantıdır:
     // aşağıdaki doğrulama bağlantı üzerinden yazma korumasını gerçekten ölçer.
-    const probe = tmp('mine-probe-');
-    out(['archive', '--format=tar', '-o', path.join(probe, 't.tar'), 'main^1']);
     fs.mkdirSync(path.join(probe, 'x'));
-    const untar = spawnSync(trustedTool('tar'), ['-xf', path.join(probe, 't.tar'), '-C', path.join(probe, 'x')], { env: toolEnv() });
+    const untar = spawnSync(trustedTool('tar'), ['-xf', path.join(probe, 'before.tar'), '-C', path.join(probe, 'x')], { env: toolEnv() });
     assert.strictEqual(untar.status, 0);
     assert.ok(fs.lstatSync(path.join(probe, 'x', '__fixtures__')).isSymbolicLink());
     assert.strictEqual(fs.readFileSync(path.join(probe, 'x', '__fixtures__', 'data.js'), 'utf8'), 'keep');
@@ -479,8 +481,73 @@ test('ağaç açma: bağlantı girdisi açılan ağaçta bağlantı değilse ağ
   assert.strictEqual(linksPreserved(dest, ['../plain']), false);
   if (link(path.join(dest, 'plain'), path.join(dest, 'sub', 'l'), 'file')) {
     assert.strictEqual(linksPreserved(dest, ['sub/l']), true);
+    assert.strictEqual(linksPreserved(dest, [Buffer.from('sub/l')]), true);
     assert.strictEqual(linksPreserved(dest, ['sub/l', 'plain']), false);
+    // Ağacın dışını gösteren ad, orada gerçekten bir bağlantı olsa da kabul edilmez.
+    assert.ok(fs.lstatSync(path.join(dest, 'sub', '..', 'sub', 'l')).isSymbolicLink());
+    assert.strictEqual(linksPreserved(path.join(dest, 'copied'), ['../sub/l']), false);
+    assert.strictEqual(linksPreserved(dest, ['sub/../sub/l']), false);
+    assert.strictEqual(linksPreserved(dest, ['./sub/l']), false);
+    assert.strictEqual(linksPreserved(dest, ['sub//l']), false);
+    assert.strictEqual(linksPreserved(dest, ['']), false);
   }
+});
+
+test('ağaç açma: beklenen bağlantılar arşivden okunur (export-ignore, uzun ad, bayt adlar); bozuk arşiv reddedilir', { skip: !TOOLS && 'git ya da tar yok' }, () => {
+  const { repo, g, write } = makeRepo();
+  const run = (args, input) => {
+    const r = spawnSync('git', ['-C', repo, ...args], { windowsHide: true, input });
+    assert.strictEqual(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.toString('latin1').trim();
+  };
+  const base = run(['rev-parse', 'HEAD']);
+  // Bağlantı girdileri çalışma kopyasında hiçbir şey oluşturulmadan dizine yazılır (kip 120000).
+  const longPath = `${'a'.repeat(60)}/${'b'.repeat(70)}/${'c'.repeat(120)}`;
+  const LINUX = process.platform === 'linux';
+  // prefixPath: 100 baytı aşan ama '/' yerinden bölünebilen ad; tar başlığının önek alanına yazılır (pax değil).
+  const prefixPath = `${'p'.repeat(80)}/${'q'.repeat(60)}`;
+  const entries = [['docs/link', 'x'], ['keep', 'src/lib.js'], [longPath, 'src/lib.js'], [prefixPath, 'src/lib.js'], ['longtarget', 'd'.repeat(150)]];
+  // Yalnızca Linux: UTF-8 olmayan ad (macOS dosya sistemi oluşturmaz) ve POSIX'te geçerli, Windows'ta sürücü gibi görünen ad.
+  if (LINUX) entries.push([Buffer.from([0x6c, 0xff, 0x6e, 0x6b]), 'src/lib.js'], ['C:notes', 'src/lib.js']);
+  const info = entries.map(([name, target]) => Buffer.concat([Buffer.from(`120000 ${run(['hash-object', '-w', '--stdin'], target)}\t`), Buffer.from(name), Buffer.from([0])]));
+  run(['update-index', '-z', '--index-info'], Buffer.concat(info));
+  write('.gitattributes', 'docs export-ignore\n');
+  g('add', '.gitattributes'); g('commit', '-q', '-m', 'links');
+  const head = run(['rev-parse', 'HEAD']);
+  const box = tmp('mine-archive-'), tar = path.join(box, 't.tar');
+  run(['archive', '--format=tar', '-o', tar, head]);
+  // docs/link ağaçta var ama export-ignore yüzünden arşivde yok: beklenmez. Uzun ad pax başlığından, adlar bayt olarak okunur.
+  const names = l => (Buffer.isBuffer(l) ? l : Buffer.from(l)).toString('latin1');
+  const expected = entries.filter(([name]) => name !== 'docs/link').map(([name]) => names(name)).sort();
+  assert.deepStrictEqual(archiveLinks(tar).map(names).sort(), expected);
+  run(['archive', '--format=tar', '-o', path.join(box, 'base.tar'), base]);
+  assert.deepStrictEqual(archiveLinks(path.join(box, 'base.tar')), []);
+  // Bozuk arşiv: tar olmayan içerik ve sonu kesilmiş arşiv kabul edilmez (bağlantı yok sayılmaz).
+  fs.writeFileSync(path.join(box, 'junk.tar'), Buffer.alloc(1024, 0x41));
+  assert.throws(() => archiveLinks(path.join(box, 'junk.tar')), MineError);
+  const whole = fs.readFileSync(tar);
+  let end = whole.length;
+  while (end >= 512 && whole.subarray(end - 512, end).every(b => b === 0)) end -= 512;
+  fs.writeFileSync(path.join(box, 'cut.tar'), whole.subarray(0, end));
+  assert.throws(() => archiveLinks(path.join(box, 'cut.tar')), MineError);
+  fs.writeFileSync(path.join(box, 'empty.tar'), '');
+  assert.throws(() => archiveLinks(path.join(box, 'empty.tar')), MineError);
+  // Bağlantısız ağaç her sistemde açılır.
+  exportTree(repo, base, path.join(box, 'base-tree'));
+  assert.strictEqual(fs.readFileSync(path.join(box, 'base-tree', 'README.md'), 'utf8'), 'x\n');
+  assert.strictEqual(fs.existsSync(path.join(box, 'base-tree.tar')), false);
+  if (process.platform === 'win32') {
+    // Windows: arşivinde bağlantı olan commit hiç açılmaz.
+    assert.throws(() => exportTree(repo, head, path.join(box, 'tree')), MineError);
+    return;
+  }
+  // Öteki sistemlerde ağaç açılır ve arşivdeki her bağlantı gerçekten bağlantıdır; export-ignore edilen klasör yoktur.
+  exportTree(repo, head, path.join(box, 'tree'));
+  for (const [name] of entries.filter(([n]) => n !== 'docs/link')) {
+    assert.ok(fs.lstatSync(Buffer.concat([Buffer.from(path.join(box, 'tree') + path.sep), Buffer.from(name)])).isSymbolicLink(), names(name));
+  }
+  assert.strictEqual(fs.existsSync(path.join(box, 'tree', 'docs')), false);
+  assert.strictEqual(fs.existsSync(path.join(box, 'tree.tar')), false);
 });
 
 test('candidates.json: biçimi bozuk girdi hiçbir klasör oluşturulmadan reddedilir', async () => {

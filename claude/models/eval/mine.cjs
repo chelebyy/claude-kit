@@ -276,32 +276,87 @@ function sizeOf(c) {
   return 'xlarge';
 }
 
-// Ağaçtaki sembolik bağlantı girdileri (kip 120000).
-function treeLinks(repo, sha) {
-  if (!SHA_RE.test(sha)) throw new MineError('geçersiz commit kimliği');
-  return git(repo, ['ls-tree', '-r', '-z', sha]).split('\0').filter(l => l.startsWith('120000 ')).map(l => l.slice(l.indexOf('\t') + 1));
+// git archive'ın yazdığı tar dosyasındaki sembolik bağlantı girdilerinin adları (bayt olarak). Beklenen bağlantılar ağaçtan
+// değil arşivin kendisinden okunur: export-ignore ile arşive girmeyen bir bağlantı beklenmez, adlar baytları bozulmadan
+// gelir ve ağacın tamamı belleğe alınmaz. Dosya başlık başlık okunur (512 bayt), içerikler atlanır. Uzun adlar ve 8 GiB'ı
+// aşan boyutlar pax uzantı başlığındadır (tür 'x': bir sonraki girdinin path ve size alanları). Tanınmayan biçim reddedilir.
+const TAR_BLOCK = 512;
+function archiveLinks(tarFile) {
+  const fd = fs.openSync(tarFile, 'r');
+  try {
+    const total = fs.fstatSync(fd).size, head = Buffer.alloc(TAR_BLOCK), links = [];
+    const field = (from, to) => { const f = head.subarray(from, to), end = f.indexOf(0); return end < 0 ? f : f.subarray(0, end); };
+    let pos = 0, pax = {};
+    while (pos + TAR_BLOCK <= total) {
+      if (fs.readSync(fd, head, 0, TAR_BLOCK, pos) !== TAR_BLOCK) throw new MineError('arşiv okunamadı (tar)');
+      pos += TAR_BLOCK;
+      if (head.every(b => b === 0)) return links; // arşivin sonu
+      if (head.toString('latin1', 257, 262) !== 'ustar') throw new MineError('arşiv okunamadı (tar biçimi)');
+      const sizeText = field(124, 136).toString('latin1').trim();
+      if (!/^[0-7]*$/.test(sizeText)) throw new MineError('arşiv okunamadı (tar boyutu)');
+      let size = sizeText ? parseInt(sizeText, 8) : 0;
+      const type = String.fromCharCode(head[156]);
+      if (type === 'x' || type === 'g') {
+        // pax kayıtları: "<uzunluk> <anahtar>=<değer>\n"; uzunluk kaydın tamamını sayar. 'g' (genel başlık) yalnızca atlanır.
+        if (size > 16 * 1024 * 1024 || pos + size > total) throw new MineError('arşiv okunamadı (pax)');
+        const data = Buffer.alloc(size);
+        if (fs.readSync(fd, data, 0, size, pos) !== size) throw new MineError('arşiv okunamadı (pax)');
+        if (type === 'x') {
+          pax = {};
+          for (let at = 0; at < size;) {
+            const sp = data.indexOf(0x20, at), len = sp < 0 ? NaN : Number(data.toString('latin1', at, sp));
+            if (!Number.isInteger(len) || len <= sp - at + 1 || at + len > size || data[at + len - 1] !== 0x0a) throw new MineError('arşiv okunamadı (pax kaydı)');
+            const eq = data.indexOf(0x3d, sp + 1);
+            if (eq < 0 || eq >= at + len) throw new MineError('arşiv okunamadı (pax kaydı)');
+            pax[data.toString('latin1', sp + 1, eq)] = data.subarray(eq + 1, at + len - 1);
+            at += len;
+          }
+        }
+      } else {
+        if (pax.size) {
+          const text = pax.size.toString('latin1');
+          if (!/^\d+$/.test(text)) throw new MineError('arşiv okunamadı (pax boyutu)');
+          size = Number(text);
+        }
+        if (type === '2') {
+          const prefix = field(345, 500), name = field(0, 100);
+          links.push(pax.path ? Buffer.from(pax.path) : prefix.length ? Buffer.concat([prefix, Buffer.from('/'), name]) : Buffer.from(name));
+        }
+        pax = {};
+      }
+      if (!Number.isSafeInteger(size)) throw new MineError('arşiv okunamadı (tar boyutu)');
+      pos += Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+    }
+    throw new MineError('arşiv okunamadı (sonu yok)');
+  } finally { fs.closeSync(fd); }
 }
 
-// Açılan ağaçta her bağlantı girdisi gerçekten bağlantı olmalı. tar 0 ile bitip bağlantıyı düz dosyaya ya da hedefin
-// kopyasına çevirmişse testler commit'in ağacında değil, değişmiş bir ağaçta çalışırdı.
+// Açılan ağaçta arşivdeki her bağlantı girdisi gerçekten bağlantı olmalı. tar 0 ile bitip bağlantıyı düz dosyaya ya da
+// hedefin kopyasına çevirmişse testler commit'in ağacında değil, değişmiş bir ağaçta çalışırdı. Adlar bayt olarak gelir;
+// ağacın dışına çıkan ad (mutlak, boş ya da '.', '..' parçalı) kabul edilmez.
 function linksPreserved(dest, links) {
-  return links.every(rel => {
-    if (!safeRel(rel)) return false;
-    try { return fs.lstatSync(path.join(dest, rel)).isSymbolicLink(); } catch { return false; }
+  const root = Buffer.from(dest + path.sep);
+  return links.every(link => {
+    const rel = Buffer.isBuffer(link) ? link : Buffer.from(String(link));
+    const parts = rel.toString('latin1').split('/');
+    if (!rel.length || rel.includes(0) || parts.some(p => !p || p === '.' || p === '..')) return false;
+    try { return fs.lstatSync(Buffer.concat([root, rel])).isSymbolicLink(); } catch { return false; }
   });
 }
 
 function exportTree(repo, sha, dest) {
   if (!SHA_RE.test(sha)) throw new MineError('geçersiz commit kimliği');
-  const links = treeLinks(repo, sha);
-  // Windows'ta tar bağlantıyı oluşturamayabilir, dosya bağlantısı olarak açabilir ya da hedefi kopyalayabilir; hangisinin
-  // olduğu oradan güvenle ayırt edilemez. Ağacında bağlantı olan commit orada hiç açılmaz (aday "error" olur).
-  if (IS_WIN && links.length) throw new MineError('ağaçta sembolik bağlantı var; Windows\'ta açılmaz');
   fs.mkdirSync(dest, { recursive: true });
   const tar = dest + '.tar';
-  git(repo, ['archive', '--format=tar', '-o', tar, sha]);
-  const r = spawnSync(trustedTool('tar'), ['-xf', tar, '-C', dest], { windowsHide: true, env: toolEnv() });
-  fs.rmSync(tar, { force: true });
+  let links, r;
+  try {
+    git(repo, ['archive', '--format=tar', '-o', tar, sha]);
+    links = archiveLinks(tar);
+    // Windows'ta tar bağlantıyı oluşturamayabilir, dosya bağlantısı olarak açabilir ya da hedefi kopyalayabilir; hangisinin
+    // olduğu oradan güvenle ayırt edilemez. Arşivinde bağlantı olan commit orada hiç açılmaz (aday "error" olur).
+    if (IS_WIN && links.length) throw new MineError('arşivde sembolik bağlantı var; Windows\'ta açılmaz');
+    r = spawnSync(trustedTool('tar'), ['-xf', tar, '-C', dest], { windowsHide: true, env: toolEnv() });
+  } finally { fs.rmSync(tar, { force: true }); }
   if (r.error || r.status !== 0) throw new MineError('ağaç açılamadı (tar)');
   if (!linksPreserved(dest, links)) throw new MineError('ağaç açılamadı (bağlantılar korunmadı)');
 }
@@ -644,4 +699,4 @@ if (require.main === module) {
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${publicMessage(e)}`); process.exitCode = 2; });
 }
 
-module.exports = { treeLinks, linksPreserved, trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, repoPaths, killAll, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
+module.exports = { archiveLinks, linksPreserved, exportTree, trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, repoPaths, killAll, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
