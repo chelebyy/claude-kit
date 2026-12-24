@@ -3092,7 +3092,8 @@ test('OpenShell + Claude: oturum yalnızca bilinen aday türlerini kabul eder; C
 
 test('OpenShell + Claude: start-claude.cjs yalnızca yer tutucu belirteçle başlar ve Claude Code\'un ortamını kendisi kurar', () => {
   const startClaude = path.join(__dirname, 'openshell', 'start-claude.cjs');
-  const stub = 'const cp=require("child_process");cp.spawnSync=(cmd,args,opts)=>{process.stdout.write(JSON.stringify({cmd,args,env:opts.env,stdio:opts.stdio}));return{status:7}};' +
+  // own: çocuk sürecin başladığı ortam. İşletim sistemi testin verdiklerine kendi değişkenlerini ekleyebilir.
+  const stub = 'const own={...process.env};const cp=require("child_process");cp.spawnSync=(cmd,args,opts)=>{process.stdout.write(JSON.stringify({cmd,args,env:opts.env,stdio:opts.stdio,own}));return{status:7}};' +
     'process.argv=[process.argv[0],' + JSON.stringify(startClaude) + ',"-p","--model","m"];require(' + JSON.stringify(startClaude) + ');';
   const start = env => require('child_process').spawnSync(process.execPath, ['-e', stub], { encoding: 'utf8', env });
   const none = start({ HOME: '/root' });
@@ -3105,15 +3106,24 @@ test('OpenShell + Claude: start-claude.cjs yalnızca yer tutucu belirteçle baş
   assert.strictEqual(real.stdout, '');
   assert.ok(!real.stderr.includes('secret-value'));
   const placeholder = 'openshell:resolve:env:v1_CLAUDE_CODE_OAUTH_TOKEN';
-  const ok = start({ CLAUDE_CODE_OAUTH_TOKEN: placeholder, ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_BASE_URL: 'https://example.invalid',
+  const given = { CLAUDE_CODE_OAUTH_TOKEN: placeholder, ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_BASE_URL: 'https://example.invalid',
     CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CONFIG_DIR: '/elsewhere', DISABLE_UPDATES: '0', ENABLE_CLAUDEAI_MCP_SERVERS: 'true',
-    NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', HOME: '/root', PATH: '/evil' });
+    // Betiğin kendisinin yeniden yazmadığı adlar: DISABLE_ ve ENABLE_ öneklerinin gerçekten atıldığını bunlar ölçer.
+    DISABLE_ANYTHING_ELSE: '0', ENABLE_ANYTHING_ELSE: 'true',
+    NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', HOME: '/root', PATH: '/evil' };
+  const ok = start(given);
   assert.strictEqual(ok.status, 7, ok.stderr);
   const got = JSON.parse(ok.stdout);
   assert.strictEqual(got.cmd, osb.IMAGE_CLAUDE);
   assert.deepStrictEqual(got.args, ['-p', '--model', 'm']);
   assert.strictEqual(got.stdio, 'inherit');
-  assert.deepStrictEqual(got.env, { NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', CLAUDE_CODE_OAUTH_TOKEN: placeholder,
+  // Testin verdiği her değişken çocuğa değişmeden ulaşmış olmalı. Çocuğun ortamındaki geri kalanı işletim sistemi eklemiştir
+  // (macOS: __CF_USER_TEXT_ENCODING; Windows: SYSTEMROOT, USERPROFILE ve benzerleri; Linux: hiçbiri). Bunlar atılan dört önekten
+  // birini taşımaz ve betik onları aynen geçirir; bunların dışında ortam tam olarak aşağıdaki değerlerdir.
+  for (const [k, v] of Object.entries(given)) assert.strictEqual(got.own[k], v, k);
+  const added = Object.fromEntries(Object.entries(got.own).filter(([k]) => !Object.prototype.hasOwnProperty.call(given, k)));
+  for (const k of Object.keys(added)) assert.doesNotMatch(k, /^(ANTHROPIC_|CLAUDE_|DISABLE_|ENABLE_)/);
+  assert.deepStrictEqual(got.env, { ...added, NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', CLAUDE_CODE_OAUTH_TOKEN: placeholder,
     HOME: osb.SB_HOME, CLAUDE_CONFIG_DIR: osb.SB_HOME + '/.claude', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_UPDATES: '1',
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_ARTIFACT: '1',
     PATH: '/usr/local/node/bin:/usr/local/bin:/usr/bin:/bin' });
