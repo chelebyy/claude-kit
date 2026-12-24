@@ -2557,6 +2557,55 @@ test('OpenShell: uçtan uca çalıştırma, sağlayıcılı sandbox silinemeyinc
   }
 });
 
+test('OpenShell: --stop-on-unmeasured ile duran çalıştırmada oturum kapatılamazsa hata durma koduyla (3) bitmez', () => {
+  const env = osEnv({ deleteWaitMs: 300 });
+  const set = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-set-'));
+  const resultsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-results-'));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  const argvSaved = process.argv;
+  const logSaved = console.log, errSaved = console.error;
+  const errors = [];
+  try {
+    fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(set, 'fix-pagination'), { recursive: true });
+    fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
+    fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
+    testHooks.registryPath = path.join(codexHome, 'registry.json');
+    testHooks.platform = process.platform === 'win32' ? 'win32' : 'linux';
+    // Oturum her şeyi temizler, ama kapatma yine de hata bildirir (silindiği doğrulanamayan bir sandbox gibi).
+    testHooks.openshellSession = o => {
+      const s = env.make(o);
+      const close = s.close.bind(s);
+      s.close = () => { close(); throw new Error('OpenShell cleanup failed: test'); };
+      return s;
+    };
+    process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
+      '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', codexHome, '--tasks', set, '--results', resultsRoot, '--repeats', '2', '--stop-on-unmeasured'];
+    console.log = () => {};
+    console.error = m => errors.push(String(m));
+    let thrown = null;
+    withEnv({ FAKE_MODE: 'crash-no-answer' }, () => { try { runModule.main(); } catch (e) { thrown = e; } });
+    console.log = logSaved;
+    console.error = errSaved;
+    assert.ok(thrown, 'çalıştırma hata vermeliydi');
+    assert.match(thrown.message, /OpenShell cleanup failed: test/);
+    assert.notStrictEqual(thrown.exitCode, runModule.STOPPED_EXIT, 'kapatma hatası durma koduyla gizlenmemeli');
+    // Durma bilgisi kaybolmaz: ayrıca yazılır; ikinci deneme başlamamıştır.
+    assert.ok(errors.some(e => /stopped after fix-pagination#1/.test(e)), JSON.stringify(errors));
+    const out = path.join(resultsRoot, fs.readdirSync(resultsRoot).find(d => d !== 'runs.jsonl'));
+    const s = JSON.parse(fs.readFileSync(path.join(out, 'summary.json'), 'utf8'));
+    assert.deepStrictEqual(s.tasks.map(r => [r.run || 1, r.pass]), [[1, null]]);
+  } finally {
+    console.log = logSaved;
+    console.error = errSaved;
+    process.argv = argvSaved;
+    delete testHooks.platform;
+    delete testHooks.registryPath;
+    delete testHooks.openshellSession;
+    for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });
+    env.cleanup();
+  }
+});
+
 test('OpenShell: validate-tasks kontrol sandbox\'ı silinemezse görevi geçirmez', () => {
   const env = osEnv({ deleteWaitMs: 300 });
   try {

@@ -6,6 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const path = require('path');
 const run = require('./run.cjs');
 const round = require('./round.cjs');
@@ -42,6 +43,8 @@ function go(t, env, ...args) {
   for (const [k, v] of Object.entries(vars)) { saved[k] = process.env[k]; process.env[k] = v; }
   const log = console.log, err = console.error;
   let out = '', errors = '';
+  // round.cjs model kaydını run.cjs'in okuduğu yerden okur (kısıtlı roller); testte geçici kayıt.
+  run.testHooks.registryPath = t.registry;
   console.log = s => { out += s + '\n'; };
   console.error = s => { errors += s + '\n'; };
   try {
@@ -49,6 +52,7 @@ function go(t, env, ...args) {
     return { code, report: JSON.parse(out), errors };
   } finally {
     console.log = log; console.error = err;
+    delete run.testHooks.registryPath;
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 }
@@ -86,7 +90,9 @@ test('--dry-run: planı yazar, hiçbir şey çalıştırmaz ve yazmaz', () => {
     const { code, report } = go(t, {}, '--dry-run');
     assert.strictEqual(code, 0);
     assert.deepStrictEqual(report.runs.map(r => r.dir), ['2026-01-05-claude-haiku-5-5-low', '2026-01-05-gpt-fake-model-low']);
-    assert.ok(report.runs.every(r => r.argv.includes('--stop-on-unmeasured') && r.argv[r.argv.indexOf('--date') + 1] === '2026-01-05'));
+    assert.strictEqual(report.date, '2026-01-05');
+    assert.strictEqual(report.started, false);
+    assert.ok(report.runs.every(r => r.argv === undefined), 'plan yerel yol taşıyan argüman listesi yazmamalı');
     assert.deepStrictEqual(calls(t), []);
     assert.deepStrictEqual(fs.readdirSync(t.results), []);
   } finally { delete round.testHooks.today; t.done(); }
@@ -133,20 +139,20 @@ test('kota koruması: ölçülmeyen ilk denemede koşu durur, kalan denemeler ha
     assert.deepStrictEqual(wait.report.runs.map(r => r.status), ['waiting']);
     assert.strictEqual(calls(t).length, n, 'run.cjs başlatılmamalıydı');
     // Sınır sürerken açılırsa: aynı denemenin ikinci son mesajsız çıkışı model başarısızlığıdır (hak deneme başına birdir,
-    // durmak onu geri vermez); sıradaki deneme "ölçülmedi" olur ve koşu yine durur. Bir sürdürmede en çok bir deneme yanar.
+    // durmak onu geri vermez) ve koşu yine orada durur: sıradaki deneme başlamaz. Bir sürdürmede en çok bir deneme yanar.
     const burn = go(t, { FAKE_MODE_CLAUDE: 'claude-error' }, '--resume-provider', 'claude');
     assert.strictEqual(burn.code, round.STOPPED_EXIT);
     const s = summaryIn(t, dir);
-    assert.deepStrictEqual(attempts(s), ['fix-pagination#1:false', 'fix-pagination#2:null']);
+    assert.deepStrictEqual(attempts(s), ['fix-pagination#1:false'], '2. deneme başlamamalıydı');
     assert.strictEqual(s.tasks.find(r => (r.run || 1) === 1).noFinalMessageTwice, true);
     // Sınır kalkınca: kalan deneme ölçülür, ölçülmüş başarısızlık yeniden çalışmaz.
     const done = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }, '--resume-provider', 'claude');
     assert.strictEqual(done.code, 0);
     assert.deepStrictEqual(attempts(summaryIn(t, dir)), ['fix-pagination#1:false', 'fix-pagination#2:true']);
     const ev = events(t).map(e => (e.event.startsWith('provider-') ? `${e.event}:${e.provider}` : e.status ? `${e.event}:${e.status}` : e.event));
-    assert.deepStrictEqual(ev, ['round-start', 'run-start', 'run-end:stopped', 'provider-stopped:claude', 'round-end:stopped',
+    assert.deepStrictEqual(ev, ['round-start', 'run-start', 'run-end:stopped', 'round-end:stopped',
       'round-end:stopped',
-      'provider-resumed:claude', 'run-start', 'run-end:stopped', 'provider-stopped:claude', 'round-end:stopped',
+      'provider-resumed:claude', 'run-start', 'run-end:stopped', 'round-end:stopped',
       'provider-resumed:claude', 'run-start', 'run-end:done', 'round-end:done']);
   } finally { delete round.testHooks.today; t.done(); }
 });
@@ -287,7 +293,28 @@ test('run.cjs --date: sonuç klasörünün gününü sabitler; bozuk ya da gelec
   assert.strictEqual(run.resultDirName({ model: 'm', effort: 'high', cyber: 'standard', split: 'frozen', backend: 'openshell' }, '2026-01-05'), '2026-01-05-m-high-standard-frozen-openshell');
 });
 
+test('run.cjs: hangi sonuçtan sonra durulur ve kapatma hatası hangi çıkış kodunu verir', () => {
+  // Kontrol sonucuna dayanmayan her sonuç durdurur; kontrolün verdiği başarı ve başarısızlık durdurmaz.
+  for (const r of [{ pass: null }, { pass: false, timedOutTwice: true }, { pass: false, noFinalMessageTwice: true }, { pass: false, errorAfterModelTwice: true }]) {
+    assert.strictEqual(run.endedWithoutCheck(r), true, JSON.stringify(r));
+  }
+  for (const r of [{ pass: true }, { pass: false }, { pass: false, timedOut: true }]) assert.strictEqual(run.endedWithoutCheck(r), false, JSON.stringify(r));
+  // Oturum kapatılamadıysa: durma (3) kapatma hatasını gizlemez; başka bir hata olduğu gibi kalır.
+  const err = console.error;
+  console.error = () => {};
+  try {
+    const close = new Error('cleanup failed');
+    const stop = Object.assign(new Error('stopped'), { exitCode: run.STOPPED_EXIT });
+    const other = new Error('boom');
+    assert.strictEqual(run.closeFailure(null, close), close);
+    assert.strictEqual(run.closeFailure(stop, close), close);
+    assert.strictEqual(close.exitCode, undefined);
+    assert.strictEqual(run.closeFailure(other, close), other);
+  } finally { console.error = err; }
+});
+
 // run.cjs'in iki seçeneği doğrudan (round.cjs olmadan), ayrı bir süreçte: çıkış kodu ve diske yazılanlar.
+// Yardımcı betik çıkış kodunu kendisi belirlemez, run.cjs'in komut satırı girişini (cli) çağırır.
 function runDirect(t, mode, ...args) {
   const { spawnSync } = require('child_process');
   return spawnSync(process.execPath, [round.testHooks.runner, '--model', 'claude-haiku-5-5', '--effort', 'low', '--tasks', t.tasks, '--results', t.results, '--repeats', '2', ...args],
@@ -324,5 +351,207 @@ test('run.cjs --stop-on-unmeasured: ilk ölçülmeyen denemede 3 koduyla durur; 
       assert.strictEqual(all.status, 0, all.stderr);
       assert.deepStrictEqual(attempts(summaryIn(t2, '2026-01-05-claude-haiku-5-5-low')), ['fix-pagination#1:null', 'fix-pagination#2:null']);
     } finally { t2.done(); }
+  } finally { t.done(); }
+});
+
+// --- İlk inceleme turunun bulguları: her test, düzeltmeden önceki kodda başarısızdır ---
+const logPath = t => path.join(t.results, 'round-test-round.jsonl');
+const digestOf = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const OTHER = { model: 'claude-other-1', effort: 'low' };
+
+test('yarım kalan koşu (başı yazılmış, sonu yazılmamış) sağlayıcısını durdurur: açılmadan yeniden başlamaz', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    // Tur süreci koşunun ortasında öldü: günlükte run-start var, run-end yok.
+    fs.writeFileSync(logPath(t), [{ event: 'round-start', round: 'test-round', manifest: digestOf(t.manifest), date: '2026-01-05', runs: 1 },
+      { event: 'run-start', index: 0, model: CLAUDE.model, effort: 'low', provider: 'claude', dir: '2026-01-05-claude-haiku-5-5-low' }].map(e => JSON.stringify(e) + '\n').join(''));
+    const wait = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' });
+    assert.strictEqual(wait.code, round.STOPPED_EXIT);
+    assert.deepStrictEqual(wait.report.runs.map(r => r.status), ['waiting']);
+    assert.match(wait.report.runs[0].reason, /yarım kaldı/);
+    assert.deepStrictEqual(calls(t), [], 'sağlayıcı açılmadan koşu başlamamalıydı');
+    const done = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }, '--resume-provider', 'claude');
+    assert.strictEqual(done.code, 0);
+    assert.deepStrictEqual(done.report.runs.map(r => [r.status, r.passed]), [['done', 2]]);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('tek görevlik koşu (task): aynı günün klasöründeki başka görevlerin ölçülmemiş sonuçları koşuyu hatalı saydırmaz', () => {
+  const t = setup([{ ...CLAUDE, task: 'fix-pagination' }]);
+  try {
+    fs.cpSync(path.join(tasksDir, 'review-readonly'), path.join(t.tasks, 'review-readonly'), { recursive: true });
+    // Aynı gün, aynı model: başka bir görevin iki denemesi "ölçülmedi" kalmış.
+    const pre = runDirect(t, 'claude-error', '--task', 'review-readonly', '--date', '2026-01-05');
+    assert.strictEqual(pre.status, 0, pre.stderr);
+    round.testHooks.today = '2026-01-05';
+    const r = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' });
+    assert.strictEqual(r.code, 0, JSON.stringify(r.report));
+    assert.deepStrictEqual(r.report.runs.map(x => [x.status, x.passed, x.failed, x.notMeasured, x.total]), [['done', 2, 0, 0, 2]]);
+    assert.deepStrictEqual(attempts(summaryIn(t, '2026-01-05-claude-haiku-5-5-low')),
+      ['fix-pagination#1:true', 'fix-pagination#2:true', 'review-readonly#1:null', 'review-readonly#2:null']);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('tur günlüğü bir bağlantıysa tur başlamaz ve bağlantının gösterdiği dosyaya yazılmaz', ctx => {
+  const t = setup([CLAUDE]);
+  try {
+    const outside = path.join(t.base, 'outside.txt');
+    fs.writeFileSync(outside, 'dokunma\n');
+    try { fs.symlinkSync(outside, logPath(t)); } catch (e) { if (e.code === 'EPERM') { ctx.skip('bu hesap bağlantı oluşturamıyor'); return; } throw e; }
+    assert.throws(() => go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }), /normal bir dosya değil/);
+    assert.throws(() => go(t, {}, '--dry-run'), /normal bir dosya değil/);
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'dokunma\n');
+    assert.deepStrictEqual(calls(t), []);
+    assert.ok(!fs.existsSync(path.join(t.results, 'round-test-round.lock')), 'kilit bırakılmalı');
+  } finally { t.done(); }
+});
+
+test('kota koruması: kontrol sonucuna dayanmayan başarısızlık (ikinci son mesajsız çıkış) da koşuyu durdurur', () => {
+  const t = setup([CLAUDE]);
+  try {
+    // Düz bir run.cjs çalıştırması sınıra takılmış: iki deneme de "ölçülmedi" ve haklarını kullanmış.
+    const pre = runDirect(t, 'claude-error', '--date', '2026-01-05');
+    assert.strictEqual(pre.status, 0, pre.stderr);
+    const dir = '2026-01-05-claude-haiku-5-5-low';
+    assert.deepStrictEqual(attempts(summaryIn(t, dir)), ['fix-pagination#1:null', 'fix-pagination#2:null']);
+    // Sınır sürerken tur başlıyor: ilk deneme başarısızlığa döner ve koşu orada durur; ikinci deneme yanmaz.
+    round.testHooks.today = '2026-01-05';
+    const r = go(t, { FAKE_MODE_CLAUDE: 'claude-error' });
+    assert.strictEqual(r.code, round.STOPPED_EXIT, JSON.stringify(r.report));
+    assert.deepStrictEqual(attempts(summaryIn(t, dir)), ['fix-pagination#1:false', 'fix-pagination#2:null'], 'ikinci deneme yanmamalıydı');
+    assert.deepStrictEqual(r.report.runs.map(x => x.status), ['stopped']);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('çalıştırıcının commit\'i tur sürerken değişirse tur, sağlayıcı açılmadan ve hiçbir koşu başlamadan durur', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-error' }).code, round.STOPPED_EXIT);
+    const n = calls(t).length;
+    run.testHooks.gitRun = () => ({ status: 0, stdout: 'b'.repeat(40) + '\n' });
+    assert.throws(() => go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }, '--resume-provider', 'claude'), /başka bir commit/);
+    assert.strictEqual(calls(t).length, n, 'koşu başlamamalıydı');
+    assert.ok(!events(t).some(e => e.event === 'provider-resumed'), 'sağlayıcı açılmış sayılmamalı');
+    assert.ok(!fs.existsSync(path.join(t.results, 'round-test-round.lock')), 'kilit bırakılmalı');
+  } finally { delete run.testHooks.gitRun; delete round.testHooks.today; t.done(); }
+});
+
+test('durmuş sağlayıcının bitmiş koşusu raporda bitmiş görünür, bekleyen değil', () => {
+  const t = setup([CLAUDE, OTHER]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    const by = JSON.stringify({ [CLAUDE.model]: 'claude-fix', [OTHER.model]: 'claude-error' });
+    const first = go(t, { FAKE_MODE_BY_MODEL: by });
+    assert.deepStrictEqual(first.report.runs.map(r => r.status), ['done', 'stopped']);
+    const n = calls(t).length;
+    const again = go(t, { FAKE_MODE_BY_MODEL: by });
+    assert.strictEqual(again.code, round.STOPPED_EXIT);
+    assert.deepStrictEqual(again.report.runs.map(r => [r.status, r.passed, r.total]), [['done', 2, 2], ['waiting', undefined, undefined]]);
+    assert.strictEqual(calls(t).length, n, 'hiçbir koşu yeniden başlamamalıydı');
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('--dry-run: başlamış turda sabit günü gösterir ve değişmiş manifesti reddeder; hiçbir şey yazmaz', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-error' }).code, round.STOPPED_EXIT);
+    const before = fs.readFileSync(logPath(t), 'utf8');
+    round.testHooks.today = '2026-01-07';
+    const d = go(t, {}, '--dry-run');
+    assert.strictEqual(d.code, 0);
+    assert.strictEqual(d.report.date, '2026-01-05');
+    assert.deepStrictEqual(d.report.runs.map(r => r.dir), ['2026-01-05-claude-haiku-5-5-low']);
+    t.write([CLAUDE, OTHER]);
+    assert.throws(() => go(t, {}, '--dry-run'), /manifest tur başladıktan sonra değişmiş/);
+    assert.strictEqual(fs.readFileSync(logPath(t), 'utf8'), before, 'günlük değişmemeli');
+    assert.ok(!fs.existsSync(path.join(t.results, 'round-test-round.lock')));
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('manifestteki göreli yollar manifest dosyasının klasörüne göre çözülür (çalışma klasörüne göre değil)', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    const sub = path.join(t.base, 'turlar');
+    fs.mkdirSync(sub);
+    const manifest = path.join(sub, 'round.json');
+    fs.writeFileSync(manifest, JSON.stringify({ name: 'test-round', tasks: '../tasks', results: '../results', repeats: 2, runs: [CLAUDE] }));
+    const r = go({ ...t, manifest }, { FAKE_MODE_CLAUDE: 'claude-fix' });
+    assert.strictEqual(r.code, 0);
+    assert.ok(fs.existsSync(logPath(t)), 'günlük manifestin gösterdiği sonuç kökünde olmalı');
+    assert.deepStrictEqual(attempts(summaryIn(t, '2026-01-05-claude-haiku-5-5-low')), ['fix-pagination#1:true', 'fix-pagination#2:true']);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('run.cjs --date değersiz verilirse reddedilir (sessizce bugüne düşmez)', () => {
+  const base = ['--model', 'claude-haiku-5-5', '--effort', 'low'];
+  assert.throws(() => run.parseArgs([...base, '--date']), /--date/);
+});
+
+test('reuseProblem: aynı denemeyi iki kez taşıyan özet reddedilir', () => {
+  const env = { runner: { commit: 'a'.repeat(40), digest: '1'.repeat(64) }, taskSet: { digest: '2'.repeat(64) } };
+  const plan = { model: 'm', effort: 'high', tier: null, cyberAccessProgram: null, split: null, repeats: 2, environment: env, taskVersions: {}, attempts: ['t1#1', 't1#2'] };
+  const stored = tasks => ({ model: 'm', effort: 'high', repeats: 2, environment: env, taskVersions: {}, tasks });
+  assert.strictEqual(round.reuseProblem(stored([{ id: 't1', run: 1, pass: true }, { id: 't1', run: 2, pass: false }]), plan), null);
+  assert.match(round.reuseProblem(stored([{ id: 't1', run: 1, pass: true }, { id: 't1', run: 1, pass: null }, { id: 't1', run: 2, pass: true }]), plan), /yinelenen deneme: t1#1/);
+});
+
+test('kısıtlı roldeki Codex modeli (security, advisor, scene-author) turda çalıştırılmaz; bitmiş sonucu yeniden kullanılabilir', () => {
+  const t = setup([CODEX]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    for (const role of ['security', 'advisor', 'scene-author']) {
+      fs.writeFileSync(t.registry, JSON.stringify({ codex: { 'gpt-fake-model': { status: 'approved', role, cyberAccessProgram: 'p' } } }));
+      assert.throws(() => go(t, { FAKE_MODE_CODEX: 'fix' }), new RegExp(`runs\\[0\\]: gpt-fake-model kayıtta ${role} rolünde`));
+      assert.throws(() => go(t, {}, '--dry-run'), /rolünde/);
+    }
+    assert.deepStrictEqual(calls(t), [], 'hiçbir koşu başlamamalı');
+    assert.deepStrictEqual(fs.readdirSync(t.results), [], 'sonuç köküne hiçbir şey yazılmamalı');
+    // Onaylı ama kısıtlı olmayan rol ve onaysız kayıt engel değildir.
+    fs.writeFileSync(t.registry, JSON.stringify({ codex: { 'gpt-fake-model': { status: 'candidate', role: 'security' } } }));
+    assert.strictEqual(go(t, {}, '--dry-run').code, 0);
+    // "reuse" modeli başlatmaz: kısıtlı rol engel değildir (klasör yoksa yeniden kullanım kendi kuralıyla reddedilir).
+    fs.writeFileSync(t.registry, JSON.stringify({ codex: { 'gpt-fake-model': { status: 'approved', role: 'security', cyberAccessProgram: 'p' } } }));
+    t.write([{ ...CODEX, reuse: path.join(t.base, 'yok') }]);
+    const r = go(t, {});
+    assert.strictEqual(r.code, 1);
+    assert.deepStrictEqual(r.report.runs.map(x => x.status), ['reuse-refused']);
+    // Kayıt okunamıyorsa tur başlamaz.
+    fs.writeFileSync(t.registry, '{bozuk');
+    assert.throws(() => go(t, {}), /registry could not be read/);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('rapor ve --dry-run çıktısı yerel yol taşımaz', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    const dry = go(t, {}, '--dry-run');
+    assert.ok(!JSON.stringify(dry.report).includes(t.base), JSON.stringify(dry.report));
+    const r = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' });
+    assert.strictEqual(r.code, 0);
+    assert.ok(!JSON.stringify(r.report).includes(t.base), JSON.stringify(r.report));
+    assert.deepStrictEqual(r.report.runs.map(x => x.dir), ['2026-01-05-claude-haiku-5-5-low']);
+    // Yeniden kullanılan klasör de adıyla görünür.
+    round.testHooks.today = '2026-01-09';
+    fs.writeFileSync(t.manifest, JSON.stringify({ name: 'test-round-2', tasks: t.tasks, results: t.results, repeats: 2,
+      runs: [{ ...CLAUDE, reuse: path.join(t.results, '2026-01-05-claude-haiku-5-5-low') }] }));
+    const again = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' });
+    assert.strictEqual(again.code, 0);
+    assert.ok(!JSON.stringify(again.report).includes(t.base), JSON.stringify(again.report));
+    assert.ok(!fs.readFileSync(path.join(t.results, 'round-test-round-2.jsonl'), 'utf8').includes(t.base), 'günlük de yol taşımamalı');
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('test yardımcısı OpenShell arka ucunu çalıştırmaz', () => {
+  const t = setup([CLAUDE]);
+  try {
+    const r = runDirect(t, 'claude-fix', '--backend', 'openshell', '--openshell-image', 'x');
+    assert.strictEqual(r.status, 2);
+    assert.match(r.stderr, /fake-run\.test-helper: --backend is not allowed/);
+    assert.deepStrictEqual(fs.readdirSync(t.results), []);
   } finally { t.done(); }
 });

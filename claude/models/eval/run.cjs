@@ -56,7 +56,10 @@ function parseArgs(argv) {
     else if (k === '--untrusted') a.untrusted = true;
     else if (k === '--stop-on-unmeasured') a.stopOnUnmeasured = true;
     else if (k === '--plan') a.plan = true;
-    else if (k === '--date') a.date = argv[++i];
+    else if (k === '--date') {
+      a.date = argv[++i];
+      if (a.date === undefined) throw new Error('--date: YYYY-AA-GG biçiminde bir gün ister');
+    }
     else if (['--model', '--effort', '--tier', '--task'].includes(k)) a[k.slice(2)] = argv[++i];
     else if (k === '--cyber-access-program') a.cyber = argv[++i];
     else if (k === '--split') a.split = argv[++i];
@@ -2066,10 +2069,25 @@ function main() {
   let failure = null;
   try { mainRun(a); } catch (e) { failure = e; }
   if (a.openshell) {
-    try { a.openshell.close(); } catch (e) { if (failure) console.error(`model-eval: ${e.message}`); else failure = e; }
+    try { a.openshell.close(); } catch (e) { failure = closeFailure(failure, e); }
   }
   if (failure) throw failure;
 }
+// Oturum kapatılamadıysa (silinemeyen sandbox ya da aktarma klasörü) hangi hata çalıştırmanın sonucu olur?
+// Çalıştırma zaten bir hatayla bittiyse o hata kalır, kapatma hatası ayrıca yazılır. Çalıştırma yalnızca durduysa
+// (--stop-on-unmeasured, çıkış kodu 3) kapatma hatası öne geçer: 3 kodu "sağlayıcı durdu, öteki koşular sürebilir"
+// demektir ve temizlenemeyen bir oturumu gizlememelidir.
+function closeFailure(failure, closeError) {
+  if (!failure) return closeError;
+  if (failure.exitCode === STOPPED_EXIT) { console.error(`model-eval: ${failure.message}`); return closeError; }
+  console.error(`model-eval: ${closeError.message}`);
+  return failure;
+}
+// --stop-on-unmeasured hangi denemeden sonra durur? Kontrol sonucuna dayanmayan her sonuçtan sonra: "ölçülmedi"
+// (pass null) ya da aynı denemede ikinci kez görülen süre aşımı, son mesajsız çıkış ya da model başladıktan sonraki
+// hata (pass false, ama kontrol çalışmadı). Karar çalıştırıcının kendi sonuç alanlarına bakar, çıktıdaki metne değil;
+// denemenin kaydı değişmez ve deneme hak kazanmaz.
+const endedWithoutCheck = r => r.pass === null || Boolean(r.timedOutTwice || r.noFinalMessageTwice || r.errorAfterModelTwice);
 
 function mainRun(a) {
   const tasksRoot = a.tasksDir || path.join(ROOT, 'tasks');
@@ -2133,14 +2151,14 @@ function mainRun(a) {
       if (!a.dryRun) fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(summarize(), null, 2) + '\n');
       // OpenShell: sağlayıcılı bir aday sandbox'ının silindiği doğrulanamadıysa çalıştırma durur (yeni sandbox açılmaz).
       if (a.openshell && a.openshell.halted) throw new Error(`OpenShell: ${a.openshell.halted}; the run stopped. Delete the sandbox (openshell sandbox list) and rerun.`);
-      // --stop-on-unmeasured: "ölçülmedi" biten denemeden sonra sıradaki başlamaz. Karar yalnızca denemenin sonucuna
-      // (pass null) bakar, çıktıdaki metne değil; deneme her zamanki kurallarla kaydedilmiştir, hak kazanmaz.
-      if (a.stopOnUnmeasured && !a.dryRun && r.pass === null) { stoppedAt = `${t.id}#${k}`; break; }
+      // --stop-on-unmeasured: kontrol sonucuna dayanmadan biten denemeden sonra sıradaki başlamaz (endedWithoutCheck).
+      // Deneme her zamanki kurallarla kaydedilmiştir, hak kazanmaz.
+      if (a.stopOnUnmeasured && !a.dryRun && endedWithoutCheck(r)) { stoppedAt = `${t.id}#${k}`; break; }
     }
     if (!a.dryRun) logRun(path.dirname(outDir), { event: 'end', ...runInfo, passed: results.filter(r => r.pass === true).length, notMeasured: results.filter(r => r.pass === null).length,
       ...(stoppedAt ? { stoppedAt } : {}) });
     if (stoppedAt) {
-      const e = new Error(`stopped after ${stoppedAt}: the attempt was not measured (--stop-on-unmeasured). Read the cause in ${path.basename(outDir)}/summary.json and its .stderr.txt file before rerunning.`);
+      const e = new Error(`stopped after ${stoppedAt}: the attempt ended without a check result (--stop-on-unmeasured). Read the cause in ${path.basename(outDir)}/summary.json and its .stderr.txt file before rerunning.`);
       e.exitCode = STOPPED_EXIT;
       throw e;
     }
@@ -2150,11 +2168,15 @@ function mainRun(a) {
   console.log(JSON.stringify(summarize(), null, 2));
 }
 
-if (require.main === module) {
+// Komut satırı girişi: hata mesajı ve çıkış kodu (durma 3, öteki hatalar 1) burada belirlenir.
+function cli() {
   try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(e.exitCode || 1); }
+}
+if (require.main === module) {
+  cli();
 } else {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
-  module.exports = { main, resultDirName, STOPPED_EXIT, checkDate, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
+  module.exports = { main, cli, closeFailure, endedWithoutCheck, resultDirName, STOPPED_EXIT, checkDate, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
     RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }
