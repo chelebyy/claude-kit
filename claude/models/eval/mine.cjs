@@ -119,10 +119,11 @@ function trustedPath(envPath) {
   const key = String(envPath || '');
   if (!pathCache.has(key)) {
     // PATH'e denetlenen gerçek yol yazılır, özgün girdi değil: girdi bir bağlantıysa denetimden sonra başka yere çevrilebilirdi.
+    // Gerçek yolunda ayırıcı (':') olan klasör atılır: PATH'e yazılsa iki girdiye bölünür, parçaların hiçbiri denetlenmemiş olurdu.
     const dirs = key.split(path.delimiter).map(dir => {
       if (!dir || !path.isAbsolute(dir)) return null;
       if (IS_WIN) return dir;
-      try { const real = fs.realpathSync.native(dir); return fs.statSync(real).isDirectory() && closedToOthers(real) ? real : null; } catch { return null; }
+      try { const real = fs.realpathSync.native(dir); return !real.includes(path.delimiter) && fs.statSync(real).isDirectory() && closedToOthers(real) ? real : null; } catch { return null; }
     }).filter(Boolean);
     pathCache.set(key, [...new Set(dirs)].join(path.delimiter));
   }

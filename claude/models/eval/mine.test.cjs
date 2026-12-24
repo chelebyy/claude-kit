@@ -421,16 +421,25 @@ test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık 
   const { repo, pr, g, write } = makeRepo();
   const outside = tmp('mine-outside-');
   fs.writeFileSync(path.join(outside, 'data.js'), 'keep');
-  // Önceki ağaçta __fixtures__ dışarıyı gösteren bir bağlantı; PR onu gerçek bir klasöre çevirir.
-  if (!link(outside, path.join(repo, '__fixtures__'), process.platform === 'win32' ? 'junction' : 'dir')) return;
-  g('add', '-A'); g('commit', '-q', '-m', 'link');
+  // Önceki ağaçta __fixtures__ dışarıyı gösteren bir bağlantı; PR onu gerçek bir klasöre çevirir. Bağlantı girdisi dosya
+  // sistemi üzerinden değil doğrudan dizine yazılır (kip 120000): Windows'ta git bir junction'ı bağlantı olarak değil
+  // klasör olarak kaydeder, önceki ağaçta bağlantı hiç oluşmaz ve test bağlantı durumunu ölçmeden geçerdi.
+  const out = (args, input) => {
+    const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true, input });
+    assert.strictEqual(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  g('update-index', '--add', '--cacheinfo', `120000,${out(['hash-object', '-w', '--stdin'], outside)},__fixtures__`);
+  g('commit', '-q', '-m', 'link');
   g('checkout', '-q', '-b', 'b1');
-  g('rm', '-q', '--cached', '__fixtures__'); fs.rmSync(path.join(repo, '__fixtures__'), { recursive: true, force: true });
   write('__fixtures__/data.js', 'exports.v = 2;\n');
   write('src/lib.js', 'exports.value = () => 2;\nexports.add = (a, b) => a + b;\n');
   write('src/v.test.js', "const l = require('./lib.js'), d = require('../__fixtures__/data.js');\ntest('v', () => { if (l.value() !== d.v) throw new Error('x'); });\n");
   g('add', '-A'); g('commit', '-q', '-m', 'work'); g('checkout', '-q', 'main');
   g('merge', '-q', '--no-ff', 'b1', '-m', 'Merge pull request #1 from o/b1');
+  // Ölçülen durum gerçekten kuruldu: önceki ağaçta bağlantı, PR'ın ağacında klasör.
+  assert.match(out(['ls-tree', 'HEAD^1', '__fixtures__']), /^120000 blob /);
+  assert.match(out(['ls-tree', 'HEAD', '__fixtures__']), /^040000 tree /);
   const deps = fakeDeps();
   const before = fs.readdirSync(deps);
   const results = await validate(repo, mine(repo), { deps, work: tmp('mine-work-'), repeats: 1, jobs: 1 });
@@ -605,6 +614,15 @@ test('araçlar: git ve tar\'a yönlendiren ortam değişkenleri geçmez, PATH s�
     fs.writeFileSync(file, '');
     assert.strictEqual(trustedPath([alias, closed, file].join(':')), closed);
     assert.strictEqual(toolEnv({ PATH: alias }).PATH, closed);
+    // Gerçek yolunda ':' olan klasör PATH'e yazılamaz: yazılsaydı iki girdiye bölünür ve ikinci parça (burada
+    // başkalarının yazabildiği klasör) hiç denetlenmeden PATH'e girerdi.
+    const colon = path.join(tmp('mine-env-colon-'), 'p:' + open);
+    fs.mkdirSync(colon, { recursive: true });
+    const viaColon = path.join(tmp('mine-env-alias2-'), 'current');
+    fs.symlinkSync(colon, viaColon);
+    assert.strictEqual(closedToOthers(colon), true);
+    assert.strictEqual(trustedPath([viaColon, closed].join(':')), closed);
+    assert.ok(!toolEnv({ PATH: viaColon }).PATH.split(':').includes(open));
   }
   const { repo, pr } = makeRepo();
   pr(1, 'o/fix', { 'src/lib.js': 'exports.value = () => 3;\n', 'src/v.test.js': "test('v', () => {});\n" });
