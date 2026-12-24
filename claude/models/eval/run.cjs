@@ -4,9 +4,17 @@
 //   node claude/models/eval/run.cjs --model <slug> --effort <efor> --tier <fast|default>
 //     [--cyber-access-program <standard|daybreak_blue|daybreak_red>] [--task <id>] [--split <dev|frozen>]
 //     [--repeats <1-10>] [--tasks <görev-klasörü>] [--results <sonuç-klasörü>] [--dry-run] [--untrusted]
+//     [--date <YYYY-AA-GG>] [--stop-on-unmeasured] [--plan]
 //     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör; yalnızca Codex adayı>
 //       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu; yalnızca Windows>]
 //       [--openshell-provider <sağlayıcı, varsayılan Codex adayında codex-eval, Claude adayında claude-eval>]
+// --date: sonuç klasörünün adındaki gün (varsayılan bugün, UTC). Başka bir gün süren bir çalıştırma, başladığı günün
+// klasörüne bununla devam eder; ortam ve görev sürümü denetimleri aynen uygulanır. Gelecek bir gün reddedilir.
+// --stop-on-unmeasured: bir deneme "ölçülmedi" bitince sıradaki denemeye geçmez, 3 koduyla çıkar (kota koruması:
+// kullanım sınırı ya da ortam arızası sürerken kalan denemeler haklarını harcamasın). Çıktı metnine bakmaz ve hiçbir
+// denemeye hak kazandırmaz.
+// --plan: hiçbir deneme çalıştırmaz ve sonuç klasörü açmaz; ortam kaydını ve planlanan denemeleri JSON olarak yazar
+// (round.cjs eski bir sonucun bugünkü ortamla aynı olduğunu bununla denetler).
 // --tasks: depo dışındaki (ör. özel) bir görev seti; verilirse sonuçlar varsayılan olarak onun yanındaki results/
 // klasörüne yazılır, böylece özel görevlerin cevapları açık depoya girmez.
 // Her görev için: fixture geçici bir klasöre kopyalanır, Codex
@@ -46,6 +54,9 @@ function parseArgs(argv) {
     const k = argv[i];
     if (k === '--dry-run') a.dryRun = true;
     else if (k === '--untrusted') a.untrusted = true;
+    else if (k === '--stop-on-unmeasured') a.stopOnUnmeasured = true;
+    else if (k === '--plan') a.plan = true;
+    else if (k === '--date') a.date = argv[++i];
     else if (['--model', '--effort', '--tier', '--task'].includes(k)) a[k.slice(2)] = argv[++i];
     else if (k === '--cyber-access-program') a.cyber = argv[++i];
     else if (k === '--split') a.split = argv[++i];
@@ -65,6 +76,8 @@ function parseArgs(argv) {
     else throw new Error(`bilinmeyen argüman: ${k}`);
   }
   if (a.split !== undefined && !SPLITS.has(a.split)) throw new Error('--split: dev|frozen');
+  if (a.date !== undefined) checkDate(a.date);
+  if (a.plan && a.dryRun) throw new Error('--plan ile --dry-run birlikte kullanılmaz');
   for (const k of ['tasksDir', 'resultsDir']) {
     if (a[k] === undefined) continue;
     if (typeof a[k] !== 'string' || !a[k] || !fs.existsSync(a[k]) || !fs.statSync(a[k]).isDirectory()) throw new Error(`--${k === 'tasksDir' ? 'tasks' : 'results'} var olan bir klasör olmalı`);
@@ -92,6 +105,15 @@ function parseArgs(argv) {
   if (a.codexWindowsSandbox !== undefined && !WIN_SANDBOXES.includes(a.codexWindowsSandbox)) throw new Error('--codex-windows-sandbox: elevated|unelevated');
   if (a.codexAuthStore !== undefined && !AUTH_STORES.includes(a.codexAuthStore)) throw new Error('--codex-auth-store: file|keyring|auto|ephemeral');
   return a;
+}
+
+// Sonuç klasörünün adındaki gün (UTC). testHooks.today yalnızca testler içindir.
+const today = () => testHooks.today || new Date().toISOString().slice(0, 10);
+// --date: gerçek bir takvim günü olmalı ve bugünden sonra olamaz (bir çalıştırma ancak başlamış bir güne ait olabilir).
+function checkDate(d) {
+  const t = typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) ? new Date(`${d}T00:00:00Z`) : null;
+  if (!t || Number.isNaN(t.getTime()) || t.toISOString().slice(0, 10) !== d) throw new Error('--date: YYYY-AA-GG biçiminde gerçek bir gün olmalı');
+  if (d > today()) throw new Error('--date: gelecek bir gün olamaz');
 }
 
 // --backend ve --openshell-* seçenekleri. OpenShell arka ucu Codex ve Claude adaylarını çalıştırır; Windows'a
@@ -2017,6 +2039,13 @@ function securityRoleProblem(a, tasks, registry) {
   return null;
 }
 
+// Bir çalıştırmanın sonuç klasörünün adı. OpenShell sonuçları ayrı bir klasöre yazılır (…-openshell): kimlikleri
+// zaten farklıdır, aynı gün iki arka uç yan yana ölçülebilir. round.cjs de bu adı kullanır.
+const resultDirName = (a, stamp) => `${stamp}-${a.model}-${a.effort}${a.cyber ? `-${a.cyber}` : ''}${a.split ? `-${a.split}` : ''}${a.backend === 'openshell' ? '-openshell' : ''}`;
+
+// --stop-on-unmeasured ile duran çalıştırmanın çıkış kodu (hatanın 1 kodundan ayrı).
+const STOPPED_EXIT = 3;
+
 function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
   return { model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, date: stamp,
     repeats: a.repeats, split: a.split || null, environment: environment || null, taskVersions, tasks: results,
@@ -2059,11 +2088,17 @@ function mainRun(a) {
   }
   const roleIssue = securityRoleProblem(a, tasks, loadRegistry());
   if (roleIssue) throw new Error(roleIssue);
-  const stamp = new Date().toISOString().slice(0, 10);
-  // OpenShell sonuçları ayrı bir klasöre yazılır (…-openshell): kimlikleri zaten farklıdır, aynı gün iki arka uç yan yana ölçülebilir.
-  const outDir = path.join(resultsRoot, `${stamp}-${a.model}-${a.effort}${a.cyber ? `-${a.cyber}` : ''}${a.split ? `-${a.split}` : ''}${a.backend === 'openshell' ? '-openshell' : ''}`);
-  if (!a.dryRun) fs.mkdirSync(outDir, { recursive: true });
+  const stamp = a.date || today();
+  const outDir = path.join(resultsRoot, resultDirName(a, stamp));
   const taskVersions = Object.fromEntries(tasks.map(t => [t.id, { split: t.split || null, version: t.version || null }]));
+  // --plan: ortam kaydı ve planlanan denemeler; hiçbir şey çalışmaz, sonuç klasörü açılmaz, hiçbir dosya yazılmaz.
+  if (a.plan) {
+    console.log(JSON.stringify({ plan: true, dir: path.basename(outDir), model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null,
+      repeats: a.repeats, split: a.split || null, environment: runEnvironment(a, tasksRoot, resultsRoot), taskVersions,
+      attempts: tasks.flatMap(t => Array.from({ length: a.repeats }, (_, k) => `${t.id}#${k + 1}`)) }));
+    return;
+  }
+  if (!a.dryRun) fs.mkdirSync(outDir, { recursive: true });
   const environment = a.dryRun ? null : runEnvironment(a, tasksRoot, resultsRoot);
   let results = a.dryRun ? [] : previousResults(outDir, a, taskVersions, environment);
   // Tek görevlik tekrar (--task) öteki görevlerin sonuçlarını korur; onların sürüm bilgisi de korunur.
@@ -2080,6 +2115,7 @@ function mainRun(a) {
     const runInfo = { dir: path.basename(outDir), model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, split: a.split || null, repeats: a.repeats, attempts: todoLocked.length,
       ...(a.backend === 'openshell' ? { backend: 'openshell' } : {}) };
     if (!a.dryRun) logRun(path.dirname(outDir), { event: 'start', ...runInfo });
+    let stoppedAt = null;
     for (const { task: t, run: k } of todoLocked) {
       const task = { ...t, run: k };
       // Sonuçlar depoya kanıt olarak girer: yerel yollar (leftoverDir, hata mesajları) yer tutucuyla.
@@ -2097,8 +2133,17 @@ function mainRun(a) {
       if (!a.dryRun) fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(summarize(), null, 2) + '\n');
       // OpenShell: sağlayıcılı bir aday sandbox'ının silindiği doğrulanamadıysa çalıştırma durur (yeni sandbox açılmaz).
       if (a.openshell && a.openshell.halted) throw new Error(`OpenShell: ${a.openshell.halted}; the run stopped. Delete the sandbox (openshell sandbox list) and rerun.`);
+      // --stop-on-unmeasured: "ölçülmedi" biten denemeden sonra sıradaki başlamaz. Karar yalnızca denemenin sonucuna
+      // (pass null) bakar, çıktıdaki metne değil; deneme her zamanki kurallarla kaydedilmiştir, hak kazanmaz.
+      if (a.stopOnUnmeasured && !a.dryRun && r.pass === null) { stoppedAt = `${t.id}#${k}`; break; }
     }
-    if (!a.dryRun) logRun(path.dirname(outDir), { event: 'end', ...runInfo, passed: results.filter(r => r.pass === true).length, notMeasured: results.filter(r => r.pass === null).length });
+    if (!a.dryRun) logRun(path.dirname(outDir), { event: 'end', ...runInfo, passed: results.filter(r => r.pass === true).length, notMeasured: results.filter(r => r.pass === null).length,
+      ...(stoppedAt ? { stoppedAt } : {}) });
+    if (stoppedAt) {
+      const e = new Error(`stopped after ${stoppedAt}: the attempt was not measured (--stop-on-unmeasured). Read the cause in ${path.basename(outDir)}/summary.json and its .stderr.txt file before rerunning.`);
+      e.exitCode = STOPPED_EXIT;
+      throw e;
+    }
   } finally {
     release();
   }
@@ -2106,10 +2151,10 @@ function mainRun(a) {
 }
 
 if (require.main === module) {
-  try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(1); }
+  try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(e.exitCode || 1); }
 } else {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
-  module.exports = { main, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
+  module.exports = { main, resultDirName, STOPPED_EXIT, checkDate, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
     RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }
