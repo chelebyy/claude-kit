@@ -18,6 +18,8 @@ const SB_HOME = '/sandbox/.home';
 const LAST_MESSAGE = SB_OUT + '/last.md';
 const IMAGE_CODEX = '/usr/local/lib/codex/bin/codex';
 const IMAGE_START = '/usr/local/lib/codex/start.cjs';
+const IMAGE_CLAUDE = '/usr/local/lib/claude/claude';
+const IMAGE_CLAUDE_START = '/usr/local/lib/claude/start.cjs';
 // Sandbox'ta ve WSL'de çalıştırılan araçlar mutlak yolla (imajda /usr salt okunurdur).
 const BIN = { node: '/usr/local/bin/node', timeout: '/usr/bin/timeout', python: '/usr/bin/python3', find: '/usr/bin/find',
   sha256sum: '/usr/bin/sha256sum', mkdir: '/usr/bin/mkdir', rm: '/usr/bin/rm', chmod: '/usr/bin/chmod',
@@ -100,6 +102,21 @@ const ISOLATION_PROBE = 'const fs=require("fs");try{fs.readdirSync("/home");proc
 // (ölçüldü, 2026-11-29). Değerler yazdırılmaz.
 const CANDIDATE_ENV_PROBE = 'const e=process.env,P=v=>typeof v==="string"&&/^openshell:resolve:env:/.test(v);' +
   'process.exit(P(e.CODEX_AUTH_ACCESS_TOKEN)&&typeof e.CODEX_ACCOUNT_ID==="string"&&e.CODEX_ACCOUNT_ID.length>0&&!P(e.CODEX_ACCOUNT_ID)?42:3)';
+// Claude adayı: uzun ömürlü giriş belirteci (claude setup-token) sağlayıcının yer tutucusu olmalı. Claude Code'un ondan
+// önce kullandığı kimlik bilgileri (ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY), başka bir uç nokta (ANTHROPIC_BASE_URL) ya
+// da başka bir sağlayıcı seçimi (CLAUDE_CODE_USE_*) sandbox'ın ortamında olmamalı: olursa aday başka bir hesapla ya da
+// başka bir uç noktayla ölçülürdü. Değerler yazdırılmaz.
+const CLAUDE_ENV_PROBE = 'const e=process.env,P=v=>typeof v==="string"&&/^openshell:resolve:env:/.test(v);' +
+  'const bad=Object.keys(e).some(k=>/^(ANTHROPIC_|CLAUDE_CODE_USE_)/.test(k));' +
+  'process.exit(P(e.CLAUDE_CODE_OAUTH_TOKEN)&&!bad?42:3)';
+// Aday türleri: sağlayıcının güvendiği ikili (imajda salt okunur bir yolda), onu başlatan betik (imajda ve depoda),
+// sandbox'a birebir verilen ortam değişkeni (yalnızca Codex'in hesap kimliği) ve ortam denemesi.
+const AGENTS = {
+  codex: { binary: IMAGE_CODEX, start: IMAGE_START, startFile: 'start.cjs', envFrom: 'CODEX_ACCOUNT_ID', envProbe: CANDIDATE_ENV_PROBE, tool: 'codex',
+    envWhat: 'provider placeholder or account id is not as expected in the sandbox' },
+  claude: { binary: IMAGE_CLAUDE, start: IMAGE_CLAUDE_START, startFile: 'start-claude.cjs', envFrom: null, envProbe: CLAUDE_ENV_PROBE, tool: 'claude',
+    envWhat: 'provider placeholder is missing or another Anthropic credential or endpoint is set in the sandbox' },
+};
 // Çalıştırıcının aktarma adımı (yazma katmanının dışında): verilen dosyaları yeni ve rastgele adlı bir klasöre
 // (/sandbox/.xfer-*) nötr adlarla (<sıra>) kopyalar. Adaydan türeyen süreçler katman yüzünden /sandbox'ta hiçbir şey
 // oluşturamaz, silemez ya da yeniden adlandıramaz: kopyalar indirilene kadar değiştirilemez. Modelin seçtiği adlar hiçbir
@@ -124,6 +141,40 @@ const layerProbe = readOnly => 'const fs=require("fs");const D=e=>e&&["EACCES","
 const WORK_MAX_ENTRIES = 20000;
 const WORK_MAX_BYTES = 256 * 1024 * 1024;
 const ANSWER_MAX = 8 * 1024 * 1024;
+// Adayın elindeki çıktılar için yakalama sınırları (bayt; spawnSync sınırda süreci öldürür, ENOBUFS). Döküm: girdi
+// sınırı (WORK_MAX_ENTRIES) içindeki her ağaç sığmalı, yani sınır yalnızca bellek sınırıdır: 20 000 girdi, en uzun
+// yolla (PATH_MAX 4096) ve kayıt başına 128 baytlık payla (tür, sayılar ya da özet, kök) 85 MB'ın altındadır.
+// Kontrol: run.cjs CAPTURE_MAX.check ile aynı.
+const LISTING_RECORD_MAX = 4096 + 128;
+const LISTING_CAPTURE_MAX = 96 * 1024 * 1024;
+// Kontrol sürecinin sonuç klasörünün dökümü: görevin oraya yüklenen kendi gizli dosyaları (ağacın owned kümesi: görevin
+// hidden/ klasöründen gelenler) güvenilirdir ve sınıra sayılmaz (girdi, bayt ve yakalama sınırı onların sayısı ve boyutu
+// kadar genişler). Adayın o adla bıraktığı dosyalar (hidden/ klasörü olmayan görevde kontrol ağacına girer) owned
+// kümesinde değildir: sınıra sayılır, payı genişletmez. Yakalama sınırı çalıştırıcının kendi adımlarının varsayılanını
+// (256 MB) geçmez. Bayt sınırı özet komutunun okuyacağı veriyi sınırlar: kontrol sırasında
+// çalışan aday kodu klasöre ne yazarsa yazsın, sınırın üstündeki ağaç özetlenmeden reddedilir.
+const RESULT_LISTING_CAPTURE_CEILING = 256 * 1024 * 1024;
+const resultLimits = (staged, stagedBytes = 0) => ({ entries: WORK_MAX_ENTRIES + staged, bytes: WORK_MAX_BYTES + stagedBytes,
+  capture: Math.min(RESULT_LISTING_CAPTURE_CEILING, LISTING_CAPTURE_MAX + staged * LISTING_RECORD_MAX) });
+// tree.owned'daki (görevin kendi gizli dosyaları ve klasörleri; yoksa hiçbiri) yolların dir altındaki girdi sayısı:
+// dosyalar ve klasörler (ara klasörler dahil, dir'in kendisi hariç), dökümün sayacağı gibi.
+function entriesUnder(tree, dir) {
+  const own = tree.owned instanceof Set ? tree.owned : new Set();
+  const seen = new Set();
+  const pre = dir + '/';
+  const add = p => { for (; p.startsWith(pre) && !seen.has(p); p = p.slice(0, p.lastIndexOf('/'))) seen.add(p); };
+  for (const d of tree.dirs) if (own.has(d)) add(d);
+  for (const rel of tree.files.keys()) if (own.has(rel)) add(rel);
+  return seen.size;
+}
+// tree.owned'daki dosyaların dir altındaki toplam boyutu.
+function bytesUnder(tree, dir) {
+  const own = tree.owned instanceof Set ? tree.owned : new Set();
+  let n = 0;
+  for (const [rel, buf] of tree.files) if (own.has(rel) && rel.startsWith(dir + '/')) n += buf.length;
+  return n;
+}
+const CHECK_CAPTURE_MAX = 64 * 1024 * 1024;
 // Model çalışmasından sonra tek tek indirilen (fixture'dakinden farklı) dosya sayısının sınırı.
 const DOWNLOAD_MAX_FILES = 2000;
 const DELETE_WAIT_MS = 60000;
@@ -191,28 +242,56 @@ function realSpawn(distro) {
 // find + sha256sum çıktısından klasör dökümü: göreli yol -> { type, nlink, size } ve normal dosyaların özeti.
 // Aynı kod hem sandbox'ta (aday ya da kontrol sandbox'ı) hem WSL'de (indirilen kopya) çalışır; türler ve bağlantı
 // sayısı Linux tarafında okunur (\\wsl$ üzerinden Windows'un gördüğü türe güvenilmez).
+// limits: false (çalıştırıcının kendi ağaçları: sınır yok), true (adayın klasörü: WORK_MAX_ENTRIES girdi,
+// WORK_MAX_BYTES, LISTING_CAPTURE_MAX) ya da { entries, bytes, capture } (kontrol sürecinin sonuç klasörü: resultLimits).
+// Bayt sınırı özet komutundan önce denenir.
+// Aynı ada çözülen iki kayıt (geçersiz UTF-8 baytları çözülünce aynı dizeye düşer) hatadır: girdi sınırı Map'in
+// boyutuyla sayılır ve üst üste yazılan adlar sayılmadan geçerdi.
 function manifest(run, root, limits = false) {
-  const l = run([BIN.find, root, '-mindepth', '1', '-printf', '%y\\t%n\\t%s\\t%P\\0']);
+  const lim = limits === true ? { entries: WORK_MAX_ENTRIES, bytes: WORK_MAX_BYTES, capture: LISTING_CAPTURE_MAX } : limits || null;
+  // Sınır istendiğinde (adayın ya da kontrol sürecinin yazabildiği klasör) dökümün kendisi de sınırlı yakalanır.
+  const cap = lim ? { maxBuffer: lim.capture } : undefined;
+  const l = run([BIN.find, root, '-mindepth', '1', '-printf', '%y\\t%n\\t%s\\t%P\\0'], cap);
+  if (lim && l.error && l.error.code === 'ENOBUFS') return { tooLarge: 'listing larger than ' + lim.capture + ' bytes' };
   if (l.error || l.status !== 0) return { error: 'listing failed (' + (l.error ? l.error.code || l.error.message : 'exit ' + l.status) + ')' };
   const entries = new Map();
   let bytes = 0;
-  for (const rec of String(l.stdout).split('\0')) {
+  // Kayıtlar tek tek okunur ve girdi sınırı döngünün içinde denenir: aday milyonlarca girdi bırakırsa döküm belleğe
+  // parça parça bile alınmaz (dev bir dizi ya da Map'in üst sınırı çalıştırıcıyı düşürürdü).
+  const out = String(l.stdout);
+  for (let i = 0; i < out.length;) {
+    let j = out.indexOf('\0', i);
+    if (j < 0) j = out.length;
+    const rec = out.slice(i, j);
+    i = j + 1;
     if (!rec) continue;
     const m = /^([a-zA-Z])\t(\d+)\t(\d+)\t([\s\S]+)$/.exec(rec);
     if (!m) return { error: 'unexpected listing output' };
+    if (entries.has(m[4])) return { error: 'two entries with the same decoded name' };
     entries.set(m[4], { type: m[1], nlink: Number(m[2]), size: Number(m[3]) });
     if (m[1] === 'f') bytes += Number(m[3]);
+    if (lim && entries.size > lim.entries) return { tooLarge: 'more than ' + lim.entries + ' entries' };
   }
-  if (limits && (entries.size > WORK_MAX_ENTRIES || bytes > WORK_MAX_BYTES)) return { tooLarge: entries.size + ' entries, ' + bytes + ' bytes' };
-  const h = run([BIN.find, root, '-mindepth', '1', '-type', 'f', '-exec', BIN.sha256sum, '-z', '--', '{}', '+']);
+  if (lim && bytes > lim.bytes) return { tooLarge: entries.size + ' entries, ' + bytes + ' bytes' };
+  const h = run([BIN.find, root, '-mindepth', '1', '-type', 'f', '-exec', BIN.sha256sum, '-z', '--', '{}', '+'], cap);
   if (h.error || h.status !== 0) return { error: 'hashing failed (' + (h.error ? h.error.code || h.error.message : 'exit ' + h.status) + ')' };
   const prefix = root.endsWith('/') ? root : root + '/';
   const sums = new Map();
-  for (const rec of String(h.stdout).split('\0')) {
+  // Döküm gibi kayıt kayıt okunur: iki komut arasında ağaç büyürse (geride kalan bir süreç) özet çıktısı da girdi
+  // sınırını geçemez.
+  const hs = String(h.stdout);
+  for (let i = 0; i < hs.length;) {
+    let j = hs.indexOf('\0', i);
+    if (j < 0) j = hs.length;
+    const rec = hs.slice(i, j);
+    i = j + 1;
     if (!rec) continue;
     const m = /^([0-9a-f]{64}) {2}([\s\S]+)$/.exec(rec);
     if (!m || !m[2].startsWith(prefix)) return { error: 'unexpected hash output' };
-    sums.set(m[2].slice(prefix.length), m[1]);
+    const rel = m[2].slice(prefix.length);
+    if (sums.has(rel)) return { error: 'two hashed files with the same decoded name' };
+    sums.set(rel, m[1]);
+    if (lim && sums.size > lim.entries) return { tooLarge: 'more than ' + lim.entries + ' hashed files' };
   }
   // after: run.cjs snapshot() biçimi (göreli yol -> SHA-256 ya da non-regular-entry); klasörler ayrı.
   const after = new Map();
@@ -329,9 +408,9 @@ const tailLine = t => String(t || '').trim().split(/\r?\n/).filter(Boolean).pop(
 class OpenShellSession {
   #accountId;
 
-  // o: { distro (yalnızca Windows/WSL), image, provider, accountId (yalnızca aday için), platform (testler; varsayılan
-  //      process.platform), spawn (testler), stageRoot (testler: yerel klasör), toHost (testler), marginMs,
-  //      deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki start.cjs) }
+  // o: { distro (yalnızca Windows/WSL), image, provider, agent ('codex' varsayılan ya da 'claude'), accountId (yalnızca
+  //      Codex adayı için), platform (testler; varsayılan process.platform), spawn (testler), stageRoot (testler: yerel
+  //      klasör), toHost (testler), marginMs, deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki başlatma betiği) }
   // Hesap kimliği aday sandbox'ına birebir verilir (komut satırında değil: --env-from ile CLI'nin ortamından; WSL'de
   // WSLENV ile), kayıtlardan gizlenir ve sonuç kimliğine yalnızca izi (HMAC) yazılır.
   constructor(o) {
@@ -340,6 +419,12 @@ class OpenShellSession {
     this.distro = this.host === 'wsl' ? o.distro || 'Ubuntu' : null;
     this.image = o.image;
     this.provider = o.provider || null;
+    const agent = o.agent === undefined ? 'codex' : o.agent;
+    if (!Object.prototype.hasOwnProperty.call(AGENTS, agent)) throw new Error('unknown OpenShell agent: ' + String(agent));
+    this.agent = agent;
+    this.kind = AGENTS[agent];
+    // Hesap kimliği yalnızca Codex adayında vardır; Claude adayında verilirse hiçbir yere gitmez, bu yüzden reddedilir.
+    if (!this.kind.envFrom && o.accountId) throw new Error('the ' + agent + ' agent takes no account id');
     this.#accountId = o.accountId || null;
     this.spawn = o.spawn || (this.host === 'wsl' ? realSpawn(this.distro) : nativeSpawn());
     // Hazırlık klasörünün çalıştırıcıdan görünen yolu: WSL'de \\wsl$ üzerinden, Linux'ta aynı yol.
@@ -351,7 +436,7 @@ class OpenShellSession {
     this.halted = null;
     this.hiddenDir = o.hiddenDir || '__hidden__';
     this.resultsMax = o.resultsMax || 16 * 1024 * 1024;
-    this.startScript = o.startScript || path.join(__dirname, 'openshell', 'start.cjs');
+    this.startScript = o.startScript || path.join(__dirname, 'openshell', this.kind.startFile);
     this.runId = crypto.randomBytes(5).toString('hex');
     this.seq = 0;
     this.live = new Set();
@@ -432,11 +517,11 @@ class OpenShellSession {
     fs.writeFileSync(this.toHost(pol), policyText(POLICIES[policyKey]));
     const args = ['sandbox', 'create', '--name', name, '--from', from, '--policy', pol,
       '--label', 'model-eval-run=' + this.runId, '--no-tty', '--detach', '--no-auto-providers',
-      ...(withProvider ? ['--provider', this.provider, '--env-from', 'CODEX_ACCOUNT_ID'] : []),
+      ...(withProvider ? ['--provider', this.provider, ...(this.kind.envFrom ? ['--env-from', this.kind.envFrom] : [])] : []),
       '--', 'sleep', String(sleepSec)];
     this.live.add(name);
     const box = { name, dir };
-    const r = this.cli(args, { timeout: CREATE_TIMEOUT_MS, ...(withProvider ? { env: this.accountEnv() } : {}) });
+    const r = this.cli(args, { timeout: CREATE_TIMEOUT_MS, ...(withProvider && this.kind.envFrom ? { env: this.accountEnv() } : {}) });
     if (r.error || r.status !== 0) return { ...box, error: 'sandbox create failed (' + this.why(r) + ')' };
     // --detach Ready olunca döner (ölçüldü); yine de kısa bir süre Ready beklenir, hata durumunda hemen bırakılır.
     let j = null;
@@ -448,7 +533,7 @@ class OpenShellSession {
     }
     if (!j || j.phase !== 'Ready') return { ...box, error: 'sandbox is not ready (' + (j ? String(j.phase).slice(0, 40) : 'status unreadable') + ')' };
     // Okunan politika etkin politikadır: istenen taban politika ve sağlayıcı varsa yalnızca onun katmanı
-    // (_provider_*, yalnızca imajdaki codex ikilisi için); sağlayıcısız sandbox'ta hiçbir ağ kuralı yok.
+    // (_provider_*, yalnızca imajdaki aday ikilisi için: codex ya da claude); sağlayıcısız sandbox'ta hiçbir ağ kuralı yok.
     const { network_policies: net, ...base } = (j.policy && typeof j.policy === 'object') ? j.policy : {};
     if (j.policy_source !== 'sandbox' || canon(base) !== canon(POLICIES[policyKey])) {
       return { ...box, error: 'the sandbox policy differs from the requested policy (is a gateway-global policy active?)' };
@@ -457,7 +542,7 @@ class OpenShellSession {
     // Tam olarak bir katman ve o da seçilen sağlayıcının (başka bir _provider_* katmanı başka uç noktalar açabilirdi).
     const ownLayer = '_provider_' + String(this.provider || '').replace(/-/g, '_');
     const providerOnly = layers.length === 1 && layers.every(([k, v]) => k === ownLayer && v && Array.isArray(v.binaries) &&
-      v.binaries.length > 0 && v.binaries.every(b => b && b.path === IMAGE_CODEX));
+      v.binaries.length > 0 && v.binaries.every(b => b && b.path === this.kind.binary));
     if (withProvider ? !providerOnly : layers.length) return { ...box, error: 'the sandbox has unexpected network rules' };
     return box;
   }
@@ -486,16 +571,16 @@ class OpenShellSession {
   }
 
   // --no-login-shell: sandbox kullanıcısının başlangıç dosyaları (aday HOME'a yazabilir) komuttan önce çalışmasın.
-  exec(box, argv, { workdir, input, timeoutMs } = {}) {
+  exec(box, argv, { workdir, input, timeoutMs, maxBuffer } = {}) {
     return this.cli(['sandbox', 'exec', '-n', box.name, '--no-tty', '--no-login-shell', ...(workdir ? ['--workdir', workdir] : []), '--', ...argv],
-      { timeout: timeoutMs || STEP_TIMEOUT_MS, ...(input !== undefined ? { input } : {}) });
+      { timeout: timeoutMs || STEP_TIMEOUT_MS, ...(input !== undefined ? { input } : {}), ...(maxBuffer ? { maxBuffer } : {}) });
   }
   // --no-git-ignore her zaman: yoksa CLI kaynak klasörde git çalıştırır; modelin bıraktığı bir .git/config
   // (core.fsmonitor) WSL'de komut çalıştırabilirdi (ölçüldü, 2026-11-28). /mnt/c yerine her zaman WSL dosya sistemi.
   upload(box, lin, dest) { return this.cli(['sandbox', 'upload', '--no-git-ignore', box.name, lin, dest], { timeout: STEP_TIMEOUT_MS }); }
   download(box, src, lin) { return this.cli(['sandbox', 'download', box.name, src, lin], { timeout: STEP_TIMEOUT_MS }); }
-  inBox(box) { return argv => this.exec(box, argv); }
-  onHost() { return argv => this.call(argv, { timeout: STEP_TIMEOUT_MS }); }
+  inBox(box) { return (argv, o) => this.exec(box, argv, o); }
+  onHost() { return (argv, o) => this.call(argv, { timeout: STEP_TIMEOUT_MS, ...o }); }
 
   probe(box, argv, script) {
     const r = this.exec(box, [...argv, '-'], { input: script });
@@ -575,7 +660,12 @@ class OpenShellSession {
     return res;
   }
 
-  candidate({ fixture, prompt, codexArgs, readOnly, timeoutSec, work }, holder) {
+  // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.
+  // onStart: model başlatılmadan hemen önce çağrılır (çağıran, sonraki hataları "model çalıştıktan sonra" sayar).
+  // maxBuffer: adayın stdout ve stderr'inin toplamı için yakalama sınırı (run.cjs CAPTURE_MAX).
+  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work, onStart, maxBuffer }, holder) {
+    const args = agentArgs || codexArgs;
+    if (!Array.isArray(args)) return { envError: 'candidate arguments are missing' };
     let tree;
     try { tree = readTree(fixture); } catch (e) { return { envError: 'fixture could not be staged (' + (e.code || e.message) + ')' }; }
     const T = timeoutSec;
@@ -585,14 +675,15 @@ class OpenShellSession {
     if (up) return { envError: up };
     const mk = this.exec(box, [BIN.mkdir, '-p', SB_OUT, SB_HOME]);
     if (mk.error || mk.status !== 0) return { envError: 'sandbox directories could not be created (' + this.why(mk) + ')' };
-    const env = this.probe(box, [BIN.node], CANDIDATE_ENV_PROBE);
-    if (env) return { envError: 'provider placeholder or account id is not as expected in the sandbox (' + env + ')' };
+    const env = this.probe(box, [BIN.node], this.kind.envProbe);
+    if (env) return { envError: this.kind.envWhat + ' (' + env + ')' };
     // Yazma katmanı her görevde (salt okunur görevde /sandbox/work de kapalı); model çalışmadan önce denenir.
     const lp = this.probe(box, [...layerArgv(readOnly), BIN.node], layerProbe(readOnly));
     if (lp) return { envError: 'write layer probe failed (' + lp + ')' };
-    const argv = [BIN.timeout, '-k', '10', String(T), ...layerArgv(readOnly), BIN.node, IMAGE_START, ...codexArgs];
+    const argv = [BIN.timeout, '-k', '10', String(T), ...layerArgv(readOnly), BIN.node, this.kind.start, ...args];
+    if (onStart) onStart();
     const t0 = Date.now();
-    const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs });
+    const x = this.exec(box, argv, { workdir: SB_WORK, input: prompt, timeoutMs: T * 1000 + this.marginMs, maxBuffer });
     const durationMs = Date.now() - t0;
     // Zaman aşımı yalnızca süre gerçekten dolduysa: 124/137'yi modelin komutu da döndürebilir.
     const timedOut = Boolean(x.error && x.error.code === 'ETIMEDOUT') || ((x.status === 124 || x.status === 137) && durationMs >= T * 1000);
@@ -636,7 +727,8 @@ class OpenShellSession {
     return res;
   }
 
-  // Kontrol sandbox'ı: sağlayıcısız, ağsız. tree: { files: Map(göreli yol -> içerik), dirs } (gizli dosyalar dahil).
+  // Kontrol sandbox'ı: sağlayıcısız, ağsız. tree: { files: Map(göreli yol -> içerik), dirs, owned } (gizli dosyalar dahil;
+  // owned: görevin kendi gizli dosya ve klasörlerinin yolları, sonuç klasörünün sınırına sayılmazlar: resultLimits).
   // Dönüş { sandboxError } ya da run.cjs runChecks için { dirs, runOne, close }. Her süreç kendi klasöründe
   // (/sandbox/c<rastgele>, yeni bir yükleme) ve Node izin modeliyle çalışır: okuma ve yazma yalnızca o klasör, ağ ve alt
   // süreç kapalı (Windows'taki kontrolle aynı kurallar). Sonuç dosyaları süreç biter bitmez indirilip doğrulanır.
@@ -666,7 +758,7 @@ class OpenShellSession {
       if (problem) return { skip: 'check dir not usable: ' + problem };
       const ld = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-oscheck-'));
       locals.push(ld);
-      map.set(ld, { sb: SB_ROOT + '/' + name, name });
+      map.set(ld, { sb: SB_ROOT + '/' + name, name, staged: entriesUnder(overlay || tree, this.hiddenDir), stagedBytes: bytesUnder(overlay || tree, this.hiddenDir) });
       return { dir: ld };
     };
     const runOne = (command, ms, ld, results, script) => {
@@ -676,7 +768,7 @@ class OpenShellSession {
       if (script !== undefined) {
         const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--no-experimental-sqlite', '-'];
         const t0 = Date.now();
-        const r = this.exec(box, argv, { workdir: t.sb, input: script, timeoutMs: ms + this.marginMs });
+        const r = this.exec(box, argv, { workdir: t.sb, input: script, timeoutMs: ms + this.marginMs, maxBuffer: CHECK_CAPTURE_MAX });
         const elapsed = Date.now() - t0;
         if ((r.error && r.error.code === 'ETIMEDOUT') || ((r.status === 124 || r.status === 137) && elapsed >= ms)) return { passed: false, timedOut: true };
         return { passed: !r.error && r.status === 0, stdout: r.stdout };
@@ -685,7 +777,7 @@ class OpenShellSession {
       if (cmd !== 'node') return { sandboxError: 'the OpenShell backend runs only node check commands' };
       const argv = [BIN.timeout, '-k', '5', (ms / 1000).toFixed(3), BIN.node, '--permission', '--allow-fs-read=' + t.sb, '--allow-fs-write=' + t.sb, ...rest];
       const t0 = Date.now();
-      const r = this.exec(box, argv, { workdir: t.sb, timeoutMs: ms + this.marginMs });
+      const r = this.exec(box, argv, { workdir: t.sb, timeoutMs: ms + this.marginMs, maxBuffer: CHECK_CAPTURE_MAX });
       const elapsed = Date.now() - t0;
       if ((r.error && r.error.code === 'ETIMEDOUT') || ((r.status === 124 || r.status === 137) && elapsed >= ms)) return { passed: false, timedOut: true };
       const passed = !r.error && r.status === 0;
@@ -702,8 +794,11 @@ class OpenShellSession {
   fetchResults(box, t, ld, want) {
     if (typeof want !== 'string' || !/^results(-step\d+)?\.json$/.test(want)) return;
     const hid = t.sb + '/' + this.hiddenDir;
-    const m = manifest(this.inBox(box), hid);
-    if (m.error) return;
+    // Klasöre kontrol sırasında çalışan aday kodu yazabilir: döküm sınırlarla alınır (girdi sayısı, boyut, yakalama).
+    // Sınırlar görevin oraya yüklenen gizli dosyalarını saymaz (t.staged, t.stagedBytes). Sınırı aşan klasörden sonuç
+    // alınmaz ("sonuç yok" başarısızlığı).
+    const m = manifest(this.inBox(box), hid, resultLimits(t.staged, t.stagedBytes));
+    if (m.error || m.tooLarge) return;
     const e = m.entries.get(want);
     const names = e && e.type === 'f' ? [want] : [];
     const bufs = this.transfer(box, names.map(n => ({ rel: hid.slice(SB_ROOT.length + 1) + '/' + n, max: this.resultsMax, want: m.sums.get(n) })), box.dir + '/res/' + t.name);
@@ -748,14 +843,14 @@ class OpenShellSession {
     try {
       if (box.error) fail(box.error);
       const read = argv => { const r = this.exec(box, argv); return r.error || r.status !== 0 ? null : tailLine(r.stdout); };
-      const codex = read([IMAGE_CODEX, '--version']);
+      const tool = read([this.kind.binary, '--version']);
       const node = read([BIN.node, '--version']);
-      const st = read([BIN.sha256sum, IMAGE_START]);
-      if (!codex || !node || !st) fail('image tools could not be read');
+      const st = read([BIN.sha256sum, this.kind.start]);
+      if (!tool || !node || !st) fail('image tools could not be read');
       const start = st.split(/\s+/)[0];
       const want = sha256(fs.readFileSync(this.startScript));
-      if (start !== want) fail('the image start.cjs differs from ' + path.basename(path.dirname(this.startScript)) + '/start.cjs in the repo; rebuild the image');
-      out.imageTools = { codex, node, startScript: start };
+      if (start !== want) fail('the image ' + this.kind.start + ' differs from ' + path.basename(path.dirname(this.startScript)) + '/' + this.kind.startFile + ' in the repo; rebuild the image');
+      out.imageTools = { [this.kind.tool]: tool, node, startScript: start };
     } finally {
       const err = this.destroy(box);
       if (err) fail(err);
@@ -783,4 +878,4 @@ class OpenShellSession {
 
 module.exports = { OpenShellSession, bridgeArgv, hostKind, resolveOnPath, nativeSpawn, unsafeName, unsafeNames, hostPath, writeTree, manifest, treeDifference, readTree, expectedManifest, policyText, POLICIES, WRITE_LAYER_PY, LAYER_WRITABLE_BASE,
   layerWritable, layerArgv, layerProbe, WRITE_LAYER_DIGEST_INPUT, XFER_SCRIPT, PERMISSION_PROBE, ISOLATION_PROBE, CANDIDATE_ENV_PROBE, PROBE_OK, SB_ROOT, SB_WORK, SB_OUT, SB_HOME, LAST_MESSAGE,
-  IMAGE_CODEX, IMAGE_START, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES };
+  IMAGE_CODEX, IMAGE_START, IMAGE_CLAUDE, IMAGE_CLAUDE_START, CLAUDE_ENV_PROBE, AGENTS, BIN, NON_REGULAR, WORK_MAX_ENTRIES, WORK_MAX_BYTES, LISTING_CAPTURE_MAX, LISTING_RECORD_MAX, CHECK_CAPTURE_MAX, resultLimits, entriesUnder, bytesUnder };

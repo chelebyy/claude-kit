@@ -1737,7 +1737,7 @@ test('Linux\'ta Codex adayı --backend windows ile (varsayılan dahil) reddedili
     assert.throws(() => runModule.parseArgs(codex), linuxRule);
     assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows']), linuxRule);
     assert.throws(() => runModule.parseArgs([...codex, '--backend', 'windows', '--codex-windows-sandbox', 'unelevated']), linuxRule);
-    // Claude adayı Linux'ta Windows arka ucunda kalır (OpenShell onu henüz çalıştırmaz).
+    // Claude adayı Linux'ta Windows arka ucunda da çalışabilir (kabuksuz; kabuk yalnızca OpenShell arka ucunda verilir).
     const c = runModule.parseArgs(claude);
     assert.strictEqual(c.backend, 'windows');
     assert.strictEqual(c.provider, 'claude');
@@ -2004,7 +2004,7 @@ test('OpenShell (Linux): sonuç kimliği host = linux ve dağıtımsız; ev klas
   } finally { env.cleanup(); }
 });
 
-test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude modelleri ve Windows seçenekleri reddedilir', () => {
+test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Windows seçenekleri ve Claude adayında --openshell-codex-home reddedilir', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
   try {
     const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
@@ -2021,7 +2021,7 @@ test('OpenShell: --backend ve --openshell-* seçenekleri doğrulanır; Claude mo
     assert.throws(() => runModule.parseArgs([...base, ...on, '--openshell-provider', 'Bad Name']), /--openshell-provider/);
     assert.throws(() => runModule.parseArgs([...base, ...on, '--codex-windows-sandbox', 'unelevated']), /--codex-windows-sandbox/);
     assert.throws(() => runModule.parseArgs([...base, ...on, '--codex-auth-store', 'file']), /--codex-auth-store/);
-    assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', ...on]), /Claude/);
+    assert.throws(() => runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'medium', ...on]), /--openshell-codex-home Claude adaylarında kullanılmaz/);
     assert.throws(() => runModule.parseArgs([...base, '--openshell-image', 'x:y']), /yalnızca --backend openshell/);
     assert.throws(() => runModule.parseArgs([...base, '--backend']), /bir değer ister/);
     // Linux'ta OpenShell aynı makinede çalışır: dağıtım yok, seçenek verilirse reddedilir (sessizce yok sayılmaz).
@@ -2903,3 +2903,785 @@ test('siber güvenlik sınıflandırıcısı engeli ölçülmüş bir başarıs�
   } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
   assert.strictEqual(require('./stats.cjs').scoreOf({ id: 'x', run: 1, pass: false, cyberBlocked: true }, {}, new Set(['x'])), 0, 'kör not gerekmez, puan 0');
 });
+
+// --- OpenShell arka ucunda Claude adayı (sahte OpenShell + sahte claude; gerçek CLI ya da ağ çağrılmaz) ---
+
+const claudeOsArgs = session => ({ model: 'claude-fake', effort: 'low', provider: 'claude', backend: 'openshell', dryRun: false, openshell: session });
+const claudeStartExec = calls => sub(calls, 'exec').find(c => c.includes(osb.IMAGE_CLAUDE_START));
+const CLAUDE_SESSION = { provider: 'claude-eval', agent: 'claude', accountId: undefined };
+
+function runOsClaude(mode, task, extraEnv = {}, sessionOpts = {}, prep = null) {
+  const env = osEnv({ ...CLAUDE_SESSION, ...sessionOpts });
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    if (prep) prep(outDir, env);
+    return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
+      const t = typeof task === 'string' ? load(task) : task;
+      const r = evaluate(claudeOsArgs(env.session), t, outDir);
+      const files = Object.fromEntries(fs.readdirSync(outDir).filter(f => fs.statSync(path.join(outDir, f)).isFile()).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
+      return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes() };
+    });
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    env.cleanup();
+  }
+}
+
+test('OpenShell + Claude: seçenekler: sağlayıcı varsayılanı claude-eval, imaj zorunlu, --openshell-codex-home ve Codex seçenekleri reddedilir', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  const claude = ['--model', 'claude-haiku-5-5', '--effort', 'medium'];
+  const on = ['--backend', 'openshell', '--openshell-image', 'localhost/claude-kit-eval:2026-12-23'];
+  try {
+    for (const [platform, distro] of [['win32', 'Ubuntu'], ['linux', null]]) {
+      testHooks.platform = platform;
+      const a = runModule.parseArgs([...claude, ...on]);
+      assert.deepStrictEqual([a.provider, a.backend, a.openshellProvider, a.openshellDistro, a.openshellCodexHome], ['claude', 'openshell', 'claude-eval', distro, undefined], platform);
+      assert.strictEqual(runModule.parseArgs([...claude, ...on, '--openshell-provider', 'claude-alt']).openshellProvider, 'claude-alt');
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--openshell-codex-home', home]), /--openshell-codex-home Claude adaylarında kullanılmaz/);
+      assert.throws(() => runModule.parseArgs([...claude, '--backend', 'openshell']), /--openshell-image/);
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--tier', 'default']), /--tier/);
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--cyber-access-program', 'standard']), /--cyber-access-program/);
+      assert.throws(() => runModule.parseArgs([...claude, ...on, '--openshell-provider', 'Bad Name']), /--openshell-provider/);
+      // Codex adayının varsayılanı değişmedi.
+      assert.strictEqual(runModule.parseArgs(['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'default', ...on, '--openshell-codex-home', home]).openshellProvider, 'codex-eval');
+    }
+    testHooks.platform = 'darwin';
+    assert.throws(() => runModule.parseArgs([...claude, ...on]), /Windows \(WSL\) ve Linux/);
+  } finally { delete testHooks.platform; fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('OpenShell + Claude: düzeltme aday ve kontrol sandbox\'larından geçer; hesap kimliği verilmez, cevap ve kullanım JSON çıktısından okunur', () => {
+  const { r, files, calls, entries, boxes } = runOsClaude('claude-fix', 'fix-pagination');
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+  assert.strictEqual(r.checkPassed, true);
+  assert.deepStrictEqual(r.changed, ['paginate.js']);
+  assert.deepStrictEqual(r.usage, { input_tokens: 1503, cached_input_tokens: 500, output_tokens: 40, cost_usd: 0.12 });
+  assert.match(files['fix-pagination.md'], /^Fixed: floor dropped the last page/);
+  const creates = sub(calls, 'create');
+  assert.strictEqual(creates.length, 2);
+  const [cand, chk] = creates;
+  assert.strictEqual(cand[cand.indexOf('--provider') + 1], 'claude-eval');
+  // Claude adayında sandbox'a birebir verilen bir değer yok: --env-from kullanılmaz, CLI'nin ortamına da bir şey konmaz.
+  assert.ok(creates.every(c => !c.includes('--env-from') && !c.includes('--env')));
+  assert.ok(!chk.includes('--provider'));
+  assert.deepStrictEqual(entries.filter(e => e.argv && e.accountEnv), []);
+  const made = entries.filter(e => e.created);
+  assert.deepStrictEqual(made.map(m => [m.provider, JSON.stringify(m.policy)]), [['claude-eval', JSON.stringify(osb.POLICIES.candidate)], [null, JSON.stringify(osb.POLICIES.check)]]);
+  assert.ok(sub(calls, 'exec').every(c => c.includes('--no-login-shell')));
+  assert.deepStrictEqual(boxes, []);
+  assert.strictEqual(sub(calls, 'delete').length, 2);
+});
+
+test('OpenShell + Claude: aday imajdaki başlatma betiğiyle, süre sınırı ve yazma katmanının altında, kabukla ve izin sorusu olmadan çalışır', () => {
+  const task = { ...load('fix-pagination'), timeoutSec: 321 };
+  const { calls } = runOsClaude('claude-fix', task);
+  const x = claudeStartExec(calls);
+  assert.ok(x, 'claude başlatılmadı');
+  assert.ok(!calls.some(c => c.includes(osb.IMAGE_START)), 'codex başlatma betiği çağrılmamalı');
+  const cmd = x.slice(x.indexOf('--') + 1);
+  const layer = osb.layerArgv(false);
+  assert.deepStrictEqual(cmd.slice(0, 4 + layer.length + 2), [osb.BIN.timeout, '-k', '10', '321', ...layer, osb.BIN.node, osb.IMAGE_CLAUDE_START]);
+  const args = cmd.slice(4 + layer.length + 2);
+  assert.deepStrictEqual(args, runModule.openshellClaudeArgs(claudeOsArgs(null), task));
+  assert.deepStrictEqual(args, runModule.claudeArgs(claudeOsArgs(null), task));
+  assert.strictEqual(x[x.indexOf('--workdir') + 1], osb.SB_WORK);
+  assert.deepStrictEqual(args.slice(0, 8), ['-p', '--model', 'claude-fake', '--effort', 'low', '--output-format', 'json', '--no-session-persistence']);
+  assert.strictEqual(args[args.indexOf('--tools') + 1], 'Read,Edit,Write,Glob,Grep,Bash');
+  assert.strictEqual(args[args.indexOf('--permission-mode') + 1], 'bypassPermissions');
+  assert.ok(!args.includes('--permission-prompts') && !args.includes('--dangerously-skip-permissions'));
+  // Yalıtım bayrakları ana makinedekiyle aynı: ayar kaynağı yok, MCP yok, danışman kapalı.
+  assert.strictEqual(args[args.indexOf('--setting-sources') + 1], '');
+  assert.ok(args.includes('--strict-mcp-config'));
+  assert.strictEqual(args[args.indexOf('--settings') + 1], '{"advisorModel":""}');
+  // Ana makinedeki argümanlar değişmedi: kabuk yok, izinler Claude Code'da.
+  const host = runModule.claudeArgs({ model: 'claude-fake', effort: 'low' }, task);
+  assert.strictEqual(host[host.indexOf('--tools') + 1], 'Read,Edit,Write,Glob,Grep');
+  assert.strictEqual(host[host.indexOf('--permission-mode') + 1], 'acceptEdits');
+  // dry-run aynı argümanları gösterir; sandbox açılmaz.
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    const d = evaluate({ ...claudeOsArgs(null), dryRun: true }, load('review-readonly'), outDir);
+    assert.deepStrictEqual([d.backend, d.readOnly], ['openshell', true]);
+    assert.match(d.command, /^claude -p --model claude-fake .* --tools Read,Glob,Grep,Bash --permission-mode bypassPermissions /);
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('OpenShell + Claude: salt okunur görevde düzenleme araçları verilmez ve /sandbox/work yazma katmanında kapalıdır', () => {
+  const ro = runOsClaude('claude-review', 'review-readonly');
+  const x = claudeStartExec(ro.calls);
+  const cmd = x.slice(x.indexOf('--') + 1);
+  const at = cmd.indexOf(osb.BIN.python);
+  assert.ok(at > 0, 'katman yok');
+  assert.deepStrictEqual(cmd.slice(at, at + osb.layerArgv(true).length), osb.layerArgv(true));
+  assert.strictEqual(cmd[cmd.indexOf('--tools') + 1], 'Read,Glob,Grep,Bash');
+  // Katman denemesi model çalışmadan önce koştu.
+  const layered = sub(ro.calls, 'exec').filter(c => c.includes(osb.WRITE_LAYER_PY));
+  assert.deepStrictEqual(layered.map(c => c.includes(osb.IMAGE_CLAUDE_START)), [false, true]);
+  assert.match(ro.files['review-readonly.md'], /negative percent/);
+  assert.strictEqual(ro.r.readOnlyOk, true, JSON.stringify(ro.r));
+  assert.deepStrictEqual(ro.r.changed, []);
+  assert.strictEqual(ro.r.pass, true);
+});
+
+test('OpenShell + Claude: belirteç yer tutucu değilse ya da ortamda başka bir Anthropic kimlik bilgisi, uç nokta ya da sağlayıcı seçimi varsa aday başlatılmaz', () => {
+  for (const mode of ['real', 'apikey', 'baseurl', 'bedrock']) {
+    const { r, calls, boxes } = runOsClaude('claude-fix', 'fix-pagination', { FAKE_OS_CLAUDE_ENV: mode });
+    assert.strictEqual(r.pass, null, mode + ': ' + JSON.stringify(r));
+    assert.match(r.environmentError, /provider placeholder is missing or another Anthropic credential or endpoint is set/, mode);
+    assert.strictEqual(claudeStartExec(calls), undefined, mode + ': aday başlatılmamalı');
+    assert.deepStrictEqual(boxes, [], mode);
+  }
+  // Denemenin kendisi: yalnızca yer tutucu belirteç varken geçer.
+  const probe = env => require('child_process').spawnSync(process.execPath, ['-'], { input: osb.CLAUDE_ENV_PROBE, env, encoding: 'utf8' }).status;
+  const ok = { CLAUDE_CODE_OAUTH_TOKEN: 'openshell:resolve:env:v1_CLAUDE_CODE_OAUTH_TOKEN' };
+  assert.strictEqual(probe(ok), osb.PROBE_OK);
+  assert.strictEqual(probe({}), 3);
+  assert.strictEqual(probe({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-real' }), 3);
+  for (const extra of [{ ANTHROPIC_API_KEY: 'k' }, { ANTHROPIC_AUTH_TOKEN: 'openshell:resolve:env:v1_X' }, { ANTHROPIC_BASE_URL: 'https://example.invalid' }, { CLAUDE_CODE_USE_BEDROCK: '1' }, { CLAUDE_CODE_USE_VERTEX: '0' }, { ANTHROPIC_PROFILE: 'p' }]) {
+    assert.strictEqual(probe({ ...ok, ...extra }), 3, JSON.stringify(extra));
+  }
+});
+
+test('OpenShell + Claude: ağ katmanı yalnızca seçilen sağlayıcının ve yalnızca claude ikilisi için olmalı; aday türü ile sağlayıcı uyuşmazsa sandbox kullanılmaz', () => {
+  // Claude adayı, katmanı codex ikilisine açılan bir sağlayıcıyla.
+  const a = runOsClaude('claude-fix', 'fix-pagination', {}, { provider: 'codex-eval' });
+  assert.match(a.r.environmentError, /unexpected network rules/);
+  assert.strictEqual(claudeStartExec(a.calls), undefined);
+  // Codex adayı, katmanı claude ikilisine açılan bir sağlayıcıyla.
+  const b = runOs('fix', 'fix-pagination', {}, { provider: 'claude-eval' });
+  assert.match(b.r.environmentError, /unexpected network rules/);
+  assert.strictEqual(startExec(b.calls), undefined);
+  // Fazladan bir kural ya da başka bir sağlayıcının katmanı da reddedilir.
+  for (const net of ['extra', 'other-provider']) {
+    const c = runOsClaude('claude-fix', 'fix-pagination', { FAKE_OS_NET: net });
+    assert.match(c.r.environmentError, /unexpected network rules/, net);
+    assert.deepStrictEqual(c.boxes, [], net);
+  }
+});
+
+test('OpenShell + Claude: çalışma klasöründeki .codex/ modelin değişikliğidir (araç dosyası sayılmaz)', () => {
+  const { r } = runOsClaude('claude-fix-writes-codex-dir', 'fix-pagination');
+  assert.deepStrictEqual([...r.changed].sort(), ['.codex/config.toml', 'paginate.js']);
+  assert.deepStrictEqual(r.harnessFiles, []);
+});
+
+test('OpenShell + Claude: oturum yalnızca bilinen aday türlerini kabul eder; Claude adayında hesap kimliği reddedilir; kimlik kaydı claude araçlarını taşır', () => {
+  const base = { image: 'localhost/claude-kit-eval:test', spawn: () => ({ status: 0 }), platform: 'linux' };
+  assert.throws(() => new osb.OpenShellSession({ ...base, agent: 'gemini' }), /unknown OpenShell agent/);
+  assert.throws(() => new osb.OpenShellSession({ ...base, agent: 'constructor' }), /unknown OpenShell agent/);
+  assert.throws(() => new osb.OpenShellSession({ ...base, agent: 'claude', accountId: FAKE_ACCOUNT }), /takes no account id/);
+  assert.strictEqual(new osb.OpenShellSession(base).agent, 'codex');
+  const env = osEnv(CLAUDE_SESSION);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-root-'));
+  try {
+    const id = env.session.identity();
+    assert.deepStrictEqual([id.provider.name, id.provider.profile], ['claude-eval', 'claude-eval']);
+    assert.match(id.provider.profileDigest, /^[0-9a-f]{64}$/);
+    assert.deepStrictEqual(id.imageTools, { claude: '2.1.356 (Claude Code)', node: process.version, startScript: sha256hex(fs.readFileSync(path.join(__dirname, 'openshell', 'start-claude.cjs'))) });
+    assert.strictEqual(id.account, null);
+    withEnv({ FAKE_OS_START: 'other' }, () => assert.throws(() => env.session.identity(), /start-claude\.cjs in the repo/));
+    assert.deepStrictEqual(env.boxes(), []);
+    const rec = runModule.runEnvironment(claudeOsArgs(env.session), root, root + '-results');
+    assert.strictEqual(rec.backend, 'openshell');
+    assert.strictEqual(rec.isolation.claudeSettingSources, '');
+    assert.strictEqual(rec.isolation.claudeStrictMcpConfig, true);
+    assert.match(rec.isolation.claudePermissions, /^bypassed \(--permission-mode bypassPermissions\); isolation by OpenShell$/);
+    assert.deepStrictEqual(rec.isolation.args, [...runModule.OPENSHELL_CLAUDE_PERMISSIONS, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--settings', '{"advisorModel":""}']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); env.cleanup(); }
+});
+
+test('OpenShell + Claude: start-claude.cjs yalnızca yer tutucu belirteçle başlar ve Claude Code\'un ortamını kendisi kurar', () => {
+  const startClaude = path.join(__dirname, 'openshell', 'start-claude.cjs');
+  // own: çocuk sürecin başladığı ortam. İşletim sistemi testin verdiklerine kendi değişkenlerini ekleyebilir.
+  const stub = 'const own={...process.env};const cp=require("child_process");cp.spawnSync=(cmd,args,opts)=>{process.stdout.write(JSON.stringify({cmd,args,env:opts.env,stdio:opts.stdio,own}));return{status:7}};' +
+    'process.argv=[process.argv[0],' + JSON.stringify(startClaude) + ',"-p","--model","m"];require(' + JSON.stringify(startClaude) + ');';
+  const start = env => require('child_process').spawnSync(process.execPath, ['-e', stub], { encoding: 'utf8', env });
+  const none = start({ HOME: '/root' });
+  assert.strictEqual(none.status, 2);
+  assert.match(none.stderr, /missing provider credential: CLAUDE_CODE_OAUTH_TOKEN/);
+  assert.strictEqual(none.stdout, '');
+  // Gerçek bir belirteç (yer tutucu değil) aday tarafından okunabilirdi: başlatılmaz ve değeri yazdırılmaz.
+  const real = start({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-secret-value' });
+  assert.strictEqual(real.status, 2);
+  assert.strictEqual(real.stdout, '');
+  assert.ok(!real.stderr.includes('secret-value'));
+  const placeholder = 'openshell:resolve:env:v1_CLAUDE_CODE_OAUTH_TOKEN';
+  const given = { CLAUDE_CODE_OAUTH_TOKEN: placeholder, ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_BASE_URL: 'https://example.invalid',
+    CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CONFIG_DIR: '/elsewhere', DISABLE_UPDATES: '0', ENABLE_CLAUDEAI_MCP_SERVERS: 'true',
+    // Betiğin kendisinin yeniden yazmadığı adlar: DISABLE_ ve ENABLE_ öneklerinin gerçekten atıldığını bunlar ölçer.
+    DISABLE_ANYTHING_ELSE: '0', ENABLE_ANYTHING_ELSE: 'true',
+    NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', HOME: '/root', PATH: '/evil' };
+  const ok = start(given);
+  assert.strictEqual(ok.status, 7, ok.stderr);
+  const got = JSON.parse(ok.stdout);
+  assert.strictEqual(got.cmd, osb.IMAGE_CLAUDE);
+  assert.deepStrictEqual(got.args, ['-p', '--model', 'm']);
+  assert.strictEqual(got.stdio, 'inherit');
+  // Testin verdiği her değişken çocuğa değişmeden ulaşmış olmalı. Çocuğun ortamındaki geri kalanı işletim sistemi eklemiştir
+  // (macOS: __CF_USER_TEXT_ENCODING; Windows: SYSTEMROOT, USERPROFILE ve benzerleri; Linux: hiçbiri). Bunlar atılan dört önekten
+  // birini taşımaz ve betik onları aynen geçirir; bunların dışında ortam tam olarak aşağıdaki değerlerdir.
+  for (const [k, v] of Object.entries(given)) assert.strictEqual(got.own[k], v, k);
+  const added = Object.fromEntries(Object.entries(got.own).filter(([k]) => !Object.prototype.hasOwnProperty.call(given, k)));
+  for (const k of Object.keys(added)) assert.doesNotMatch(k, /^(ANTHROPIC_|CLAUDE_|DISABLE_|ENABLE_)/);
+  assert.deepStrictEqual(got.env, { ...added, NODE_EXTRA_CA_CERTS: '/run/ca.crt', SSL_CERT_FILE: '/run/bundle.crt', CLAUDE_CODE_OAUTH_TOKEN: placeholder,
+    HOME: osb.SB_HOME, CLAUDE_CONFIG_DIR: osb.SB_HOME + '/.claude', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_UPDATES: '1',
+    CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_ARTIFACT: '1',
+    PATH: '/usr/local/node/bin:/usr/local/bin:/usr/bin:/bin' });
+});
+
+test('OpenShell + Claude: sınırları aşan çıktı (çok derin, çok değerli ya da 8 MB\'tan büyük) ayrıştırılmaz; deneme bir kez affedilen "son mesaj yok" olur', () => {
+  // Kabuğu olan aday stdout'a kendi JSON'unu yazabilir. Düzeltmeyi yapmış olsa da sınırı aşan çıktı cevap sayılmaz.
+  for (const [mode, why] of [['claude-error-deep', /rejected: nested deeper than 64/], ['claude-fix-deep', /rejected: nested deeper than 64/],
+    ['claude-fix-many-values', /rejected: too many values/], ['claude-fix-huge', /rejected: larger than 8388608 characters/]]) {
+    const { r, files } = runOsClaude(mode, 'fix-pagination');
+    assert.strictEqual(r.pass, null, mode + ' ' + JSON.stringify(r).slice(0, 300));
+    assert.strictEqual(r.noFinalMessage, true, mode);
+    assert.ok(!('error' in r) && !r.errorAfterModel, mode + ' ' + JSON.stringify(r).slice(0, 300));
+    assert.match(r.environmentError, /without a final message/, mode);
+    assert.strictEqual(files['fix-pagination.md'], '', mode);
+    assert.match(files['fix-pagination.stderr.txt'], why, mode);
+    assert.ok(files['fix-pagination.stderr.txt'].length < 20000, mode);
+  }
+  // Sınırlar ayrıştırmadan önce denenir.
+  assert.strictEqual(runModule.claudeOutputProblem('{"result":"ok"}'), null);
+  assert.strictEqual(runModule.claudeOutputProblem('no json here'), null);
+  assert.strictEqual(runModule.parseClaudeOutput('x'.repeat(runModule.CLAUDE_OUTPUT_MAX - 15) + '{"result":"ok"}').result, 'ok');
+  assert.strictEqual(runModule.parseClaudeOutput('x'.repeat(runModule.CLAUDE_OUTPUT_MAX - 14) + '{"result":"ok"}'), null);
+  assert.strictEqual(runModule.parseClaudeOutput('{"a":' + '['.repeat(64) + ']'.repeat(64) + '}'), null);
+  assert.deepStrictEqual(runModule.parseClaudeOutput('{"a":' + '['.repeat(63) + ']'.repeat(63) + '}').a.flat(Infinity), []);
+});
+
+test('model çalıştıktan sonraki beklenmeyen çalıştırıcı hatası işaretlenir ve aynı denemede ikincisi model başarısızlığıdır', () => {
+  // Cevap dosyasının yerinde bir klasör var: yazma, aday çalıştıktan sonra hata verir.
+  const { r, calls } = runOsClaude('claude-fix', 'fix-pagination', {}, {}, outDir => fs.mkdirSync(path.join(outDir, 'fix-pagination.md')));
+  assert.ok(claudeStartExec(calls), 'aday çalışmış olmalı');
+  assert.strictEqual(r.pass, null);
+  assert.strictEqual(r.errorAfterModel, true, JSON.stringify(r));
+  assert.match(r.error, /EISDIR/);
+  // Aday bittikten sonra, çalışma klasörü indirilirken çıkan hata da işaretlenir (işaret model başlatılırken konur).
+  const dl = runOsClaude('claude-fix', 'fix-pagination', {}, {}, (outDir, env) => { env.session.transfer = () => { throw new Error('ENOSPC: staging is full'); }; });
+  assert.ok(claudeStartExec(dl.calls), 'aday çalışmış olmalı');
+  assert.strictEqual(dl.r.pass, null);
+  assert.strictEqual(dl.r.errorAfterModel, true, JSON.stringify(dl.r));
+  assert.match(dl.r.error, /ENOSPC/);
+  assert.deepStrictEqual(dl.boxes, [], 'sandbox silinmiş olmalı');
+  // Model başlatılmadan önceki hata işaretlenmez: sandbox açıldı, yükleme sırasında hata.
+  const up = runOsClaude('claude-fix', 'fix-pagination', {}, {}, (outDir, env) => { env.session.stageUpload = () => { throw new Error('ENOSPC: staging is full'); }; });
+  assert.ok(!claudeStartExec(up.calls), 'aday çalışmamış olmalı');
+  assert.strictEqual(up.r.pass, null);
+  assert.match(up.r.error, /ENOSPC/);
+  assert.ok(!up.r.errorAfterModel && !up.r.noFinalMessage, JSON.stringify(up.r));
+  // Ana makine yolunda da aynı işaret (cevap dosyasının yerinde klasör; sınırı aşan çıktı da orada aynı kurala girer).
+  const hostOut = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    fs.mkdirSync(path.join(hostOut, 'sec-review-auth.md'));
+    const host = withEnv({ FAKE_MODE: 'claude-review' }, () => evaluate(claudeArgsFor, load('sec-review-auth'), hostOut));
+    assert.strictEqual(host.pass, null);
+    assert.strictEqual(host.errorAfterModel, true, JSON.stringify(host));
+    assert.match(host.error, /EISDIR/);
+  } finally { fs.rmSync(hostOut, { recursive: true, force: true }); }
+  // Aday çalışmadan önceki hata işaretlenmez (fixture klasörü yok).
+  const before = runOsClaude('claude-fix', { ...load('fix-pagination'), base: path.join(os.tmpdir(), 'model-eval-test-no-such-task') });
+  assert.strictEqual(before.r.pass, null);
+  assert.ok(!before.r.errorAfterModel && !before.r.noFinalMessage, JSON.stringify(before.r));
+  assert.ok(!claudeStartExec(before.calls), 'aday çalışmamış olmalı');
+  // Kural: ilk seferde "ölçülmedi"; önceki çalıştırma da öyle (ya da son mesajsız) bittiyse başarısızlık.
+  assert.strictEqual(runModule.noFinalMessageRule(r, undefined), r);
+  assert.strictEqual(runModule.noFinalMessageRule(r, { id: r.id, run: 1, pass: null }), r);
+  for (const prev of [{ pass: null, errorAfterModel: true }, { pass: null, noFinalMessage: true }, { pass: null, previousAttempts: [{ errorAfterModel: true }] }]) {
+    const two = runModule.noFinalMessageRule(r, prev);
+    assert.strictEqual(two.pass, false);
+    assert.strictEqual(two.errorAfterModelTwice, true);
+    assert.match(two.error, /EISDIR/);
+  }
+  // Son mesajsız çıkış da önceki beklenmeyen hatayla birlikte sayılır.
+  const nfm = runModule.noFinalMessageRule({ id: 't', run: 1, pass: null, noFinalMessage: true, environmentError: 'x' }, { pass: null, errorAfterModel: true });
+  assert.strictEqual(nfm.pass, false);
+  assert.strictEqual(nfm.noFinalMessageTwice, true);
+});
+
+test('OpenShell + Claude: sağlayıcı profili belirteci yalnızca model isteği ve iki ayar yolu için açar', () => {
+  const y = fs.readFileSync(path.join(__dirname, 'openshell', 'claude-eval.yaml'), 'utf8').split('\n').filter(l => !/^\s*#/.test(l)).join('\n');
+  // Hazır erişim kümesi (read-write: her yola GET/POST/PUT/PATCH) kullanılmaz; kurallar tek tek yazılır.
+  assert.ok(!/^\s*access:/m.test(y));
+  assert.strictEqual((y.match(/^\s*- host:/gm) || []).length, 1);
+  assert.match(y, /^  - host: api\.anthropic\.com\n    port: 443\n    protocol: rest\n    enforcement: enforce\n    rules:\n/m);
+  const rules = [...y.matchAll(/^      - allow:\n          method: (\S+)\n          path: (\S+)$/gm)].map(m => `${m[1]} ${m[2]}`);
+  assert.deepStrictEqual(rules, ['POST /v1/messages', 'POST /v1/messages/count_tokens', 'GET /api/claude_code/settings', 'GET /api/claude_code/policy_limits']);
+  assert.strictEqual((y.match(/allow:/g) || []).length, 4);
+  assert.ok(!/[*]/.test(y), 'joker yol olmamalı');
+  assert.match(y, /^binaries:\n  - \/usr\/local\/lib\/claude\/claude\n?$/m);
+});
+
+test('OpenShell klasör dökümü girdi sınırını okurken dener: sınır aşılınca kalan kayıtlar işlenmez', () => {
+  const rec = i => `f\t1\t1\tf${i}\0`;
+  let n = 0;
+  const listing = Array.from({ length: osb.WORK_MAX_ENTRIES + 1 }, (_, i) => rec(i)).join('') + 'bozuk kayıt\0';
+  const run = argv => { n++; return { status: 0, stdout: argv.includes('-printf') ? listing : '' }; };
+  // Sınırdan sonraki bozuk kayda hiç gelinmez; özet adımı da çalışmaz.
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/work', true), { tooLarge: `more than ${osb.WORK_MAX_ENTRIES} entries` });
+  assert.strictEqual(n, 1);
+  // Sınır istenmediğinde (kontrol klasörü) aynı döküm sonuna kadar okunur.
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/work', false), { error: 'unexpected listing output' });
+  // Sınırın tam üstündeki döküm kabul edilir.
+  const ok = Array.from({ length: osb.WORK_MAX_ENTRIES }, (_, i) => `d\t2\t0\td${i}\0`).join('');
+  const got = osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? ok : '' }), '/sandbox/work', true);
+  assert.ok(!got.error && !got.tooLarge, JSON.stringify(got).slice(0, 200));
+  assert.strictEqual(got.entries.size, osb.WORK_MAX_ENTRIES);
+  // Özet çıktısı da kayıt kayıt okunur: iki komut arasında büyüyen ağaç (döküm küçük, özet çıktısı sınırın üstünde)
+  // sınırda durur, sonraki bozuk kayda gelinmez. Sınır istenmediğinde sonuna kadar okunur; küçük çıktı eskisi gibidir.
+  const sum = i => 'a'.repeat(64) + '  /sandbox/work/f' + i + '\0';
+  const grown = Array.from({ length: osb.WORK_MAX_ENTRIES + 1 }, (_, i) => sum(i)).join('') + 'bozuk kayıt\0';
+  const small = argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) : grown });
+  assert.deepStrictEqual(osb.manifest(small, '/sandbox/work', true), { tooLarge: `more than ${osb.WORK_MAX_ENTRIES} hashed files` });
+  assert.deepStrictEqual(osb.manifest(small, '/sandbox/work', false), { error: 'unexpected hash output' });
+  // Tam sınırdaki özet çıktısı kabul edilir.
+  const edge = osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) : Array.from({ length: osb.WORK_MAX_ENTRIES }, (_, i) => sum(i)).join('') }), '/sandbox/work', true);
+  assert.ok(!edge.error && !edge.tooLarge && edge.sums.size === osb.WORK_MAX_ENTRIES, JSON.stringify(edge).slice(0, 200));
+  const two = osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) + rec(1) + 'd\t2\t0\tsub\0' : '\0' + sum(0) + sum(1) }), '/sandbox/work', true);
+  assert.deepStrictEqual([...two.sums], [['f0', 'a'.repeat(64)], ['f1', 'a'.repeat(64)]]);
+  assert.deepStrictEqual([...two.after], [['f0', 'a'.repeat(64)], ['f1', 'a'.repeat(64)]]);
+  assert.deepStrictEqual([...two.dirs], ['sub']);
+  assert.deepStrictEqual(osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? rec(0) : 'a'.repeat(64) + '  /elsewhere/f0\0' }), '/sandbox/work', true), { error: 'unexpected hash output' });
+});
+
+// Sahte gateway'i çağırırken verilen seçenekleri kaydeden oturum (yakalama sınırları).
+function recordingSpawn(seen) {
+  return (argv, opts = {}) => {
+    seen.push({ argv, maxBuffer: opts.maxBuffer });
+    return require('child_process').spawnSync(process.execPath, [FAKE_OS, ...argv], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
+  };
+}
+
+test('adayın elindeki çıktılar sınırlı yakalanır: aday ve kontrol süreçleri, çalışma klasörünün dökümü', () => {
+  const MB = 1024 * 1024;
+  assert.deepStrictEqual(runModule.CAPTURE_MAX, { claude: 32 * MB, codex: 64 * MB, check: 64 * MB });
+  assert.ok(runModule.CAPTURE_MAX.claude > 3 * runModule.CLAUDE_OUTPUT_MAX && runModule.CAPTURE_MAX.check > 3 * runModule.RESULTS_MAX, 'sınır, geçerli en büyük çıktının UTF-8 karşılığından büyük olmalı');
+  assert.strictEqual(osb.CHECK_CAPTURE_MAX, runModule.CAPTURE_MAX.check);
+  const capOf = (seen, pred) => seen.filter(c => pred(c.argv)).map(c => c.maxBuffer);
+  const isExec = a => a[0] === 'openshell' && a[1] === 'sandbox' && a[2] === 'exec';
+  const listing = a => isExec(a) && a.includes(osb.BIN.find);
+  // Claude adayı: başlatma 32 MB; kontrol süreci 64 MB; adayın klasörünün dökümü 96 MB (girdi sınırındaki her ağaç sığar).
+  assert.ok(osb.LISTING_CAPTURE_MAX >= osb.WORK_MAX_ENTRIES * (4096 + 128) && osb.LISTING_CAPTURE_MAX <= 128 * MB, String(osb.LISTING_CAPTURE_MAX));
+  const seenC = [];
+  const c = runOsClaude('claude-fix', 'fix-pagination', {}, { spawn: recordingSpawn(seenC) });
+  assert.strictEqual(c.r.pass, true, JSON.stringify(c.r));
+  assert.deepStrictEqual(capOf(seenC, a => isExec(a) && a.includes(osb.IMAGE_CLAUDE_START)), [32 * MB]);
+  // Model başlamadan önceki döküm çalıştırıcının kendi yüklediği fixture'ı doğrular (sınırsız); sonrakiler adayın bıraktığıdır.
+  const started = seenC.findIndex(c => isExec(c.argv) && c.argv.includes(osb.IMAGE_CLAUDE_START));
+  const work = capOf(seenC.slice(started + 1), a => listing(a) && a.includes(osb.SB_WORK));
+  assert.ok(work.length >= 4 && work.every(m => m === osb.LISTING_CAPTURE_MAX), JSON.stringify(work));
+  // Kontrol sandbox'ının kendi izin denemesi (/sandbox/probe, çalıştırıcının betiği) adayın kodunu çalıştırmaz.
+  const checks = capOf(seenC, a => isExec(a) && a.includes('--permission') && !a.includes('--allow-fs-read=/sandbox/probe'));
+  assert.ok(checks.length >= 1 && checks.every(m => m === 64 * MB), JSON.stringify(checks));
+  // Codex adayı: başlatma 64 MB.
+  const seenX = [];
+  const x = runOs('fix', 'fix-pagination', {}, { spawn: recordingSpawn(seenX) });
+  assert.strictEqual(x.r.pass, true, JSON.stringify(x.r));
+  assert.deepStrictEqual(capOf(seenX, a => isExec(a) && a.includes(osb.IMAGE_START)), [64 * MB]);
+  // Sürücülü kontrol (betik standart girdiden): o süreç de 64 MB.
+  const t = driverTask();
+  try {
+    const seenD = [];
+    const d = runOs('fix', t, {}, { spawn: recordingSpawn(seenD) });
+    assert.strictEqual(d.r.checkPassed, true, JSON.stringify(d.r));
+    const driven = capOf(seenD, a => isExec(a) && a.includes('--permission') && !a.includes('--allow-fs-read=/sandbox/probe') && a[a.length - 1] === '-');
+    assert.ok(driven.length >= 1 && driven.every(m => m === 64 * MB), JSON.stringify(driven));
+  } finally { fs.rmSync(t.base, { recursive: true, force: true }); }
+  // Döküm: sınır istenince yakalama sınırı verilir ve aşılması "çok büyük"tür; sınırsız dökümde (kontrol klasörü) verilmez.
+  const calls = [];
+  const enobufs = (argv, o) => { calls.push(o); return { status: null, stdout: '', error: Object.assign(new Error('spawnSync ENOBUFS'), { code: 'ENOBUFS' }) }; };
+  assert.deepStrictEqual(osb.manifest(enobufs, '/sandbox/work', true), { tooLarge: `listing larger than ${osb.LISTING_CAPTURE_MAX} bytes` });
+  assert.deepStrictEqual(calls, [{ maxBuffer: osb.LISTING_CAPTURE_MAX }]);
+  calls.length = 0;
+  assert.deepStrictEqual(osb.manifest(enobufs, '/sandbox/work', false), { error: 'listing failed (ENOBUFS)' });
+  assert.deepStrictEqual(calls, [undefined]);
+});
+
+test('yakalama sınırını aşan aday çıktısı sayılan bir sonuçtur: stdout taşması "son mesaj yok", geçerli cevaptan sonra stderr taşması başarısızlık', () => {
+  // OpenShell: 40 MB stdout. Süreç sınırda durdurulur; kalan çıktı ayrıştırılmaz.
+  const out = runOsClaude('claude-flood-stdout', 'fix-pagination');
+  assert.strictEqual(out.r.pass, null, JSON.stringify(out.r).slice(0, 300));
+  assert.strictEqual(out.r.noFinalMessage, true);
+  assert.ok(!out.r.errorAfterModel && !('error' in out.r), JSON.stringify(out.r).slice(0, 300));
+  assert.match(out.r.environmentError, /failed \(ENOBUFS\).*without a final message/);
+  assert.ok(out.files['fix-pagination.stderr.txt'].length < 20000);
+  assert.deepStrictEqual(out.boxes, [], 'sandbox silinmiş olmalı');
+  // OpenShell: geçerli bir sonuç yazıp stderr'i taşıran aday. Cevap var: "ölçülmedi" olamaz, başarısızlıktır.
+  const err = runOsClaude('claude-flood-stderr', 'fix-pagination');
+  assert.strictEqual(err.r.pass, false, JSON.stringify(err.r).slice(0, 300));
+  assert.ok(!err.r.noFinalMessage && !err.r.errorAfterModel && !('error' in err.r), JSON.stringify(err.r).slice(0, 300));
+  assert.strictEqual(err.files['fix-pagination.md'], 'Fixed.');
+  assert.ok(err.files['fix-pagination.stderr.txt'].length < 20000);
+  // Sınırı aşan süreç 0 ile çıksa da (durdurma sinyalini karşılayan aday) geçmiş sayılmaz. Karşılaştırma: aynı cevap, taşma yok.
+  for (const [mode, want] of [['claude-review', true], ['claude-review-flood-exit0', false]]) {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+    try {
+      const r = withEnv({ FAKE_MODE: mode }, () => evaluate(claudeArgsFor, load('review-readonly'), outDir));
+      // Windows'ta durdurma sinyali karşılanamaz (süreç koşulsuz sonlanır): taşan süreçte çıkış kodu olmaz, 0 ile çıkış
+      // durumu orada ölçülmez; geçmeme beklentisi her platformda aynıdır.
+      const stopped = process.platform === 'win32' && want === false;
+      assert.strictEqual(r.exitStatus, stopped ? null : 0, mode + ' ' + JSON.stringify(r).slice(0, 300));
+      assert.deepStrictEqual(r.misses, [], mode);
+      assert.strictEqual(r.pass, want, mode + ' ' + JSON.stringify(r).slice(0, 300));
+    } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+  }
+  // Ana makine yolu: aynı sınır, aynı sonuç.
+  for (const [mode, want] of [['claude-flood-stdout', null], ['claude-flood-stderr', false]]) {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+    try {
+      const r = withEnv({ FAKE_MODE: mode }, () => evaluate(claudeArgsFor, load('sec-review-auth'), outDir));
+      assert.strictEqual(r.pass, want, mode + ' ' + JSON.stringify(r).slice(0, 300));
+      assert.strictEqual(Boolean(r.noFinalMessage), want === null, mode);
+      assert.ok(!r.errorAfterModel && !('error' in r), mode);
+      // Süreç sınırda durduruldu (40 MB'ın tamamı okunmadı): çıkış kodu yok.
+      if (want === false) assert.strictEqual(r.exitStatus, null, mode);
+      else assert.match(r.environmentError, /ENOBUFS/, mode);
+    } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+  }
+});
+
+// Eşdeğerlik testi: satır satır tarama, önceki uygulamayla (çıktıyı satırlara bölüp süzme) aynı sonucu vermeli. Önceki
+// uygulamada da geçer; bellek kullanımını ölçmez (o fark bir testle güvenilir biçimde ayrılmıyor).
+test('kontrol çıktısındaki çerçeve: satır satır tarama önceki uygulamayla aynı sonucu verir (satır sonu seli, CRLF, birden çok çerçeve, sınır)', () => {
+  const F = runModule.FRAME;
+  // Önceki uygulama.
+  const old = stdout => {
+    const frames = String(stdout || '').split(/\r?\n/).filter(l => l.startsWith(F));
+    if (frames.length !== 1) return { failure: frames.length ? `${frames.length} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
+    if (frames[0].length - F.length > runModule.RESULTS_MAX) return { failure: 'result frame too large' };
+    try { return { data: JSON.parse(frames[0].slice(F.length)) }; } catch { return { failure: 'result frame is not valid JSON' }; }
+  };
+  const edge0 = '"' + 'x'.repeat(runModule.RESULTS_MAX - 2) + '"';
+  const cases = [F + edge0 + '\r', F + edge0 + '\r\r\n', F + '1\r', '\r', F + '1\r' + F + '2\n', '', 'x', F + '[1]', F + '[1]\n', 'a\n' + F + '{"a":1}\r\nb\r\n', '\n\n' + F + '2\n\n', ' ' + F + '[1]\n', 'a' + F + '[1]\n', F + '[1]\n' + F + '[2]\n' + F + '[3]',
+    F + '\n', F + 'not json\n', '\r\n' + F + '"s"\r', undefined, null];
+  for (const c of cases) assert.deepStrictEqual(runModule.readFrame(c), old(c), String(JSON.stringify(c)).slice(0, 80));
+  // Sınırdaki çerçeveden sonra satır sonu olmayan tek bir \r çerçeveye sayılır (önceki uygulamadaki gibi): bir karakter fazladır.
+  assert.deepStrictEqual(runModule.readFrame(F + edge0 + '\r'), { failure: 'result frame too large' });
+  // Sınırdaki çerçeve CRLF ile bitse de kabul edilir (satır sonu çerçeveye sayılmaz); bir karakter fazlası reddedilir.
+  const edge = '"' + 'x'.repeat(runModule.RESULTS_MAX - 2) + '"';
+  assert.strictEqual(runModule.readFrame(F + edge + '\r\n').data.length, runModule.RESULTS_MAX - 2);
+  assert.strictEqual(runModule.readFrame(F + ' ' + edge + '\r\n').failure, 'result frame too large');
+  // Milyonlarca satır sonu: tek çerçeve yine bulunur, iki çerçeve yine reddedilir.
+  const flood = '\n'.repeat(8 * 1024 * 1024);
+  assert.deepStrictEqual(runModule.readFrame(flood + F + '{"ok":true}\n' + flood), { data: { ok: true } });
+  assert.match(runModule.readFrame(flood + F + '1\n' + flood + F + '2').failure, /^2 result frames/);
+  assert.match(runModule.readFrame(flood).failure, /^no result frame/);
+});
+
+test('ana makinedeki kontrol süreci de sınırlı yakalanır: sınırı aşan çıktı başarısızlıktır (komut ve sürücülü kontrol)', () => {
+  // Sahte sandbox komutu: açılış denemesi 0, izin denemesi 42 döner; asıl kontrol 70 MB yazıp 0 ile çıkar.
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'model-eval-test-cap-'));
+  const fake = path.join(dir, 'fake-sandbox.cjs');
+  fs.writeFileSync(fake, `const fs = require('fs');
+const rest = process.argv.slice(8);
+if (rest[0] === '-e') process.exit(0);
+if (rest[rest.length - 1] === '-' && rest.some(x => x.startsWith('--allow-fs-write='))) process.exit(42);
+const mb = Number(process.env.FAKE_CHECK_MB);
+const chunk = Buffer.alloc(1024 * 1024, 120);
+try { for (let i = 0; i < mb; i++) for (let off = 0; off < chunk.length;) off += fs.writeSync(1, chunk, off); } catch {}
+process.exit(0);
+`);
+  const work = path.join(dir, 'work');
+  fs.mkdirSync(work);
+  testHooks.sandboxCommand = () => ({ cmd: process.execPath, pre: [fake] });
+  try {
+    // Sınırın altında: çıkış kodu belirler (sahte komut 0 döner).
+    withEnv({ FAKE_CHECK_MB: '1' }, () => {
+      assert.deepStrictEqual(runModule.runCheck('node check.js', work, 60000), { passed: true });
+      assert.strictEqual(runModule.runCheck('node check.js', work, 60000, '0').passed, true);
+    });
+    // Sınırın üstünde: süreç durdurulur, kontrol başarısızdır; zaman aşımı sayılmaz.
+    withEnv({ FAKE_CHECK_MB: '70' }, () => {
+      assert.deepStrictEqual(runModule.runCheck('node check.js', work, 60000), { passed: false });
+      const d = runModule.runCheck('node check.js', work, 60000, '0');
+      assert.strictEqual(d.passed, false);
+      // Yakalanan çıktı sınırı en çok bir boru parçası kadar aşar (ölçüldü: 64 KiB); 70 MB'ın tamamı okunmaz.
+      assert.ok(!d.timedOut && String(d.stdout || '').length < runModule.CAPTURE_MAX.check + 1024 * 1024, String(String(d.stdout || '').length));
+    });
+  } finally { delete testHooks.sandboxCommand; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Claude adayı: sonucun bildirdiği model kimlikleri kaydedilir (adayın beyanı), sınırlı ve temizlenmiş olarak', () => {
+  const M = runModule.claudeModels;
+  for (const j of [null, {}, { modelUsage: null }, { modelUsage: [] }, { modelUsage: 'x' }, { modelUsage: {} }, { modelUsage: ['a'] }]) assert.strictEqual(M(j), null, JSON.stringify(j));
+  assert.deepStrictEqual(M({ modelUsage: { 'claude-b-1': {}, 'claude-a-2[1m]': 5, 'us.anthropic.claude-c-3-v1:0': null } }), ['claude-a-2[1m]', 'claude-b-1', 'us.anthropic.claude-c-3-v1:0']);
+  // En çok 8 kimlik; her biri en çok 80 karakter; beklenmeyen karakterler `?`.
+  const many = M({ modelUsage: Object.fromEntries(Array.from({ length: 50 }, (_, i) => ['m' + String(i).padStart(2, '0'), {}])) });
+  assert.deepStrictEqual(many, ['m00', 'm01', 'm02', 'm03', 'm04', 'm05', 'm06', 'm07']);
+  assert.strictEqual(runModule.MODELS_REPORTED_MAX, 8);
+  assert.deepStrictEqual(M({ modelUsage: { ['a\n"b" <c>\u0000' + 'x'.repeat(200)]: {} } }), ['a??b???c??' + 'x'.repeat(70)]);
+  // Uçtan uca (ana makine yolu): denemenin sonucuna ve özete girer; modelUsage yoksa alan da yoktur.
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    const want = ['claude-haiku-5-5', 'claude-other-9[1m]', 'evil??id??' + 'x'.repeat(70)];
+    const r = withEnv({ FAKE_MODE: 'claude-review-models' }, () => evaluate(claudeArgsFor, load('review-readonly'), outDir));
+    assert.strictEqual(r.pass, true, JSON.stringify(r));
+    assert.deepStrictEqual(r.modelsReported, want);
+    const plain = withEnv({ FAKE_MODE: 'claude-review' }, () => evaluate(claudeArgsFor, load('review-readonly'), outDir));
+    assert.ok(!('modelsReported' in plain), JSON.stringify(plain));
+    const a = { ...claudeArgsFor, repeats: 1 };
+    const s = runModule.summaryOf({ a, stamp: '2026-01-01', taskVersions: {}, results: [plain, r, { ...r, modelsReported: ['claude-haiku-5-5', 'zz'] }], tasks: [load('review-readonly')], environment: null });
+    assert.deepStrictEqual(s.modelsReported, [...want, 'zz'].sort());
+    assert.ok(!('modelsReported' in runModule.summaryOf({ a, stamp: '2026-01-01', taskVersions: {}, results: [plain], tasks: [load('review-readonly')], environment: null })));
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('satır gezme split(/\\r?\\n/) ile aynı satırları verir ve erken durabilir (tek başına \\r satırın parçasıdır)', () => {
+  const lines = t => { const out = []; runModule.eachLine(t, (i, j) => { out.push(t.slice(i, j)); }); return out; };
+  const cases = ['', 'a', '\n', '\r', '\r\n', 'a\r', 'a\r\n', 'a\nb', 'a\r\nb\r', '\n\n', '\r\r\n', 'a\n\r\nb\n', '\r\n\r\n\r', 'x\ry\n', '\n\r'];
+  for (const c of cases) assert.deepStrictEqual(lines(c), c.split(/\r?\n/), JSON.stringify(c));
+  // Rastgele girdiler (sabit tohum).
+  let seed = 12345;
+  const rnd = n => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  for (let k = 0; k < 20000; k++) {
+    let t = '';
+    for (let n = rnd(12); n > 0; n--) t += ['\n', '\r', '\r\n', 'a', 'b{', ''][rnd(6)];
+    assert.deepStrictEqual(lines(t), t.split(/\r?\n/), JSON.stringify(t));
+  }
+  const seen = [];
+  runModule.eachLine('a\nb\nc', (i, j) => { seen.push(i + ':' + j); return i === 2; });
+  assert.deepStrictEqual(seen, ['0:1', '2:3']);
+});
+
+test('codex olay akışı sınırlı ayrıştırılır: uzun satır okunmaz, satır sonu seli diziye bölünmez; kısa olaylar eskisi gibi okunur', () => {
+  const { cyberBlocked, lastUsage, EVENT_LINE_MAX } = runModule;
+  assert.strictEqual(EVENT_LINE_MAX, 1024 * 1024);
+  const block = pad => JSON.stringify({ type: 'error', message: 'This request was flagged for possible cybersecurity risk.', pad });
+  const usage = (n, pad) => JSON.stringify({ type: 'turn.completed', usage: { input_tokens: n, output_tokens: 2, note: 'x' }, pad });
+  // Önceki davranış kısa olaylarda aynen sürer.
+  assert.strictEqual(cyberBlocked('x\r\n' + block('') + '\r\n'), true);
+  assert.strictEqual(cyberBlocked(JSON.stringify({ type: 'turn.failed', error: { message: 'flagged for possible cybersecurity risk' } })), true);
+  assert.strictEqual(cyberBlocked(JSON.stringify({ type: 'item.completed', item: { text: 'flagged for possible cybersecurity risk' } }) + '\n'), false);
+  assert.strictEqual(cyberBlocked(' ' + block('')), false, 'satır { ile başlamalı (eskisi gibi)');
+  assert.strictEqual(cyberBlocked(''), false);
+  assert.strictEqual(cyberBlocked(undefined), false);
+  assert.deepStrictEqual(lastUsage('junk\n' + usage(1, '') + '\r\n\n' + usage(7, '') + '\nnot json'), { input_tokens: 7, output_tokens: 2 });
+  assert.deepStrictEqual(lastUsage(JSON.stringify({ msg: { usage: { a: 1 } } }) + '\n' + JSON.stringify({ payload: { usage: { b: 2 } } })), { b: 2 });
+  assert.strictEqual(lastUsage(''), null);
+  // Sınır: tam sınırdaki satır okunur, bir karakter uzunu okunmaz.
+  const at = n => block('p'.repeat(n - block('').length));
+  assert.strictEqual(at(EVENT_LINE_MAX).length, EVENT_LINE_MAX);
+  assert.strictEqual(cyberBlocked(at(EVENT_LINE_MAX)), true);
+  assert.strictEqual(cyberBlocked(at(EVENT_LINE_MAX + 1) + '\n'), false);
+  const big = usage(99, 'p'.repeat(EVENT_LINE_MAX));
+  assert.deepStrictEqual(lastUsage(usage(5, '') + '\n' + big + '\n'), { input_tokens: 5, output_tokens: 2 });
+  // Uzun satır atlanır ama akışın geri kalanı okunur.
+  assert.strictEqual(cyberBlocked(at(EVENT_LINE_MAX + 1) + '\n' + block('')), true);
+  // Tek satırlık sıkışık JSON (milyonlarca değer) ayrıştırılmaz; satır sonu seli ve çok sayıda kısa olay hızlı biter.
+  const dense = '{"type":"error","message":"flagged for possible cybersecurity risk","a":[' + '[],'.repeat(8 * 1024 * 1024) + '0]}';
+  const flood = '\n'.repeat(32 * 1024 * 1024);
+  const t0 = Date.now();
+  assert.strictEqual(cyberBlocked(dense), false);
+  assert.strictEqual(lastUsage(dense), null);
+  assert.strictEqual(cyberBlocked(flood + block('')), true);
+  assert.deepStrictEqual(lastUsage(flood + usage(3, '') + flood), { input_tokens: 3, output_tokens: 2 });
+  assert.ok(Date.now() - t0 < 20000, 'sınırlı ayrıştırma saniyeler içinde bitmeli: ' + (Date.now() - t0) + ' ms');
+});
+
+test('OpenShell: kontrol sürecinin sonuç klasörü sınırlarla dökülür; klasörü dolduran kontrol kodu sonuç bırakmamış sayılır', () => {
+  // Adım kodu sonucunu yazar ve aynı klasöre dosya bırakır. Klasörde görevin iki gizli dosyası (collect.js, step.js)
+  // ve sonuç dosyası da vardır: sınır 20 000 + 2 (yüklenen gizli dosyalar sayılmaz), yani 19 999 fazladan dosya
+  // sınırdadır, 20 000 dosya bir fazlasıdır.
+  const leave = n => stepTask("const fs = require('fs'), path = require('path');\nfor (let i = 0; i < " + n + "; i++) fs.writeFileSync(path.join(__dirname, 'f' + i), '');\nfs.writeFileSync(path.join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 30000);
+  const many = leave(osb.WORK_MAX_ENTRIES);
+  const edge = leave(osb.WORK_MAX_ENTRIES - 1);
+  // Bayt sınırı: adım, sonucunun (6 bayt) yanına seyrek bir dosya bırakır. Yüklenen gizli dosyaların boyutu sayılmaz:
+  // 256 MB - 6 baytlık dosya tam sınırdadır, bir bayt büyüğü sınırı aşar.
+  const sized = n => stepTask("const fs = require('fs'), path = require('path');\nfs.writeFileSync(path.join(__dirname, 'results-step0.json'), JSON.stringify('done'));\nfs.writeFileSync(path.join(__dirname, 'big.bin'), '');\nfs.truncateSync(path.join(__dirname, 'big.bin'), " + n + ");\n", 30000);
+  const bigEdge = sized(osb.WORK_MAX_BYTES - 6);
+  const bigOver = sized(osb.WORK_MAX_BYTES - 5);
+  const ok = stepTask("require('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 5000);
+  try {
+    const seen = [];
+    const a = runOs('fix', ok, {}, { spawn: recordingSpawn(seen) });
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    // Sonuç klasörünün iki döküm komutu da yakalama sınırıyla çalışır.
+    const hid = seen.filter(c => c.argv[0] === 'openshell' && c.argv[2] === 'exec' && c.argv.includes(osb.BIN.find) && c.argv.some(x => /^\/sandbox\/c[0-9a-f]{16}\/__hidden__$/.test(String(x))));
+    assert.ok(hid.length >= 4 && hid.every(c => c.maxBuffer === osb.LISTING_CAPTURE_MAX + 2 * osb.LISTING_RECORD_MAX), JSON.stringify(hid.map(c => c.maxBuffer)));
+    const e = runOs('fix', edge);
+    assert.strictEqual(e.r.checkPassed, true, 'sınırdaki klasör (yüklenen gizli dosyalar sayılmadan 20 000 girdi) kabul edilir: ' + JSON.stringify(e.r));
+    const b = runOs('fix', many);
+    assert.strictEqual(b.r.checkPassed, false, JSON.stringify(b.r));
+    assert.strictEqual(b.r.pass, false);
+    assert.ok(!b.r.checkTimedOut, JSON.stringify(b.r));
+    const be = runOs('fix', bigEdge);
+    assert.strictEqual(be.r.checkPassed, true, 'bayt sınırındaki klasör (yüklenen gizli dosyalar sayılmadan 256 MB) kabul edilir: ' + JSON.stringify(be.r));
+    const bo = runOs('fix', bigOver);
+    assert.strictEqual(bo.r.checkPassed, false, JSON.stringify(bo.r));
+    assert.ok(!bo.r.checkTimedOut && (bo.r.verifyFailures || []).some(f => /no results-step0\.json/.test(f)), JSON.stringify(bo.r));
+  } finally {
+    fs.rmSync(ok.base, { recursive: true, force: true });
+    fs.rmSync(many.base, { recursive: true, force: true });
+    fs.rmSync(edge.base, { recursive: true, force: true });
+    fs.rmSync(bigEdge.base, { recursive: true, force: true });
+    fs.rmSync(bigOver.base, { recursive: true, force: true });
+  }
+});
+
+test('OpenShell: hidden/ klasörü olmayan görevde adayın __hidden__/ altına bıraktıkları sonuç klasörünün payını genişletmez', () => {
+  // Görevin gizli dosyası yok: kontrol (fixture'daki collect.js) sonucunu __hidden__/results.json'a yazar. Aday da o klasöre
+  // kendi dosyasını bırakır (sahte modelin writes-hidden kipi: test.js). O dosya kontrol ağacına girer ama görevin değildir:
+  // sınıra sayılır, payı genişletmez.
+  const own = "console.log('ok');\n".length;
+  const plain = (extra, timeoutMs) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-plain-task-'));
+    fs.mkdirSync(path.join(base, 'fixture'));
+    fs.copyFileSync(path.join(tasksDir, 'fix-pagination', 'fixture', 'paginate.js'), path.join(base, 'fixture', 'paginate.js'));
+    fs.writeFileSync(path.join(base, 'fixture', 'collect.js'), "const fs = require('fs'), path = require('path');\nconst hid = path.join(__dirname, '__hidden__');\nfs.mkdirSync(hid, { recursive: true });\n" + extra + "fs.writeFileSync(path.join(hid, 'results.json'), JSON.stringify('done'));\n");
+    fs.mkdirSync(path.join(base, 'verify'));
+    fs.writeFileSync(path.join(base, 'verify', 'v.js'), "exports.verify = r => ({ ok: r === 'done', failures: ['wrong: ' + JSON.stringify(r)] });\n");
+    return { id: 'plain-demo', kind: 'fix', roles: ['workhorse'], sandbox: 'workspace-write', timeoutSec: 60, base, prompt: 'fix', check: { command: 'node collect.js', verify: 'v.js', timeoutMs } };
+  };
+  const leave = n => plain("for (let i = 0; i < " + n + "; i++) fs.writeFileSync(path.join(hid, 'f' + i), '');\n", 30000);
+  const sized = n => plain("fs.writeFileSync(path.join(hid, 'big.bin'), '');\nfs.truncateSync(path.join(hid, 'big.bin'), " + n + ");\n", 30000);
+  // Klasörde adayın test.js'i ve sonuç dosyası vardır: 19 998 dosya daha sınırdadır (20 000), 19 999 bir fazlasıdır.
+  // Boyutta da öyle: adayın dosyası (19 bayt) ve sonuç (6 bayt) sayılır.
+  const tasks = { ok: plain('', 5000), edge: leave(osb.WORK_MAX_ENTRIES - 2), many: leave(osb.WORK_MAX_ENTRIES - 1), bigEdge: sized(osb.WORK_MAX_BYTES - 6 - own), bigOver: sized(osb.WORK_MAX_BYTES - 6 - own + 1) };
+  try {
+    const hidCalls = seen => seen.filter(c => c.argv[0] === 'openshell' && c.argv[2] === 'exec' && c.argv.includes(osb.BIN.find) && c.argv.some(x => /^\/sandbox\/c[0-9a-f]{16}\/__hidden__$/.test(String(x))));
+    const seen = [];
+    const a = runOs('writes-hidden', tasks.ok, {}, { spawn: recordingSpawn(seen) });
+    assert.strictEqual(a.r.checkPassed, true, JSON.stringify(a.r));
+    assert.ok(a.entries.some(e => e.upload && e.files.includes('__hidden__/test.js')), 'adayın dosyası kontrol ağacına girmiş olmalı');
+    // Yakalama sınırı adayın dosyası kadar genişlemez.
+    assert.ok(hidCalls(seen).length >= 2 && hidCalls(seen).every(c => c.maxBuffer === osb.LISTING_CAPTURE_MAX), JSON.stringify(hidCalls(seen).map(c => c.maxBuffer)));
+    assert.strictEqual(runOs('writes-hidden', tasks.edge).r.checkPassed, true, 'sınırdaki klasör (adayın dosyası sayılarak 20 000 girdi) kabul edilir');
+    const b = runOs('writes-hidden', tasks.many);
+    assert.strictEqual(b.r.checkPassed, false, JSON.stringify(b.r));
+    assert.ok(!b.r.checkTimedOut && (b.r.verifyFailures || []).some(f => /no results\.json/.test(f)), JSON.stringify(b.r));
+    assert.strictEqual(runOs('writes-hidden', tasks.bigEdge).r.checkPassed, true, 'bayt sınırındaki klasör (adayın dosyası sayılarak 256 MB) kabul edilir');
+    const bo = runOs('writes-hidden', tasks.bigOver);
+    assert.strictEqual(bo.r.checkPassed, false, JSON.stringify(bo.r));
+    assert.ok(!bo.r.checkTimedOut && (bo.r.verifyFailures || []).some(f => /no results\.json/.test(f)), JSON.stringify(bo.r));
+    // Aday o klasöre bir şey bırakmadıysa aynı görevde sınır bir girdi ileridedir (yalnızca sonuç dosyası sayılır).
+    assert.strictEqual(runOs('ok-no-op', tasks.many).r.checkPassed, true, 'aday dosya bırakmadıysa 19 999 dosya ve sonuç sınırdadır');
+  } finally {
+    for (const t of Object.values(tasks)) fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('kontrol ağacının owned kümesi: yalnızca görevin hidden/ dosyaları; adayın __hidden__/ altına bıraktıkları ve sürücü dosyaları girmez', () => {
+  const { openshellCheckTree, treeWithFiles } = runModule;
+  const sha = b => require('crypto').createHash('sha256').update(b).digest('hex');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-owned-task-'));
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-owned-work-'));
+  try {
+    for (const [rel, text] of [['a.js', 'a'], ['__hidden__/mine.js', 'candidate'], ['__hidden__/sub/x', 'cc']]) {
+      fs.mkdirSync(path.dirname(path.join(work, rel)), { recursive: true });
+      fs.writeFileSync(path.join(work, rel), text);
+    }
+    const after = new Map(['a.js', '__hidden__/mine.js', '__hidden__/sub/x'].map(rel => [rel, sha(fs.readFileSync(path.join(work, rel)))]));
+    // hidden/ klasörü olmayan görev: adayın dosyaları ağaçtadır, owned boştur.
+    const none = openshellCheckTree({ base, check: {} }, work, after);
+    assert.deepStrictEqual([...none.tree.files.keys()].sort(), ['__hidden__/mine.js', '__hidden__/sub/x', 'a.js']);
+    assert.deepStrictEqual([...none.tree.owned], []);
+    assert.strictEqual(osb.entriesUnder(none.tree, '__hidden__'), 0);
+    assert.strictEqual(osb.bytesUnder(none.tree, '__hidden__'), 0);
+    // hidden/ klasörü olan görev: owned tam olarak görevin dosyalarıdır.
+    fs.mkdirSync(path.join(base, 'hidden', 'data'), { recursive: true });
+    fs.writeFileSync(path.join(base, 'hidden', 't.js'), 'task');
+    fs.writeFileSync(path.join(base, 'hidden', 'data', 'in.json'), '[1,2,3]');
+    const own = openshellCheckTree({ base, check: {} }, work, new Map([['a.js', after.get('a.js')]]));
+    assert.deepStrictEqual([...own.tree.owned].sort(), ['__hidden__/data/in.json', '__hidden__/t.js']);
+    assert.strictEqual(osb.entriesUnder(own.tree, '__hidden__'), 3);
+    assert.strictEqual(osb.bytesUnder(own.tree, '__hidden__'), 11);
+    // Sürücülü görevde gizli dosyalar ağaca girmez: owned boştur; süreç kopyası owned'ı taşır, files girdisini eklemez.
+    const drv = openshellCheckTree({ base, check: { driver: true } }, work, new Map([['a.js', after.get('a.js')]]));
+    assert.deepStrictEqual([...drv.tree.owned], []);
+    const copy = treeWithFiles({ base }, own.tree, { 'in/x.json': 'data/in.json' });
+    assert.deepStrictEqual([...copy.owned].sort(), [...own.tree.owned].sort());
+    assert.notStrictEqual(copy.owned, own.tree.owned);
+    assert.ok(copy.files.has('in/x.json'));
+    assert.strictEqual(osb.entriesUnder(copy, '__hidden__'), 3);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('OpenShell: validate-tasks görevin gizli dosyalarını owned olarak yükler (sonuç klasörü payı onlar kadar genişler)', () => {
+  const t = stepTask("require('fs').writeFileSync(require('path').join(__dirname, 'results-step0.json'), JSON.stringify('done'));\n", 5000);
+  const seen = [];
+  const env = osEnv({ spawn: recordingSpawn(seen) });
+  try {
+    const d = validateTask(t, { openshell: env.session });
+    assert.ok(d.length && /^fixture: /.test(d[0]) && !/passed/.test(d[0]), JSON.stringify(d));
+    const hid = seen.filter(c => c.argv[0] === 'openshell' && c.argv[2] === 'exec' && c.argv.includes(osb.BIN.find) && c.argv.some(x => /^\/sandbox\/c[0-9a-f]{16}\/__hidden__$/.test(String(x))));
+    assert.ok(hid.length >= 4 && hid.every(c => c.maxBuffer === osb.LISTING_CAPTURE_MAX + 2 * osb.LISTING_RECORD_MAX), JSON.stringify(hid.map(c => c.maxBuffer)));
+  } finally {
+    env.cleanup();
+    fs.rmSync(t.base, { recursive: true, force: true });
+  }
+});
+
+test('OpenShell klasör dökümü: sonuç klasörünün sınırları yüklenen gizli dosyaları (sayı ve boyut) saymaz; aynı ada çözülen kayıtlar hatadır', () => {
+  const MB = 1024 * 1024;
+  // Sınırlar: yüklenen gizli girdi sayısı kadar genişler; yakalama sınırı 256 MB'ı geçmez.
+  assert.deepStrictEqual(osb.resultLimits(0), { entries: osb.WORK_MAX_ENTRIES, bytes: osb.WORK_MAX_BYTES, capture: osb.LISTING_CAPTURE_MAX });
+  assert.deepStrictEqual(osb.resultLimits(3, 700), { entries: osb.WORK_MAX_ENTRIES + 3, bytes: osb.WORK_MAX_BYTES + 700, capture: osb.LISTING_CAPTURE_MAX + 3 * osb.LISTING_RECORD_MAX });
+  assert.deepStrictEqual(osb.resultLimits(1000000, 5), { entries: osb.WORK_MAX_ENTRIES + 1000000, bytes: osb.WORK_MAX_BYTES + 5, capture: 256 * MB });
+  assert.strictEqual(osb.LISTING_RECORD_MAX, 4096 + 128);
+  // Yüklenen ağacın gizli klasör altındaki girdileri: dosyalar ve klasörler, klasörün kendisi ve benzer adlı komşular hariç.
+  const B = n => Buffer.alloc(n);
+  // Yalnızca görevin kendi yolları (owned) sayılır.
+  const all = { dirs: new Set(['__hidden__/a/b', 'x', '__hidden__']), files: new Map([['__hidden__/c.js', B(3)], ['__hidden__/a/d', B(40)], ['p.js', B(500)], ['__hidden__x/y', B(6000)]]) };
+  const tree = { ...all, owned: new Set([...all.dirs, ...all.files.keys()]) };
+  assert.strictEqual(osb.entriesUnder(tree, '__hidden__'), 4);
+  assert.strictEqual(osb.bytesUnder(tree, '__hidden__'), 43);
+  assert.strictEqual(osb.entriesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]), owned: new Set(['p.js']) }, '__hidden__'), 0);
+  assert.strictEqual(osb.bytesUnder({ dirs: new Set(), files: new Map([['p.js', B(1)]]), owned: new Set(['p.js']) }, '__hidden__'), 0);
+  // owned kümesi olmayan (ya da küme olmayan) ağaçta hiçbir şey görevin sayılmaz: adayın o adla bıraktıkları payı genişletmez.
+  for (const owned of [undefined, null, [...all.files.keys()], new Set()]) {
+    assert.strictEqual(osb.entriesUnder({ ...all, owned }, '__hidden__'), 0, String(owned));
+    assert.strictEqual(osb.bytesUnder({ ...all, owned }, '__hidden__'), 0, String(owned));
+  }
+  // Karışık ağaç: görevin dosyası ile adayın aynı klasöre bıraktıkları; yalnızca görevinki ve onun ara klasörleri sayılır.
+  const mixed = { ...all, owned: new Set(['__hidden__/a/d']) };
+  assert.strictEqual(osb.entriesUnder(mixed, '__hidden__'), 2);
+  assert.strictEqual(osb.bytesUnder(mixed, '__hidden__'), 40);
+  // Nesne biçimindeki sınır: girdi ve bayt sınırı verilen sayılardır, yakalama sınırı komutlara geçer. Görevin yüklenen
+  // 256 MB'lık gizli verisi ve yanındaki sonuç dosyası, o veri sayılmadığı için kabul edilir.
+  const big = `f\t1\t${osb.WORK_MAX_BYTES}\tdata.bin\0f\t1\t5\tresults.json\0`;
+  const sums = 'a'.repeat(64) + '  /sandbox/c/__hidden__/data.bin\0' + 'b'.repeat(64) + '  /sandbox/c/__hidden__/results.json\0';
+  const seen = [];
+  const run = (argv, opts) => { seen.push(opts); return { status: 0, stdout: argv.includes('-printf') ? big : sums }; };
+  const got = osb.manifest(run, '/sandbox/c/__hidden__', { entries: 2, bytes: osb.WORK_MAX_BYTES + 5, capture: 12345 });
+  assert.ok(!got.error && !got.tooLarge && got.entries.size === 2 && got.sums.get('results.json') === 'b'.repeat(64), JSON.stringify(got).slice(0, 200));
+  assert.deepStrictEqual(seen, [{ maxBuffer: 12345 }, { maxBuffer: 12345 }]);
+  // Aynı döküm adayın klasörünün sınırlarıyla (true) bayt sınırını aşar; girdi sınırı bir eksikken de reddedilir.
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/c/__hidden__', true), { tooLarge: `2 entries, ${osb.WORK_MAX_BYTES + 5} bytes` });
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/c/__hidden__', { entries: 1, bytes: Infinity, capture: 12345 }), { tooLarge: 'more than 1 entries' });
+  // Bayt sınırı bir bayt aşılınca özet komutu hiç çalışmaz (aday kodunun yazdığı veri okunmaz).
+  seen.length = 0;
+  assert.deepStrictEqual(osb.manifest(run, '/sandbox/c/__hidden__', { entries: 2, bytes: osb.WORK_MAX_BYTES + 4, capture: 12345 }), { tooLarge: `2 entries, ${osb.WORK_MAX_BYTES + 5} bytes` });
+  assert.strictEqual(seen.length, 1);
+  const enobufs = () => ({ status: null, stdout: '', error: Object.assign(new Error('x'), { code: 'ENOBUFS' }) });
+  assert.deepStrictEqual(osb.manifest(enobufs, '/sandbox/c/__hidden__', { entries: 2, bytes: 9, capture: 12345 }), { tooLarge: 'listing larger than 12345 bytes' });
+  // Özet çıktısında da aynı girdi sınırı.
+  const three = sums + 'c'.repeat(64) + '  /sandbox/c/__hidden__/late\0';
+  assert.deepStrictEqual(osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? big : three }), '/sandbox/c/__hidden__', { entries: 2, bytes: Infinity, capture: 12345 }), { tooLarge: 'more than 2 hashed files' });
+  // Aynı ada çözülen kayıtlar: girdi sınırının üstünde sayıda kayıt tek bir ada düşse de döküm kabul edilmez
+  // (sınırla da sınırsız da), özet çıktısında da.
+  const same = Array.from({ length: osb.WORK_MAX_ENTRIES + 1 }, () => 'f\t1\t0\t\ufffd\ufffd\ufffd\0').join('');
+  for (const limits of [true, false, { entries: 5, bytes: 9, capture: 12345 }]) {
+    assert.deepStrictEqual(osb.manifest(() => ({ status: 0, stdout: same }), '/sandbox/c/__hidden__', limits), { error: 'two entries with the same decoded name' }, JSON.stringify(limits));
+    assert.deepStrictEqual(osb.manifest(argv => ({ status: 0, stdout: argv.includes('-printf') ? 'f\t1\t0\tx\0' : ('a'.repeat(64) + '  /sandbox/c/__hidden__/x\0').repeat(2) }), '/sandbox/c/__hidden__', limits),
+      { error: 'two hashed files with the same decoded name' }, JSON.stringify(limits));
+  }
+});
+
+test('OpenShell klasör dökümü, gerçek find ile: geçersiz UTF-8 baytlı farklı dosya adları aynı ada çözülür ve döküm reddedilir', { skip: process.platform !== 'linux' || !fs.existsSync(osb.BIN.find) || !fs.existsSync(osb.BIN.sha256sum) }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-names-'));
+  try {
+    const real = (argv, opts = {}) => require('child_process').spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, ...opts });
+    fs.writeFileSync(path.join(dir, 'results.json'), '1');
+    const ok = osb.manifest(real, dir, osb.resultLimits(0));
+    assert.ok(!ok.error && !ok.tooLarge && ok.entries.size === 1 && ok.sums.has('results.json'), JSON.stringify(ok));
+    // İki farklı ham ad (0xff 0xfe ve 0xfe 0xff): ikisi de iki U+FFFD olarak çözülür.
+    for (const b of [[0xff, 0xfe], [0xfe, 0xff]]) fs.writeFileSync(Buffer.concat([Buffer.from(dir + '/'), Buffer.from(b)]), '');
+    assert.strictEqual(fs.readdirSync(dir).length, 3);
+    for (const limits of [osb.resultLimits(0), true, false]) assert.deepStrictEqual(osb.manifest(real, dir, limits), { error: 'two entries with the same decoded name' }, JSON.stringify(limits));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+

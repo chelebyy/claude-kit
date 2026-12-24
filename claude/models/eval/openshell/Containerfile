@@ -1,6 +1,6 @@
 # Model-eval sandbox image for the OpenShell backend (claude-kit). The toolset is a test condition: change it only
 # with a new image tag (the image ID is part of every OpenShell results folder's identity). Build with build-image.sh,
-# which downloads and verifies Node and the Codex vendor tree into the build context.
+# which downloads and verifies Node, the Codex vendor tree and the Claude Code binary into the build context.
 # Base image pinned by digest (ubuntu:24.04 as of 2026-11-28).
 FROM docker.io/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 ENV DEBIAN_FRONTEND=noninteractive
@@ -19,5 +19,10 @@ RUN mkdir -p /usr/local/node && tar -xJf /tmp/node.tar.xz -C /usr/local/node --s
 COPY codex/ /usr/local/lib/codex/
 COPY start.cjs /usr/local/lib/codex/start.cjs
 RUN chmod -R a+rX,go-w /usr/local/lib/codex && /usr/local/lib/codex/bin/codex --version
+# Claude Code native binary from the npm package @anthropic-ai/claude-code-linux-x64@<version> (one executable, no Node).
+# Its provider trusts it by path as well; start-claude.cjs is installed as /usr/local/lib/claude/start.cjs.
+COPY claude/ /usr/local/lib/claude/
+COPY start-claude.cjs /usr/local/lib/claude/start.cjs
+RUN chmod -R a+rX,go-w /usr/local/lib/claude && /usr/local/lib/claude/claude --version
 ENV PATH=/usr/local/lib/codex/codex-path:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 USER ubuntu

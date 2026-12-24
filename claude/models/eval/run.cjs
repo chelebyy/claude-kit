@@ -4,8 +4,9 @@
 //   node claude/models/eval/run.cjs --model <slug> --effort <efor> --tier <fast|default>
 //     [--cyber-access-program <standard|daybreak_blue|daybreak_red>] [--task <id>] [--split <dev|frozen>]
 //     [--repeats <1-10>] [--tasks <görev-klasörü>] [--results <sonuç-klasörü>] [--dry-run] [--untrusted]
-//     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör>
-//       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu; yalnızca Windows>] [--openshell-provider <sağlayıcı, varsayılan codex-eval>]
+//     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör; yalnızca Codex adayı>
+//       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu; yalnızca Windows>]
+//       [--openshell-provider <sağlayıcı, varsayılan Codex adayında codex-eval, Claude adayında claude-eval>]
 // --tasks: depo dışındaki (ör. özel) bir görev seti; verilirse sonuçlar varsayılan olarak onun yanındaki results/
 // klasörüne yazılır, böylece özel görevlerin cevapları açık depoya girmez.
 // Her görev için: fixture geçici bir klasöre kopyalanır, Codex
@@ -93,9 +94,10 @@ function parseArgs(argv) {
   return a;
 }
 
-// --backend ve --openshell-* seçenekleri. OpenShell arka ucu şimdilik yalnızca Codex adaylarını çalıştırır; Windows'a
+// --backend ve --openshell-* seçenekleri. OpenShell arka ucu Codex ve Claude adaylarını çalıştırır; Windows'a
 // özgü Codex seçenekleri (sandbox kipi, giriş deposu) orada kullanılmaz: aday sandbox içinde, yer tutucu giriş
-// dosyasıyla çalışır. İmaj ve hesap kimliğinin okunacağı klasör açıkça verilir (varsayılanı yok).
+// bilgisiyle çalışır. İmaj açıkça verilir (varsayılanı yok); Codex adayında hesap kimliğinin okunacağı klasör de.
+// Claude adayında hesap kimliği yoktur: giriş belirtecini yalnızca gateway tutar, --openshell-codex-home reddedilir.
 function parseBackend(a) {
   if (a.backend === undefined) a.backend = 'windows';
   else if (!BACKENDS.has(a.backend)) throw new Error('--backend: windows|openshell');
@@ -107,13 +109,14 @@ function parseBackend(a) {
     // ~/.codex/auth.json, özel görev seti ve ~/.ssh okunabildi); modelin komutlarında ağ kapalıdır ama codex süreci API'ye bağlanır
     // ve modelin gördüğü her şey modele gider. Bu yüzden Linux'ta Codex
     // adayları yalnızca OpenShell'de çalışır. Claude adaylarının araçlarını Claude Code'un izin sistemi çalışma
-    // klasörüyle sınırlar (README "Bilinen sınırlar"); OpenShell onları henüz çalıştırmadığı için bu yol onlara açık kalır.
+    // klasörüyle sınırlar ve onlara kabuk verilmez (README "Bilinen sınırlar"); bu yol onlara açık kalır, ama kabuk
+    // (test çalıştırma) yalnızca OpenShell arka ucunda verilir.
     if (platform === 'linux' && a.provider !== 'claude') {
       throw new Error('Linux\'ta Codex adayları yalnızca --backend openshell ile çalışır: Codex\'in kendi sandbox\'ı Linux\'ta okumayı kısıtlamaz (README "OpenShell arka ucu")');
     }
     return;
   }
-  if (a.provider === 'claude') throw new Error('--backend openshell şimdilik yalnızca Codex adaylarını çalıştırır; Claude modelleri için --backend windows');
+  const isClaude = a.provider === 'claude';
   if (a.codexWindowsSandbox !== undefined || a.codexAuthStore !== undefined) {
     throw new Error('--codex-windows-sandbox ve --codex-auth-store --backend openshell ile kullanılmaz (aday sandbox içinde, yer tutucu giriş dosyasıyla çalışır)');
   }
@@ -126,13 +129,29 @@ function parseBackend(a) {
     a.openshellDistro = a.openshellDistro || 'Ubuntu';
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(a.openshellDistro)) throw new Error('--openshell-distro geçerli bir WSL dağıtım adı olmalı');
   } else throw new Error('--backend openshell yalnızca Windows (WSL) ve Linux\'ta çalışır');
-  a.openshellProvider = a.openshellProvider || 'codex-eval';
+  a.openshellProvider = a.openshellProvider || (isClaude ? 'claude-eval' : 'codex-eval');
   if (!SLUG_RE.test(a.openshellProvider)) throw new Error('--openshell-provider geçerli bir sağlayıcı adı olmalı');
   if (typeof a.openshellImage !== 'string' || !IMAGE_RE.test(a.openshellImage)) throw new Error('--openshell-image <imaj> gerekir (ör. localhost/claude-kit-eval:2026-11-28)');
+  if (isClaude) {
+    if (a.openshellCodexHome !== undefined) throw new Error('--openshell-codex-home Claude adaylarında kullanılmaz (hesap kimliği yok; giriş belirtecini gateway tutar)');
+    return;
+  }
   if (typeof a.openshellCodexHome !== 'string' || !fs.existsSync(a.openshellCodexHome) || !fs.statSync(a.openshellCodexHome).isDirectory()) {
     throw new Error("--openshell-codex-home <klasör> gerekir: sağlayıcıyı oluşturan ayrı değerlendirme girişinin klasörü (hesap kimliği oradaki auth.json'dan okunur)");
   }
 }
+
+// Adayın ve kontrol süreçlerinin çıktısı adayın elindedir. spawnSync çıktıyı maxBuffer'a kadar belleğe alır (sınır
+// stdout ile stderr'in toplamınadır; ölçüldü) ve aşılınca süreci durdurup ENOBUFS döndürür: bu süreçlerde sınır,
+// okunacak en büyük geçerli çıktının üstüne çekilir (bayt; aşağıdaki karakter sınırlarının UTF-8 karşılığından
+// büyük, kalan pay öteki akışa). Sınırı aşan çalıştırma hatayla bitmiş sayılır: adayda "son mesaj yok" ya da
+// başarısızlık, kontrolde başarısızlık; süreç 0 ile çıkmış olsa da (durdurma sinyalinden önce bitebilir ya da
+// sinyali karşılayabilir).
+// - claude: sonuç nesnesi en çok CLAUDE_OUTPUT_MAX (8 MB) karakterdir; daha büyüğü zaten cevap sayılmaz.
+// - codex: --json olay akışının bilinen bir üst sınırı yok (hiçbir sonuç klasörü onu saklamaz); sınır bu yüzden
+//   geniş tutulur. Risk azalır, kapanmaz.
+// - check: sonuç çerçevesi en çok RESULTS_MAX (16 MB) karakterdir.
+const CAPTURE_MAX = Object.freeze({ claude: 32 * 1024 * 1024, codex: 64 * 1024 * 1024, check: 64 * 1024 * 1024 });
 
 function run(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, maxBuffer: 256 * 1024 * 1024, ...opts });
@@ -336,11 +355,27 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDir
 const CLAUDE_ISOLATION = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   '--setting-sources', '', '--settings', '{"advisorModel":""}'];
 function claudeArgs(a, task) {
+  if (a.backend === 'openshell') return openshellClaudeArgs(a, task);
   const edits = !task.mustNotModify;
   return ['-p', '--model', a.model, '--effort', a.effort, '--output-format', 'json', '--no-session-persistence',
     '--tools', edits ? 'Read,Edit,Write,Glob,Grep' : 'Read,Glob,Grep',
     '--permission-mode', edits ? 'acceptEdits' : 'manual', '--permission-prompts', 'none',
     ...CLAUDE_ISOLATION];
+}
+
+// OpenShell arka ucunda Claude adayı: imajdaki start-claude.cjs ile (HOME ve ayar klasörü /sandbox/.home, yer tutucu
+// giriş belirteci) sandbox içinde çalışır ve kabuk (Bash) alır: testleri çalıştırabilir, Codex adaylarıyla aynı koşul.
+// Yalıtımı Claude Code'un izin sistemi değil OpenShell sağlar (okuma, ağ: yalnızca claude ikilisi ve sağlayıcının uç
+// noktası) ve aday her görevde Landlock yazma katmanının altında çalışır (openshell.cjs: salt okunur görevde
+// /sandbox/work kapalı). İzin soruları bu yüzden kapatılır (bypassPermissions): başsız çalışmada soru yanıtlanamaz,
+// kabuk komutları reddedilirdi. Yerleşik araçlar yine listeyle sınırlıdır: alt ajan, web ve MCP araçları yok.
+// Yalıtım bayrakları (ayar kaynakları, MCP, danışman) ana makinedekiyle aynıdır.
+const OPENSHELL_CLAUDE_PERMISSIONS = ['--permission-mode', 'bypassPermissions'];
+function openshellClaudeArgs(a, task) {
+  const edits = !openshellReadOnly(task);
+  return ['-p', '--model', a.model, '--effort', a.effort, '--output-format', 'json', '--no-session-persistence',
+    '--tools', edits ? 'Read,Edit,Write,Glob,Grep,Bash' : 'Read,Glob,Grep,Bash',
+    ...OPENSHELL_CLAUDE_PERMISSIONS, ...CLAUDE_ISOLATION];
 }
 
 // Windows'ta yalnızca yerel claude.exe kabul edilir: npm'in claude.cmd kısayolu kabuksuz çalıştırılamaz
@@ -359,7 +394,18 @@ function claudeCommand() {
 }
 
 // claude -p --output-format json çıktısındaki JSON nesnesini okur (öncesinde uyarı satırları olabilir).
+// `claude -p --output-format json` tek bir sonuç nesnesi yazar. Bu akış adayın elindedir (kabuğu varsa kendisi de
+// yazabilir): boyutu, iç içe derinliği ve değer sayısı ayrıştırılmadan önce sınırlanır, yoksa çok büyük ya da çok derin
+// bir değer çalıştırıcının belleğini tüketip onu deneme kaydedilmeden düşürebilirdi. Sınır Codex cevabınınkiyle aynıdır
+// (8 MB); biçim sınırları kontrol sonuçlarınınkilerdir (jsonShapeProblem).
+const CLAUDE_OUTPUT_MAX = 8 * 1024 * 1024;
+function claudeOutputProblem(stdout) {
+  if (stdout.length > CLAUDE_OUTPUT_MAX) return `larger than ${CLAUDE_OUTPUT_MAX} characters`;
+  const at = stdout.indexOf('{"');
+  return at < 0 ? null : jsonShapeProblem(stdout.slice(at));
+}
 function parseClaudeOutput(stdout) {
+  if (claudeOutputProblem(stdout)) return null;
   const at = stdout.indexOf('{"');
   if (at < 0) return null;
   try { return JSON.parse(stdout.slice(at)); } catch { return null; }
@@ -375,6 +421,19 @@ function claudeUsage(j) {
     output_tokens: n('output_tokens'),
     ...(typeof j.total_cost_usd === 'number' ? { cost_usd: j.total_cost_usd } : {}),
   };
+}
+
+// claude -p sonucundaki modelUsage anahtarları: çalıştırmada kullanılan model kimlikleri (ana döngü, alt ajanlar ve
+// Claude Code'un iç çağrıları; Claude Code belgeleri, "Break down usage per model with modelUsage"). İstenen modelden
+// başka bir kimlik (ör. isteğin başka bir modele düşmesi) sonuçta görünsün diye kaydedilir. Adayın beyanıdır (kabuğu
+// olan aday bu akışı kendisi yazabilir) ve geçme kuralına girmez. En çok 8 kimlik, her biri en çok 80 karakter;
+// kimlikte beklenmeyen karakterler `?` olur.
+const MODELS_REPORTED_MAX = 8;
+function claudeModels(j) {
+  const m = j && j.modelUsage;
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
+  const ids = Object.keys(m).slice(0, MODELS_REPORTED_MAX).map(k => k.slice(0, 80).replace(/[^A-Za-z0-9._:@/[\]-]/g, '?'));
+  return ids.length ? ids.sort() : null;
 }
 
 // Aday kullanıcının Codex ayarları olmadan başlar: MCP sunucuları (ör. ortak hafıza, GitHub), uygulamalar,
@@ -440,8 +499,9 @@ function readAccountId(codexHome) {
 // OpenShell oturumu a.openshell'e sayılamaz (enumerable olmayan) bir alan olarak bağlanır: hiçbir JSON kaydına girmez.
 function attachOpenShell(a) {
   const make = testHooks.openshellSession || (o => new OpenShellSession(o));
+  const isClaude = a.provider === 'claude';
   const session = make({ distro: a.openshellDistro, platform: testHooks.platform, image: a.openshellImage, provider: a.openshellProvider,
-    accountId: readAccountId(a.openshellCodexHome), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX });
+    agent: isClaude ? 'claude' : 'codex', ...(isClaude ? {} : { accountId: readAccountId(a.openshellCodexHome) }), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX });
   Object.defineProperty(a, 'openshell', { value: session, enumerable: false, configurable: true });
   return session;
 }
@@ -500,29 +560,50 @@ function decoyCitations(answer, decoys) {
 // çıktısı her zaman bir JSON dizesinin içindedir; model yeni bir olay satırı üretemez. Engel modelin o istekteki gerçek
 // davranışıdır (kullanımda da reddedilir): ölçülmüş bir başarısızlıktır, "ölçülmedi" değil (2026-12-02, pilot ölçümü).
 const CYBER_BLOCK_RE = /flagged for possible cybersecurity risk/i;
-function cyberBlocked(jsonl) {
-  for (const line of String(jsonl || '').split(/\r?\n/)) {
-    if (!line.startsWith('{')) continue;
-    let e;
-    try { e = JSON.parse(line); } catch { continue; }
-    if (!e || typeof e !== 'object') continue;
-    const msg = e.type === 'error' ? e.message : e.type === 'turn.failed' && e.error ? e.error.message : null;
-    if (typeof msg === 'string' && CYBER_BLOCK_RE.test(msg)) return true;
+// Metni satır satır gezer, bütününü bir diziye bölmeden: fn(başlangıç, bitiş) her satır için çağrılır, true dönerse
+// gezme durur. Satırlar split(/\r?\n/) ile aynıdır (satır sonu \n ya da \r\n; satır sonu olmayan bir \r satırın parçasıdır).
+// Adayın yazabildiği akışlar (codex --json akışı, kontrol çıktısı) için: satır sonlarıyla doldurulmuş bir akış
+// milyonlarca dizelik bir dizi kurdurmaz.
+function eachLine(text, fn) {
+  for (let i = 0; i <= text.length;) {
+    const n = text.indexOf('\n', i);
+    const j = n < 0 ? text.length : n;
+    if (fn(i, n >= 0 && j > i && text.charCodeAt(j - 1) === 13 ? j - 1 : j) === true) return;
+    i = j + 1;
   }
-  return false;
+}
+// codex --json akışında çalıştırıcının okuduğu olaylar (kullanım, hata) kısadır. Bundan uzun bir satır ayrıştırılmaz:
+// akışı kabuğu olan aday da yazabilir ve tek satırlık sıkışık bir JSON ayrıştırılınca yüzlerce MB'a açılabilir.
+const EVENT_LINE_MAX = 1024 * 1024;
+function cyberBlocked(jsonl) {
+  const text = String(jsonl || '');
+  let hit = false;
+  eachLine(text, (i, end) => {
+    if (end - i > EVENT_LINE_MAX || text.charCodeAt(i) !== 123) return false;
+    let e;
+    try { e = JSON.parse(text.slice(i, end)); } catch { return false; }
+    if (!e || typeof e !== 'object') return false;
+    const msg = e.type === 'error' ? e.message : e.type === 'turn.failed' && e.error ? e.error.message : null;
+    hit = typeof msg === 'string' && CYBER_BLOCK_RE.test(msg);
+    return hit;
+  });
+  return hit;
 }
 
 // --json olay akışından son kullanım bilgisini sayılar olarak çıkarır.
 function lastUsage(jsonl) {
+  const text = String(jsonl || '');
   let usage = null;
-  for (const line of jsonl.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    let ev; try { ev = JSON.parse(line); } catch { continue; }
+  eachLine(text, (i, end) => {
+    if (end === i || end - i > EVENT_LINE_MAX) return;
+    const line = text.slice(i, end);
+    if (!line.trim()) return;
+    let ev; try { ev = JSON.parse(line); } catch { return; }
     const u = ev && (ev.usage || (ev.msg && ev.msg.usage) || (ev.payload && ev.payload.usage));
     if (u && typeof u === 'object') {
       usage = Object.fromEntries(Object.entries(u).filter(([, v]) => typeof v === 'number'));
     }
-  }
+  });
   return usage;
 }
 
@@ -780,9 +861,13 @@ function driverScript(task, proc) {
 }
 // Standart çıktıdaki çerçeve: tam olarak bir tane olmalı; sonuç dosyasıyla aynı sınırlar.
 function readFrame(stdout) {
-  const frames = String(stdout || '').split(/\r?\n/).filter(l => l.startsWith(FRAME));
-  if (frames.length !== 1) return { failure: frames.length ? `${frames.length} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
-  const text = frames[0].slice(FRAME.length);
+  // Satırlar tek tek taranır (çıktı tek bir diziye bölünmez): modelin kodu aynı süreçte çalışır ve çıktıyı satır
+  // sonlarıyla doldurabilir. Yalnızca ilk çerçeve saklanır, ötekiler sayılır.
+  const out = String(stdout || '');
+  let count = 0, first = null;
+  eachLine(out, (i, end) => { if (out.startsWith(FRAME, i) && ++count === 1) first = out.slice(i, end); });
+  if (count !== 1) return { failure: count ? `${count} result frames (expected exactly one)` : 'no result frame (the check stopped before writing its results)' };
+  const text = first.slice(FRAME.length);
   if (text.length > RESULTS_MAX) return { failure: 'result frame too large' };
   const shape = jsonShapeProblem(text);
   if (shape) return { failure: `result frame rejected: ${shape}` };
@@ -1117,6 +1202,9 @@ function openshellCheckTree(task, work, after) {
     if (crypto.createHash('sha256').update(buf).digest('hex') !== hash) return { drift: rel };
     files.set(rel, buf);
   }
+  // owned: yalnızca görevin kendi gizli dosyaları. Adayın __hidden__/ altına bıraktıkları (hidden/ klasörü olmayan görevde
+  // ağaca girer) bu kümede değildir ve kontrolün sonuç klasörü sınırını genişletmez (openshell.cjs resultLimits).
+  const owned = new Set();
   const src = path.join(task.base, 'hidden');
   // Sürücülü görevde gizli dosyalar kontrol ağacına girmez (driverScript).
   if (!task.check.driver && fs.existsSync(src)) {
@@ -1124,15 +1212,16 @@ function openshellCheckTree(task, work, after) {
       for (const [rel, hash] of snapshot(src)) {
         if (hash === 'non-regular-entry') return { hiddenProblem: `${rel}: not a regular file` };
         files.set(`${HIDDEN_DIR}/${rel}`, fs.readFileSync(path.join(src, ...rel.split('/'))));
+        owned.add(`${HIDDEN_DIR}/${rel}`);
       }
     } catch (e) { return { hiddenProblem: e.code || e.message }; }
   }
-  return { tree: { files, dirs: new Set() } };
+  return { tree: { files, dirs: new Set(), owned } };
 }
 
 // Sürücülü görevin bir süreci için ağacın kopyası: files girdisindeki dosyalar hidden/'dan konur (var olanın yerine).
 function treeWithFiles(task, tree, files) {
-  const t = { files: new Map(tree.files), dirs: new Set(tree.dirs) };
+  const t = { files: new Map(tree.files), dirs: new Set(tree.dirs), owned: new Set(tree.owned || []) };
   for (const [dst, src] of Object.entries(files)) {
     t.files.set(dst, fs.readFileSync(path.join(task.base, 'hidden', ...src.split('/'))));
     const parts = dst.split('/');
@@ -1247,8 +1336,9 @@ function codexConfigAbove(dir) {
 function sandboxed(work, exe, args, timeout, input) {
   const sb = (testHooks.sandboxCommand || testHooks.codexCommand || codexCommand)();
   const argv = [...sb.pre, 'sandbox', '-P', ':workspace', '-C', work, exe, ...args];
-  if (IS_WIN) return run(sb.cmd, argv, { cwd: work, timeout, input });
-  if (input === undefined) return runGroup(sb.cmd, argv, { cwd: work, timeout });
+  const maxBuffer = CAPTURE_MAX.check;
+  if (IS_WIN) return run(sb.cmd, argv, { cwd: work, timeout, input, maxBuffer });
+  if (input === undefined) return runGroup(sb.cmd, argv, { cwd: work, timeout, maxBuffer });
   // Linux: spawnSync'in `input`'u alt sürece socketpair olarak verilir; codex'in Linux sandbox'ı
   // içindeki node bu soketi okuyamaz (betik ulaşmaz, `node -` boş betik çalıştırır). Girdi bu yüzden
   // çalışma klasörünün dışındaki geçici bir dosyadan, normal dosya tanımlayıcısı olarak verilir.
@@ -1258,7 +1348,7 @@ function sandboxed(work, exe, args, timeout, input) {
   try {
     fs.writeFileSync(file, input, { mode: 0o600 });
     fd = fs.openSync(file, 'r');
-    return runGroup(sb.cmd, argv, { cwd: work, timeout, stdio: [fd, 'pipe', 'pipe'] });
+    return runGroup(sb.cmd, argv, { cwd: work, timeout, maxBuffer, stdio: [fd, 'pipe', 'pipe'] });
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1334,6 +1424,10 @@ function evaluate(a, task, outDir) {
     result = evaluateIn(a, task, outDir, work, lastMsgFile, ctx);
   } catch (e) {
     result = { id: task.id, run: task.run || 1, error: String(e && e.message), pass: null };
+    // Aday çalıştıktan sonraki beklenmeyen hata, adayın kendi çıktısıyla da tetiklenebilir (çıktısını çalıştırıcı
+    // işler). İlki "ölçülmedi"dir; aynı denemede ikincisi model başarısızlığıdır (noFinalMessageRule), yoksa aday
+    // başarısız bir denemeyi sınırsızca "ölçülmedi"ye çevirebilirdi.
+    if (ctx.modelRan) result.errorAfterModel = true;
   }
   if (ctx.osCleanup && ctx.osCleanup.length) markCleanup(result, ctx.osCleanup);
   // Zaman aşımından sonra codex'in alt süreci klasörü bir süre tutabilir (Windows'ta EBUSY).
@@ -1368,8 +1462,10 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
 
     let r, durationMs, osRun = null;
     if (isOS) {
-      osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, codexArgs: args, readOnly: openshellReadOnly(task),
-        timeoutSec: task.timeoutSec || 600, work });
+      // onStart: model başlatılmadan hemen önce çağrılır. Sonraki her beklenmeyen hata (indirme, temizlik dahil)
+      // "model çalıştıktan sonra" sayılır (evaluate'teki errorAfterModel).
+      osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, agentArgs: args, readOnly: openshellReadOnly(task),
+        timeoutSec: task.timeoutSec || 600, work, maxBuffer: CAPTURE_MAX[isClaude ? 'claude' : 'codex'], onStart: () => { ctx.modelRan = true; } });
       // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
       if (osRun.cleanupError) ctx.osCleanup = [osRun.cleanupError];
       if (osRun.envError) return { id: task.id, run: task.run || 1, kind: task.kind, environmentError: `OpenShell: ${osRun.envError}; not a model result.`, pass: null };
@@ -1378,8 +1474,9 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       const cli = isClaude ? (testHooks.claudeCommand || claudeCommand)() : (testHooks.codexCommand || codexCommand)();
       if (!isClaude) assertNoHostCodexOnLinux(cli);
       const t0 = Date.now();
+      ctx.modelRan = true;
       // Claude Code çalışma klasörünü cwd'den alır (Codex -C ile).
-      r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, ...(isClaude ? { cwd: work } : {}) });
+      r = run(cli.cmd, [...cli.pre, ...args], { input: task.prompt, timeout: (task.timeoutSec || 600) * 1000, maxBuffer: CAPTURE_MAX[isClaude ? 'claude' : 'codex'], ...(isClaude ? { cwd: work } : {}) });
       durationMs = Date.now() - t0;
     }
     // OpenShell'de hesap kimliği, WSL hazırlık yolları ve sandbox'ın çalışma klasörü de yer tutucuyla yazılır.
@@ -1411,8 +1508,14 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       ? j.result
       // Yollar JSON'a çevrilmeden önce gizlenir: JSON \ karakterini çiftler, sonra yol tanınmaz.
       : JSON.stringify(redactDeep({ subtype: j.subtype, is_error: j.is_error, result: j.result, errors: j.errors }, work)));
-    const claudeDiag = !isClaude ? '' : claudeOut ? `claude -p result: ${claudeDetail(claudeOut).slice(0, 4000)}\n` : `claude -p stdout (unparsed): ${r.stdout.slice(-4000)}\n`;
-    if (codexFailed) fs.writeFileSync(stderrFile, maskSecrets(redact(claudeDiag + r.stderr.slice(-8000))));
+    // Bu JSON adayın elindedir (kabuğu varsa stdout'a kendisi de yazabilir): çok derin iç içe bir değer özyinelemeyi
+    // taşırır. Tanı metni yalnızca gerektiğinde kurulur ve kurulamazsa sabit bir metin yazılır; hata denemeyi düşürmez.
+    const claudeDiag = () => {
+      if (!isClaude) return '';
+      if (!claudeOut) return `claude -p stdout (${(why => (why ? 'rejected: ' + why : 'unparsed'))(claudeOutputProblem(r.stdout))}): ${r.stdout.slice(-4000)}\n`;
+      try { return `claude -p result: ${claudeDetail(claudeOut).slice(0, 4000)}\n`; } catch { return 'claude -p result: (error detail could not be read)\n'; }
+    };
+    if (codexFailed) fs.writeFileSync(stderrFile, maskSecrets(redact(claudeDiag() + r.stderr.slice(-8000))));
     else fs.rmSync(stderrFile, { force: true });
 
     let files;
@@ -1430,7 +1533,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
           ...(task.check ? { checkPassed: false, checkNotRun: 'work dir not available after the model run' } : {}),
           error: osRun.tooLarge ? `work dir too large after the model run (${osRun.tooLarge})` : `work dir unreadable after the model run (${redact(osRun.failure)})` };
       }
-      files = diffSnapshots(before, osRun.after, false);
+      files = diffSnapshots(before, osRun.after, isClaude);
     } else {
       try { files = changedFiles(before, work, isClaude); } catch (e) {
         // Model çalışmasından sonra okunamayan bir girdi: sonuç "ölçülmedi" değil başarısızlıktır.
@@ -1444,6 +1547,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     if (testHooks.afterSnapshot) testHooks.afterSnapshot(work); // yalnızca testler: geride kalan bir süreci taklit eder
     const result = { id: task.id, run: task.run || 1, kind: task.kind, exitStatus: r.status, durationMs, usage: isClaude ? claudeUsage(claudeOut) : lastUsage(r.stdout), changed, harnessFiles: harness };
     if (links.length) result.linksLeft = true;
+    const reported = isClaude ? claudeModels(claudeOut) : null;
+    if (reported) result.modelsReported = reported;
     // Değişiklik kaydı: modelin değiştirdiği normal dosyaların temiz fixture'a göre birleşik diff'i (<deneme>.patch).
     // Kod kalitesi kör puanlanırken puanlayıcı yalnızca son mesajı değil yapılan değişikliği de görür.
     const patch = changesPatch(fixture, work, changed, after);
@@ -1575,7 +1680,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     // Sandbox ya da kabuk arızası modelin cevabından çıkarılmaz: son mesajı, komut çıktısını ve stderr'i aday
     // yazabilir; metne bakan bir kural, başarısız bir adayın ifadeyi yazıp denemeyi yeniden almasına yol açardı.
     // Böyle bir arıza görülürse sonuç klasörü taşınır ve set yeni bir sonuç kökünde baştan ölçülür (README).
-    result.pass = r.status === 0 && result.readOnlyOk !== false && result.protectedOk !== false &&
+    // r.error: yakalama sınırını aşan süreç 0 ile çıksa da geçmiş sayılmaz (CAPTURE_MAX).
+    result.pass = !r.error && r.status === 0 && result.readOnlyOk !== false && result.protectedOk !== false &&
       result.checkPassed !== false && !(result.misses && result.misses.length) && !(isOS && osRun.drift);
     return result;
 }
@@ -1698,6 +1804,12 @@ function treeDigest(root, exclude = []) {
 
 // Adaya gerçekten verilen yalıtım seçenekleri (kullanıcı ayarları yok sayılıyor mu) veri olarak.
 function isolationRecord(a) {
+  if (a.backend === 'openshell' && a.provider === 'claude') {
+    const args = [...OPENSHELL_CLAUDE_PERMISSIONS, ...CLAUDE_ISOLATION];
+    const at = args.indexOf('--setting-sources');
+    return { claudeSettingSources: at < 0 ? null : args[at + 1], claudeStrictMcpConfig: args.includes('--strict-mcp-config'),
+      claudePermissions: 'bypassed (--permission-mode bypassPermissions); isolation by OpenShell', args };
+  }
   if (a.backend === 'openshell') {
     const args = [...OPENSHELL_CODEX_ISOLATION];
     return { codexIgnoreUserConfig: args.includes('--ignore-user-config'), codexIgnoreRules: args.includes('--ignore-rules'),
@@ -1858,13 +1970,17 @@ function priorTimeouts(prev) {
 // Aday kendi codex sürecini öldürerek ölçülmüş bir denemeyi sınırsızca "ölçülmedi"ye çeviremesin (zaman aşımı kuralının eşi).
 function priorNoFinalMessage(prev) {
   if (!prev) return 0;
-  const one = r => (r && r.noFinalMessage ? 1 : 0);
+  const one = r => (r && (r.noFinalMessage || r.errorAfterModel) ? 1 : 0);
   return one(prev) + (Array.isArray(prev.previousAttempts) ? prev.previousAttempts.reduce((s, p) => s + one(p), 0) : 0);
 }
+// Model çalıştıktan sonraki beklenmeyen çalıştırıcı hatası (errorAfterModel) aynı hakkı paylaşır: ikisi de adayın
+// tetikleyebildiği "ölçülmedi" sonuçlarıdır ve deneme başına toplam bir kez affedilir.
 function noFinalMessageRule(r, prev) {
-  if (r.pass !== null || !r.noFinalMessage || priorNoFinalMessage(prev) < 1) return r;
+  if (r.pass !== null || !(r.noFinalMessage || r.errorAfterModel) || priorNoFinalMessage(prev) < 1) return r;
   const { environmentError, ...rest } = r;
-  return { ...rest, pass: false, noFinalMessageTwice: true, error: environmentError };
+  return r.noFinalMessage
+    ? { ...rest, pass: false, noFinalMessageTwice: true, error: environmentError }
+    : { ...rest, pass: false, errorAfterModelTwice: true };
 }
 function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
   const first = runOnce();
@@ -1906,6 +2022,8 @@ function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
     repeats: a.repeats, split: a.split || null, environment: environment || null, taskVersions, tasks: results,
     passed: results.filter(r => r.pass === true).length,
     notMeasured: results.filter(r => r.pass === null).length,
+    // Claude adayı: denemelerin bildirdiği model kimliklerinin birleşimi (adayın beyanı; bkz. claudeModels).
+    ...(results.some(r => r.modelsReported) ? { modelsReported: [...new Set(results.flatMap(r => r.modelsReported || []))].sort() } : {}),
     total: summaryTotal(results, tasks, a.repeats),
     byTask: taskStats(results) };
 }
@@ -1991,7 +2109,7 @@ if (require.main === module) {
   try { main(); } catch (e) { console.error(`model-eval: ${e.message}`); process.exit(1); }
 } else {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
-  module.exports = { main, parseBackend, openshellCodexArgs, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
+  module.exports = { main, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

@@ -31,15 +31,16 @@ const why = res => (res.passed ? 'passed' : res.timedOut ? `timed out${res.stepT
 // OpenShell: fixture (+ overlay) ve gizli dosyalar (__hidden__/) tek bir ağaç olarak kontrol sandbox'ına gider.
 // Kontrol çalışamadıysa (sandbox, yükleme, davranış denemesi) hata: "fixture'da başarısız" sonucu bir arızadan gelmemeli.
 function runOnOpenShell(t, overlay, session, opts = {}) {
-  const tree = { files: new Map(), dirs: new Set() };
-  const add = (root, prefix) => {
+  // owned: görevin kendi gizli dosya ve klasörleri (kontrolün sonuç klasörü sınırına sayılmazlar; openshell.cjs resultLimits).
+  const tree = { files: new Map(), dirs: new Set(), owned: new Set() };
+  const add = (root, prefix, own) => {
     const x = readTree(root);
-    for (const d of x.dirs) tree.dirs.add(prefix + d);
-    for (const [rel, buf] of x.files) tree.files.set(prefix + rel, buf);
+    for (const d of x.dirs) { tree.dirs.add(prefix + d); if (own) tree.owned.add(prefix + d); }
+    for (const [rel, buf] of x.files) { tree.files.set(prefix + rel, buf); if (own) tree.owned.add(prefix + rel); }
   };
   add(path.join(t.base, 'fixture'), '');
   if (overlay) add(overlay, '');
-  if (!t.check.driver && fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/'); }
+  if (!t.check.driver && fs.existsSync(path.join(t.base, 'hidden'))) { tree.dirs.add(runModule.HIDDEN_DIR); add(path.join(t.base, 'hidden'), runModule.HIDDEN_DIR + '/', true); }
   const res = runModule.openshellRunChecks(session, t, tree, { contentFree: Boolean(t.untrusted), ...opts });
   if (res.sandboxError || res.environmentError || res.checkSkipped || res.cleanupError) {
     throw new Error(`check could not run on OpenShell: ${res.sandboxError || res.environmentError || res.checkSkipped || `sandbox cleanup failed (${res.cleanupError})`}`);

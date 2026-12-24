@@ -80,6 +80,14 @@ function taskClaims(tasksRoot, id) {
   return [...new Set(t.claims)].sort();
 }
 
+
+// Ölçülmüş ama kör puanlanmayan denemeler; puanları 0'dır (stats.cjs hardFail). Paketleme ve not yazma aynı kuralı
+// kullanır: pakete girmeyen deneme için not da aranmaz.
+// - cyberBlocked: sınıflandırıcı engeli, cevap yok.
+// - errorAfterModelTwice: model çalıştıktan sonra çalıştırıcı iki kez hatayla durdu; cevap dosyası yazılmamış ya da
+//   önceki çalıştırmadan kalmış olabilir.
+const notGraded = t => t.cyberBlocked === true || t.errorAfterModelTwice === true;
+
 function pack({ dirs, out, key, seed, resultsRoot = path.join(ROOT, 'results'), tasksRoot = path.join(ROOT, 'tasks') }) {
   if (!Number.isInteger(seed)) throw new Error('--seed bir tam sayı olmalı');
   if (under(out, key)) throw new Error('anahtar dosyası paket klasörünün içinde olamaz');
@@ -99,7 +107,7 @@ function pack({ dirs, out, key, seed, resultsRoot = path.join(ROOT, 'results'), 
       const run = t.run === undefined ? 1 : t.run;
       if (!Number.isInteger(run) || run < 1) throw new Error(`${dir}: ${t.id} geçersiz deneme numarası`);
       if (t.pass === null || t.pass === undefined) continue; // ölçülmedi: puanlanmaz
-      if (t.cyberBlocked === true) continue; // sınıflandırıcı engeli: cevap yok, puan 0 (stats hardFail)
+      if (notGraded(t)) continue;
       // Rubrik maddesi olmayan görev (gizli kontrollü düzeltme) kör puanlanmaz; geçti/kaldı ile sayılır.
       if (!taskClaims(tasksRoot, t.id)) { skipped.add(t.id); continue; }
       const f = path.join(dir, answerFile(t.id, run));
@@ -247,7 +255,7 @@ function writeGrades(byDir, label, resultsRoot = path.join(ROOT, 'results'), sec
     // Notlar özetteki ölçülmüş denemelerle birebir eşleşmeli: başka bir göreve ya da denemeye not yazılamaz,
     // ölçülmüş bir deneme notsuz kalamaz.
     const s = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8'));
-    const measured = new Set((Array.isArray(s.tasks) ? s.tasks : []).filter(t => (t.pass === true || t.pass === false) && t.cyberBlocked !== true && taskClaims(tasksRoot, t.id))
+    const measured = new Set((Array.isArray(s.tasks) ? s.tasks : []).filter(t => (t.pass === true || t.pass === false) && !notGraded(t) && taskClaims(tasksRoot, t.id))
       .map(t => `${t.id}#${t.run === undefined ? 1 : t.run}`));
     for (const k of Object.keys(grades)) if (!measured.has(k)) throw new Error(`${rel}: ${k} özette ölçülmüş bir deneme değil`);
     for (const k of measured) if (!has(grades, k)) throw new Error(`${rel}: ${k} için not yok`);
