@@ -276,14 +276,34 @@ function sizeOf(c) {
   return 'xlarge';
 }
 
+// Ağaçtaki sembolik bağlantı girdileri (kip 120000).
+function treeLinks(repo, sha) {
+  if (!SHA_RE.test(sha)) throw new MineError('geçersiz commit kimliği');
+  return git(repo, ['ls-tree', '-r', '-z', sha]).split('\0').filter(l => l.startsWith('120000 ')).map(l => l.slice(l.indexOf('\t') + 1));
+}
+
+// Açılan ağaçta her bağlantı girdisi gerçekten bağlantı olmalı. tar 0 ile bitip bağlantıyı düz dosyaya ya da hedefin
+// kopyasına çevirmişse testler commit'in ağacında değil, değişmiş bir ağaçta çalışırdı.
+function linksPreserved(dest, links) {
+  return links.every(rel => {
+    if (!safeRel(rel)) return false;
+    try { return fs.lstatSync(path.join(dest, rel)).isSymbolicLink(); } catch { return false; }
+  });
+}
+
 function exportTree(repo, sha, dest) {
   if (!SHA_RE.test(sha)) throw new MineError('geçersiz commit kimliği');
+  const links = treeLinks(repo, sha);
+  // Windows'ta tar bağlantıyı oluşturamayabilir, dosya bağlantısı olarak açabilir ya da hedefi kopyalayabilir; hangisinin
+  // olduğu oradan güvenle ayırt edilemez. Ağacında bağlantı olan commit orada hiç açılmaz (aday "error" olur).
+  if (IS_WIN && links.length) throw new MineError('ağaçta sembolik bağlantı var; Windows\'ta açılmaz');
   fs.mkdirSync(dest, { recursive: true });
   const tar = dest + '.tar';
   git(repo, ['archive', '--format=tar', '-o', tar, sha]);
   const r = spawnSync(trustedTool('tar'), ['-xf', tar, '-C', dest], { windowsHide: true, env: toolEnv() });
   fs.rmSync(tar, { force: true });
   if (r.error || r.status !== 0) throw new MineError('ağaç açılamadı (tar)');
+  if (!linksPreserved(dest, links)) throw new MineError('ağaç açılamadı (bağlantılar korunmadı)');
 }
 
 // Bağımlılık klasörü, test tarafı dosyaları taşındıktan SONRA bağlanır: taşıma hiçbir zaman bağlantının içine (--deps) yazamaz.
@@ -624,4 +644,4 @@ if (require.main === module) {
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }, e => { console.error(`mine: ${publicMessage(e)}`); process.exitCode = 2; });
 }
 
-module.exports = { trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, repoPaths, killAll, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };
+module.exports = { treeLinks, linksPreserved, trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, repoPaths, killAll, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main };

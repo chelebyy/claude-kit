@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const mineModule = require('./mine.cjs');
-const { trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
+const { treeLinks, linksPreserved, trustedFile, trustedPath, partialClone, trustedTool, toolEnv, closedToOthers, overlaps, MAX_CANDIDATES, MineError, publicMessage, checkCandidates, writeOut, readOut, classify, safeRel, mine, isCandidate, sizeOf, overlayTestSide, parseJest, verdictOf, validate, privateOut, parseArgs, main } = mineModule;
 const { PRIVATE_AUTHOR_DIR } = require('./run.cjs');
 
 const has = cmd => { const r = spawnSync(cmd, ['--version'], { windowsHide: true }); return !r.error && r.status === 0; };
@@ -417,7 +417,7 @@ test('test tarafı dosyaları: node_modules altındaki yol ve bağlantının ark
   if (viaLink) assert.strictEqual(fs.existsSync(path.join(before, 'lnk', 'secret.test.js')), false);
 });
 
-test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık klasörüne hiçbir şey yazılmaz', { skip: !TOOLS && 'git ya da tar yok' }, async t => {
+test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık klasörüne hiçbir şey yazılmaz', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
   const { repo, g, write } = makeRepo();
   const outside = tmp('mine-outside-');
   fs.writeFileSync(path.join(outside, 'data.js'), 'keep');
@@ -441,26 +441,46 @@ test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık 
   // Ölçülen durum gerçekten kuruldu: önceki ağaçta bağlantı, PR'ın ağacında klasör.
   assert.match(out(['ls-tree', 'main^1', '__fixtures__']), /^120000 blob /);
   assert.match(out(['ls-tree', 'main', '__fixtures__']), /^040000 tree /);
-  // Aracın kullandığı tar önceki ağacı açınca bağlantı gerçekten dışarıyı gösteren, içinden geçilebilen bir bağlantı olmalı.
-  // Windows'ta tar bağlantıyı oluşturamayabilir (yetki yok), dosya bağlantısı olarak açabilir ya da hedefin kopyasını
-  // çıkarabilir; o zaman bu test korumayı ölçmeden geçerdi. Orada bağlantı üzerinden yazmayı yukarıdaki junction testleri ölçer.
-  const probe = tmp('mine-probe-');
-  out(['archive', '--format=tar', '-o', path.join(probe, 't.tar'), 'main^1']);
-  fs.mkdirSync(path.join(probe, 'x'));
-  const untar = spawnSync(trustedTool('tar'), ['-xf', path.join(probe, 't.tar'), '-C', path.join(probe, 'x')], { windowsHide: true, env: toolEnv() });
-  let through = false;
-  try {
-    through = !untar.error && untar.status === 0 && fs.lstatSync(path.join(probe, 'x', '__fixtures__')).isSymbolicLink() &&
-      fs.readFileSync(path.join(probe, 'x', '__fixtures__', 'data.js'), 'utf8') === 'keep';
-  } catch {}
-  if (!through) { t.skip('tar bu sistemde ağaçtaki bağlantıyı içinden geçilebilen bir bağlantı olarak açmıyor'); return; }
+  assert.deepStrictEqual(treeLinks(repo, out(['rev-parse', 'main^1'])), ['__fixtures__']);
+  assert.deepStrictEqual(treeLinks(repo, out(['rev-parse', 'main'])), []);
+  const WIN = process.platform === 'win32';
+  if (!WIN) {
+    // Aracın kullandığı tar önceki ağacı açınca bağlantı gerçekten dışarıyı gösteren, içinden geçilebilen bir bağlantıdır:
+    // aşağıdaki doğrulama bağlantı üzerinden yazma korumasını gerçekten ölçer.
+    const probe = tmp('mine-probe-');
+    out(['archive', '--format=tar', '-o', path.join(probe, 't.tar'), 'main^1']);
+    fs.mkdirSync(path.join(probe, 'x'));
+    const untar = spawnSync(trustedTool('tar'), ['-xf', path.join(probe, 't.tar'), '-C', path.join(probe, 'x')], { env: toolEnv() });
+    assert.strictEqual(untar.status, 0);
+    assert.ok(fs.lstatSync(path.join(probe, 'x', '__fixtures__')).isSymbolicLink());
+    assert.strictEqual(fs.readFileSync(path.join(probe, 'x', '__fixtures__', 'data.js'), 'utf8'), 'keep');
+  }
   const deps = fakeDeps();
   const before = fs.readdirSync(deps);
   const results = await validate(repo, mine(repo), { deps, work: tmp('mine-work-'), repeats: 1, jobs: 1 });
   assert.strictEqual(fs.readFileSync(path.join(outside, 'data.js'), 'utf8'), 'keep');
   assert.deepStrictEqual(fs.readdirSync(outside), ['data.js']);
   assert.deepStrictEqual(fs.readdirSync(deps), before);
-  assert.strictEqual(results[0].verdict, 'valid');
+  // Windows'ta tar bağlantıyı dosya bağlantısına ya da hedefin kopyasına çevirebilir: ağacında bağlantı olan commit orada
+  // açılmaz ve aday "error" olur; değişmiş bir ağaçta doğrulama sürmez.
+  assert.strictEqual(results[0].verdict, WIN ? 'error' : 'valid');
+});
+
+test('ağaç açma: bağlantı girdisi açılan ağaçta bağlantı değilse ağaç kabul edilmez', () => {
+  const dest = tmp('mine-links-');
+  fs.mkdirSync(path.join(dest, 'sub'));
+  fs.writeFileSync(path.join(dest, 'plain'), 'x');
+  fs.mkdirSync(path.join(dest, 'copied'));
+  assert.strictEqual(linksPreserved(dest, []), true);
+  // tar bağlantıyı düz dosyaya ya da hedefin kopyası olan bir klasöre çevirmiş, ya da hiç oluşturmamış.
+  assert.strictEqual(linksPreserved(dest, ['plain']), false);
+  assert.strictEqual(linksPreserved(dest, ['copied']), false);
+  assert.strictEqual(linksPreserved(dest, ['sub/missing']), false);
+  assert.strictEqual(linksPreserved(dest, ['../plain']), false);
+  if (link(path.join(dest, 'plain'), path.join(dest, 'sub', 'l'), 'file')) {
+    assert.strictEqual(linksPreserved(dest, ['sub/l']), true);
+    assert.strictEqual(linksPreserved(dest, ['sub/l', 'plain']), false);
+  }
 });
 
 test('candidates.json: biçimi bozuk girdi hiçbir klasör oluşturulmadan reddedilir', async () => {
