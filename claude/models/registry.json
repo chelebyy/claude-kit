@@ -149,6 +149,14 @@
       "evidence": "claude/models/eval/results/2026-11-10-claude-fable-advisor.md",
       "evaluated": "2026-11-10: high, vs claude-fable-5-1 high, blind-graded by gpt-6-astra: 21 vs 20 of 22, 5/5 automatic checks, no rule violations, ~0.9x the cost and ~0.7x the wall time. The task set is near its ceiling, so this shows no regression rather than a clear gain."
     },
+    "claude-mythos-5-2": {
+      "status": "approved",
+      "role": "security",
+      "since": "2026-12-24",
+      "trialUntil": "2027-01-10",
+      "evidence": "claude/models/eval/results/2026-12-24-shadow-trial-terms.md",
+      "note": "User decision 2026-12-24, a dated exception to the security rule (claude/models/README.md, \"Karar kuralı\"; terms in the evidence file): observational shadow trial until 2027-01-10. Runs only as an extra, read-only security review beside the Codex security-role model, through the exact claude -p form in the terms; never as the mandatory review and in no other work (not delegated work, consultation, grading, general review or subagents). It cannot win a role from this trial and returns to candidate before the end date. Not met: no strict measurement against the incumbent (on 2026-12-23 it was compared with claude-opus-5-6, with a different grader than the incumbent, on a set at its ceiling). The role string is the security shadow marker that model-watch reads; model-guard denies an Agent-tool call with this id (security role in the claude block) but does not check the form of a claude -p call, so until the end date any claude -p call with this id passes the guard and the rule text is what limits its use there; the Codex security-role restrictions apply to Codex entries only. An ended trial here also blocks the model value 'default'. Shares its base model with claude-fable-5-2: Fable does not referee its findings, and the merge of this entry was left to the user (conflict-of-interest rule)."
+    },
     "claude-fable-5-1": {
       "status": "retired",
       "note": "Replaced by claude-fable-5-2 in the advisor role on 2026-11-10 (blind rubric 20 vs 21 at high; one false claim in the auth review). Was grandfathered since 2026-11-07.",
