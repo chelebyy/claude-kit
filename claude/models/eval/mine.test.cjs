@@ -417,15 +417,16 @@ test('test tarafı dosyaları: node_modules altındaki yol ve bağlantının ark
   if (viaLink) assert.strictEqual(fs.existsSync(path.join(before, 'lnk', 'secret.test.js')), false);
 });
 
-test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık klasörüne hiçbir şey yazılmaz', { skip: !TOOLS && 'git ya da tar yok' }, async () => {
-  const { repo, pr, g, write } = makeRepo();
+test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık klasörüne hiçbir şey yazılmaz', { skip: !TOOLS && 'git ya da tar yok' }, async t => {
+  const { repo, g, write } = makeRepo();
   const outside = tmp('mine-outside-');
   fs.writeFileSync(path.join(outside, 'data.js'), 'keep');
-  // Önceki ağaçta __fixtures__ dışarıyı gösteren bir bağlantı; PR onu gerçek bir klasöre çevirir. Bağlantı girdisi dosya
-  // sistemi üzerinden değil doğrudan dizine yazılır (kip 120000): Windows'ta git bir junction'ı bağlantı olarak değil
-  // klasör olarak kaydeder, önceki ağaçta bağlantı hiç oluşmaz ve test bağlantı durumunu ölçmeden geçerdi.
+  // Önceki ağaçta __fixtures__ dışarıyı gösteren bir bağlantı; PR onu gerçek bir klasöre çevirir. Geçmiş, çalışma kopyasında
+  // hiçbir bağlantı oluşturulmadan kurulur: bağlantı girdisi doğrudan dizine yazılır (kip 120000) ve birleştirme commit'i
+  // commit-tree ile yapılır. Windows'ta git bir junction'ı bağlantı olarak değil klasör olarak kaydeder (önceki ağaçta
+  // bağlantı hiç oluşmazdı) ve çalışma kopyasına açtığı bağlantı girdisini değişmiş sayıp birleştirmeyi reddeder.
   const out = (args, input) => {
-    const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true, input });
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-C', repo, ...args], { encoding: 'utf8', windowsHide: true, input });
     assert.strictEqual(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
     return r.stdout.trim();
   };
@@ -435,11 +436,24 @@ test('doğrulama: önceki ağaçtaki bağlantı üzerinden ya da bağımlılık 
   write('__fixtures__/data.js', 'exports.v = 2;\n');
   write('src/lib.js', 'exports.value = () => 2;\nexports.add = (a, b) => a + b;\n');
   write('src/v.test.js', "const l = require('./lib.js'), d = require('../__fixtures__/data.js');\ntest('v', () => { if (l.value() !== d.v) throw new Error('x'); });\n");
-  g('add', '-A'); g('commit', '-q', '-m', 'work'); g('checkout', '-q', 'main');
-  g('merge', '-q', '--no-ff', 'b1', '-m', 'Merge pull request #1 from o/b1');
+  g('add', '-A'); g('commit', '-q', '-m', 'work');
+  g('update-ref', 'refs/heads/main', out(['commit-tree', 'b1^{tree}', '-p', 'main', '-p', 'b1', '-m', 'Merge pull request #1 from o/b1']));
   // Ölçülen durum gerçekten kuruldu: önceki ağaçta bağlantı, PR'ın ağacında klasör.
-  assert.match(out(['ls-tree', 'HEAD^1', '__fixtures__']), /^120000 blob /);
-  assert.match(out(['ls-tree', 'HEAD', '__fixtures__']), /^040000 tree /);
+  assert.match(out(['ls-tree', 'main^1', '__fixtures__']), /^120000 blob /);
+  assert.match(out(['ls-tree', 'main', '__fixtures__']), /^040000 tree /);
+  // Aracın kullandığı tar önceki ağacı açınca bağlantı gerçekten dışarıyı gösteren, içinden geçilebilen bir bağlantı olmalı.
+  // Windows'ta tar bağlantıyı oluşturamayabilir (yetki yok), dosya bağlantısı olarak açabilir ya da hedefin kopyasını
+  // çıkarabilir; o zaman bu test korumayı ölçmeden geçerdi. Orada bağlantı üzerinden yazmayı yukarıdaki junction testleri ölçer.
+  const probe = tmp('mine-probe-');
+  out(['archive', '--format=tar', '-o', path.join(probe, 't.tar'), 'main^1']);
+  fs.mkdirSync(path.join(probe, 'x'));
+  const untar = spawnSync(trustedTool('tar'), ['-xf', path.join(probe, 't.tar'), '-C', path.join(probe, 'x')], { windowsHide: true, env: toolEnv() });
+  let through = false;
+  try {
+    through = !untar.error && untar.status === 0 && fs.lstatSync(path.join(probe, 'x', '__fixtures__')).isSymbolicLink() &&
+      fs.readFileSync(path.join(probe, 'x', '__fixtures__', 'data.js'), 'utf8') === 'keep';
+  } catch {}
+  if (!through) { t.skip('tar bu sistemde ağaçtaki bağlantıyı içinden geçilebilen bir bağlantı olarak açmıyor'); return; }
   const deps = fakeDeps();
   const before = fs.readdirSync(deps);
   const results = await validate(repo, mine(repo), { deps, work: tmp('mine-work-'), repeats: 1, jobs: 1 });
