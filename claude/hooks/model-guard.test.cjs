@@ -15,6 +15,7 @@ const agent = tool_input => ({ tool_name: 'Agent', tool_input });
 // pwsh -EncodedCommand girdisi: UTF-16LE metnin base64 hali.
 const ENC = Buffer.from('codex exec -m gpt-0-unapproved -', 'utf16le').toString('base64');
 const allowed = input => assert.deepStrictEqual(check(input, registry), []);
+const allowedWith = (reg, input) => assert.deepStrictEqual(check(input, reg), []);
 const denied = (input, re) => {
   const issues = check(input, registry);
   assert.ok(issues.length > 0, 'engellenmeliydi');
@@ -1087,6 +1088,37 @@ test('Claude modelinin denemesi bitince Agent çağrısı engellenir', () => {
   const call = model => agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model });
   assert.ok(check(call('claude-zz-9-9'), reg).length > 0, 'süresi dolan deneme engellenmeliydi');
   assert.deepStrictEqual(check(call('claude-zz-9-8'), reg), []);
+});
+
+// Gölge deneme: claude bloğunda role: security taşıyan model yalnızca salt okunur claude -p incelemesiyle çalışır.
+// Agent/Task çağrısı alt ajan tipinin araçlarını (kabuk, yazma) verirdi; deneme sürerken de engellenir.
+test('claude bloğunda security rolündeki model alt ajan olarak çağrılamaz, claude -p incelemesi geçer', () => {
+  const reg = JSON.parse(JSON.stringify(registry));
+  reg.claude['claude-zz-9-7'] = { status: 'approved', role: 'security', trialUntil: '2999-12-31' };
+  reg.claude['claude-zz-9-6'] = { status: 'approved', role: 'security' };
+  const D = /security role in the claude block/;
+  for (const tool_name of ['Agent', 'Task']) {
+    for (const model of ['claude-zz-9-7', 'claude-zz-9-6', 'claude-zz-9-7[1m]']) {
+      for (const subagent_type of ['general-purpose', 'reviewer-high', 'Explore']) {
+        const issues = check({ tool_name, tool_input: { description: 'x', prompt: 'Edit files and run commands.', subagent_type, model } }, reg);
+        assert.match(issues.join(' '), D, `${tool_name} ${model} ${subagent_type} engellenmeliydi`);
+      }
+    }
+  }
+  // Şartlardaki salt okunur inceleme çağrısı geçmeye devam eder.
+  allowedWith(reg, bash('claude -p --model claude-zz-9-7 --effort high --output-format json --no-session-persistence --tools Read,Glob,Grep --permission-mode manual --permission-prompts none --strict-mcp-config --mcp-config \'{"mcpServers":{}}\' --setting-sources "" --settings \'{"advisorModel":""}\' --add-dir /tmp/claude/s/golge --add-dir /home/u/.agents/skills < /tmp/claude/s/golge/istek.txt > /tmp/claude/s/golge/cikti.json 2>&1'));
+  // Öteki Claude modellerinin ve takma adların Agent çağrısı değişmez.
+  allowedWith(reg, agent({ description: 'x', prompt: 'x', subagent_type: 'reviewer-high', model: 'opus' }));
+  allowedWith(reg, agent({ description: 'x', prompt: 'x', subagent_type: 'advisor-high', model: 'fable' }));
+  allowedWith(reg, agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model: 'claude-opus-5-6' }));
+});
+
+test('gerçek kayıt: claude bloğunda security rolündeki her model denemededir ve alt ajan olarak engellenir', () => {
+  const sec = Object.entries(registry.claude).filter(([, e]) => e && e.status === 'approved' && e.role === 'security');
+  for (const [id, e] of sec) {
+    assert.ok(Object.prototype.hasOwnProperty.call(e, 'trialUntil'), `${id}: claude bloğunda security yalnızca gölge deneme olarak durur`);
+    assert.ok(check(agent({ description: 'x', prompt: 'x', subagent_type: 'general-purpose', model: id }), registry).length > 0, `${id} alt ajan olarak engellenmeliydi`);
+  }
 });
 
 test('güvenlik rolündeki modelin kısıtları deneme sürerken de bittikten sonra da kalır', () => {

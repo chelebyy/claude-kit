@@ -2,7 +2,7 @@
 // PreToolUse hook: kayıtta (~/.claude/models/registry.json) "approved" olmayan bir modelin
 // Claude Code araç çağrılarıyla kullanılmasını engeller.
 // - Bash / PowerShell: `codex exec`, `codex review`, `claude -p` çağrılarındaki model bayrakları.
-// - Agent: `model` parametresi ve codex:codex-rescue isteğindeki `--model`.
+// - Agent: `model` parametresi ve codex:codex-rescue isteğindeki `--model`; claude bloğunda security rolündeki model (gölge deneme) Agent ile çağrılamaz.
 // - Bash / PowerShell: `agy` (Antigravity) çağrısı; yalnızca bilgi komutları geçer (görev yazımı author.cjs ile).
 // Değerlendirme çalıştırıcısı (node .../eval/run.cjs --model <aday>) bilerek denetlenmez; security
 // rolündeki modelin adıyla birlikte codex de geçen her komut ise tek kalıba uymadıkça engellenir (README).
@@ -1405,6 +1405,16 @@ const SEC_VALUE_FLAGS = new Set(['-m', '--model', '-c', '--config', '-s', '--san
 const SEC_BARE_FLAGS = new Set(['--no-subagents', '--skip-git-repo-check', '--ephemeral', '--json', '--strict-config', '--ignore-user-config', '--ignore-rules']);
 const SEC_CONFIG_KEYS = new Set(['model', 'model_reasoning_effort', 'service_tier', 'sandbox_mode', 'windows.sandbox']);
 
+// claude bloğunda role: security yalnızca gölge denemedir (claude/models/README.md, "Karar kuralı", tarihli istisna):
+// model salt okunur bir claude -p incelemesiyle çalışır. Agent/Task çağrısı ona alt ajan tipinin araçlarını (kabuk,
+// yazma) verirdi; deneme sürerken de engellenir. claude -p çağrısının biçimi burada denetlenmez (bilinen sınır).
+function claudeShadowProblem(registry, value) {
+  const id = stripSuffix(value);
+  const e = registry && registry.claude && Object.prototype.hasOwnProperty.call(registry.claude, id) && registry.claude[id];
+  if (!e || e.role !== 'security') return null;
+  return `model "${id}" has the security role in the claude block (shadow trial): it runs only as the read-only claude -p review of its trial terms, never as a subagent`;
+}
+
 function securityEntry(registry, value) {
   const id = stripSuffix(value);
   const e = registry && registry.codex && Object.prototype.hasOwnProperty.call(registry.codex, id) && registry.codex[id];
@@ -1794,7 +1804,7 @@ function check(input, registry, local = {}, projectDir = input && input.cwd) {
     }
   } else if (tool === 'Agent' || tool === 'Task') {
     if (typeof ti.model === 'string' && ti.model && ti.model !== 'inherit') {
-      const p = problem(registry, 'claude', ti.model);
+      const p = problem(registry, 'claude', ti.model) || claudeShadowProblem(registry, ti.model);
       if (p) issues.push(p);
     }
     if (typeof ti.subagent_type === 'string' && /codex-rescue$/.test(ti.subagent_type) && typeof ti.prompt === 'string') {
