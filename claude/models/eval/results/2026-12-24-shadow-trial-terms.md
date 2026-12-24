@@ -90,6 +90,8 @@ Every finding that the incumbent or a valid shadow run reports alone goes to the
 2. Two blind referees, who are not told which model reported the finding: a Claude Opus reviewer (`reviewer-high`) and the Codex frontier model (read-only, without MCP). Both real: real. Both not real: not real.
 3. A split, a refusal or an incomplete answer from a referee goes to the user.
 
+A "real" ruling reopens a finding that Claude had set aside: it is fixed under the normal rules, and if the change was already delivered the user is told at once. A "not real" ruling closes nothing for a finding of a mandatory reviewer.
+
 Fable is not a referee in this trial: it shares its base model with Mythos.
 
 ## Log
@@ -113,7 +115,7 @@ The reviewed commit ids matter beyond this trial: the harder security set will b
 ## Registry and guard
 
 - `claude-mythos-5-2` is entered in the `claude` block as `approved` with `role: security` and `trialUntil: 2027-01-10`. The role string makes `model-watch` print the shadow-trial line at session start. The security-role restrictions of `model-guard` apply to Codex entries only and are unchanged.
-- `model-guard` denies an Agent-tool call with a model that has the `security` role in the `claude` block, so Mythos cannot be started as a subagent with a shell or write tools.
+- `model-guard` denies an Agent-tool call with a model that has the `security` role in the `claude` block, so Mythos cannot be started through the Agent tool's `model` parameter, which would give it a subagent type's shell and write tools. An agent definition that names the model in its own file is not checked by the guard (true for every model); no such definition exists, and the rule text forbids writing one.
 - Known limit: `model-guard` checks only the model id of a `claude -p` call, not its form. Until the end date the entry allows any `claude -p` call with this id. There, the rule text (`CLAUDE.md`, "Gölge denemeler") and these terms are what limit its use.
 - Known limit: an ended trial in the `claude` block also blocks the model value `default`. The entry is returned to `candidate` by a change before the end date; the verdict write-up can follow.
 - `model-watch` lists the id among the approved Claude ids for the same period. That line does not give it a role.
