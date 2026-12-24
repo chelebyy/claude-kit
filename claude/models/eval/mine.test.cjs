@@ -520,6 +520,11 @@ test('ağaç açma: beklenen bağlantılar arşivden okunur (export-ignore, uzun
   const names = l => (Buffer.isBuffer(l) ? l : Buffer.from(l)).toString('latin1');
   const expected = entries.filter(([name]) => name !== 'docs/link').map(([name]) => names(name)).sort();
   assert.deepStrictEqual(archiveLinks(tar).map(names).sort(), expected);
+  // Tutulan bağlantı adlarının sayısı ve toplam uzunluğu sınırlıdır; sınırın tam üstünde arşiv okunur, altında reddedilir.
+  const bytes = expected.reduce((n, name) => n + name.length, 0);
+  assert.strictEqual(archiveLinks(tar, { maxLinks: expected.length, maxBytes: bytes }).length, expected.length);
+  assert.throws(() => archiveLinks(tar, { maxLinks: expected.length - 1 }), MineError);
+  assert.throws(() => archiveLinks(tar, { maxBytes: bytes - 1 }), MineError);
   run(['archive', '--format=tar', '-o', path.join(box, 'base.tar'), base]);
   assert.deepStrictEqual(archiveLinks(path.join(box, 'base.tar')), []);
   // Bozuk arşiv: tar olmayan içerik ve sonu kesilmiş arşiv kabul edilmez (bağlantı yok sayılmaz).
@@ -534,7 +539,8 @@ test('ağaç açma: beklenen bağlantılar arşivden okunur (export-ignore, uzun
   assert.throws(() => archiveLinks(path.join(box, 'empty.tar')), MineError);
   // Bağlantısız ağaç her sistemde açılır.
   exportTree(repo, base, path.join(box, 'base-tree'));
-  assert.strictEqual(fs.readFileSync(path.join(box, 'base-tree', 'README.md'), 'utf8'), 'x\n');
+  // git archive kullanıcının core.autocrlf ayarına göre satır sonlarını çevirebilir (Windows); içerik ona göre karşılaştırılır.
+  assert.strictEqual(fs.readFileSync(path.join(box, 'base-tree', 'README.md'), 'utf8').replace(/\r\n/g, '\n'), 'x\n');
   assert.strictEqual(fs.existsSync(path.join(box, 'base-tree.tar')), false);
   if (process.platform === 'win32') {
     // Windows: arşivinde bağlantı olan commit hiç açılmaz.

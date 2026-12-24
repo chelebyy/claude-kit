@@ -280,11 +280,14 @@ function sizeOf(c) {
 // değil arşivin kendisinden okunur: export-ignore ile arşive girmeyen bir bağlantı beklenmez, adlar baytları bozulmadan
 // gelir ve ağacın tamamı belleğe alınmaz. Dosya başlık başlık okunur (512 bayt), içerikler atlanır. Uzun adlar ve 8 GiB'ı
 // aşan boyutlar pax uzantı başlığındadır (tür 'x': bir sonraki girdinin path ve size alanları). Tanınmayan biçim reddedilir.
+// Tutulan adların sayısı ve toplam uzunluğu sınırlıdır: çok sayıda bağlantı içeren bir geçmiş belleği tüketemez, aday reddedilir.
 const TAR_BLOCK = 512;
-function archiveLinks(tarFile) {
+const MAX_LINKS = 100000, MAX_LINK_BYTES = 16 * 1024 * 1024;
+function archiveLinks(tarFile, { maxLinks = MAX_LINKS, maxBytes = MAX_LINK_BYTES } = {}) {
   const fd = fs.openSync(tarFile, 'r');
   try {
     const total = fs.fstatSync(fd).size, head = Buffer.alloc(TAR_BLOCK), links = [];
+    let kept = 0;
     const field = (from, to) => { const f = head.subarray(from, to), end = f.indexOf(0); return end < 0 ? f : f.subarray(0, end); };
     let pos = 0, pax = {};
     while (pos + TAR_BLOCK <= total) {
@@ -320,7 +323,10 @@ function archiveLinks(tarFile) {
         }
         if (type === '2') {
           const prefix = field(345, 500), name = field(0, 100);
-          links.push(pax.path ? Buffer.from(pax.path) : prefix.length ? Buffer.concat([prefix, Buffer.from('/'), name]) : Buffer.from(name));
+          const link = pax.path ? Buffer.from(pax.path) : prefix.length ? Buffer.concat([prefix, Buffer.from('/'), name]) : Buffer.from(name);
+          kept += link.length;
+          if (links.length >= maxLinks || kept > maxBytes) throw new MineError('arşivde çok fazla sembolik bağlantı var');
+          links.push(link);
         }
         pax = {};
       }
