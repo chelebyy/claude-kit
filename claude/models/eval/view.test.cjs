@@ -52,16 +52,28 @@ async function withServer(t, fn, serverOpts) {
   });
   try { return await fn(get, port, server); } finally { await new Promise(r => server.close(r)); }
 }
-// Ham bağlantı: text'i gönderir, ms sonra o ana kadar gelen veriyi döndürür. read: false ise gelen veri okunmaz.
-const rawRequest = (port, text, { read = true, ms = 600 } = {}) => new Promise(resolve => {
+// Ham bağlantı: text'i gönderir. read: true ise sunucu bağlantıyı kapatana kadar gelen veriyi toplar ve döndürür
+// (istek "Connection: close" taşımalı; sabit bir bekleme süresine bağlı değildir, üst sınır yalnızca takılmaya karşıdır).
+// read: false ise gelen veri okunmaz ve bağlantı açık olarak hemen döndürülür.
+const rawRequest = (port, text, { read = true } = {}) => new Promise(resolve => {
   const socket = require('net').connect(port, '127.0.0.1');
-  let data = '';
-  socket.on('connect', () => socket.write(text));
-  socket.on('error', () => {});
-  if (read) socket.on('data', d => { data += d; }); else socket.pause();
-  setTimeout(() => resolve({ data, socket }), ms);
+  let data = '', done = false;
+  const finish = () => { if (!done) { done = true; clearTimeout(guard); resolve({ data, socket }); } };
+  const guard = setTimeout(finish, 20000);
+  socket.on('error', finish);
+  if (read) { socket.on('data', d => { data += d; }); socket.on('close', finish); } else socket.pause();
+  socket.on('connect', () => { socket.write(text); if (!read) finish(); });
 });
 const connections = server => new Promise(resolve => server.getConnections((e, n) => resolve(n)));
+// Sunucudaki açık bağlantı sayısı sıfıra inene kadar bekler; inmezse (üst sınır) son sayıyı döndürür.
+async function untilNoConnections(server, limitMs = 15000) {
+  const started = Date.now();
+  for (;;) {
+    const n = await connections(server);
+    if (n === 0 || Date.now() - started > limitMs) return n;
+    await new Promise(r => setTimeout(r, 50));
+  }
+}
 // Sunucunun istek işleyicisine sahte bir istek verir (bağlanılamayan durumlar için: 80. port, kapanmış sunucu).
 function fakeRequest(server, req) {
   const res = { status: null, body: null, writeHead(s) { this.status = s; }, end(b) { this.body = String(b); }, destroy() { this.status = 'destroyed'; }, once() {}, on() {} };
@@ -341,9 +353,12 @@ test('özel kök, HOME ya da USERPROFILE değiştirilmiş bir ortamda da tanın�
   const t = setup();
   const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
   try {
-    const accountHome = os.userInfo().homedir;
+    const recorded = os.userInfo().homedir;
+    // Ev klasörü bir bağlantı olabilir (ör. /home -> /var/home): altında var olmayan bir yol kurulurken gerçek yol kullanılır,
+    // çünkü var olmayan bir yolun bağlantıları çözülemez (resolveRoot her zaman var olan, çözülmüş bir kök verir).
+    const accountHome = (() => { try { return fs.realpathSync.native(recorded); } catch { return recorded; } })();
     process.env.HOME = t.base; process.env.USERPROFILE = t.base;
-    assert.ok(view.homes().includes(accountHome), 'hesabın kayıtlı ev klasörüne de bakılmalı');
+    assert.ok(view.homes().includes(recorded), 'hesabın kayıtlı ev klasörüne de bakılmalı');
     assert.ok(view.homes().includes(os.homedir()));
     // Klasörün var olması gerekmez: yalnızca yol karşılaştırılır.
     assert.strictEqual(view.insidePrivate(path.join(accountHome, 'model-eval-private', 'set', 'results')), true);
@@ -407,12 +422,12 @@ test('Host başlığı iki kez gelirse istek reddedilir', async () => {
     await withServer(t, async (get, port, server) => {
       const line = `Host: 127.0.0.1:${port}\r\n`;
       for (const hosts of [line + line, `${line}Host: evil.example\r\n`, `Host: evil.example\r\n${line}`, `${line}hOsT: 127.0.0.1:${port}\r\n`]) {
-        const r = await rawRequest(port, `GET ${server.viewPath} HTTP/1.1\r\n${hosts}Connection: close\r\n\r\n`, { ms: 300 });
+        const r = await rawRequest(port, `GET ${server.viewPath} HTTP/1.1\r\n${hosts}Connection: close\r\n\r\n`);
         r.socket.destroy();
         assert.match(r.data, /^HTTP\/1\.1 400 /, JSON.stringify(hosts));
         assert.ok(!r.data.includes('gpt-fake-model'));
       }
-      const ok = await rawRequest(port, `GET ${server.viewPath} HTTP/1.1\r\n${line}Connection: close\r\n\r\n`, { ms: 300 });
+      const ok = await rawRequest(port, `GET ${server.viewPath} HTTP/1.1\r\n${line}Connection: close\r\n\r\n`);
       ok.socket.destroy();
       assert.match(ok.data, /^HTTP\/1\.1 200 /);
     });
@@ -458,18 +473,21 @@ test('bağlantı süreleri: yanıtı okumayan ve başlığı yarım bırakan ist
     t.addRun('buyuk', { ...SUMMARY, tasks: Array.from({ length: view.ROWS_MAX }, (_, i) => ({ id: long, kind: long, run: i, pass: true, ...Object.fromEntries(view.FLAGS.map(k => [k, true])) })) });
     // Yanıtı okumayan istemci: bağlantının mutlak ömrü dolunca kapatılır.
     await withServer(t, async (get, port, server) => {
-      const slow = await rawRequest(port, `GET ${server.viewPath}run/buyuk HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`, { read: false, ms: 1500 });
-      const open = await connections(server);
+      const slow = await rawRequest(port, `GET ${server.viewPath}run/buyuk HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`, { read: false });
+      const open = await untilNoConnections(server);
       slow.socket.destroy();
       assert.strictEqual(open, 0, 'okumayan istemcinin bağlantısı açık kaldı');
     }, { connectionTimeout: 300 });
     // Başlığı yarım bırakan istemci: headersTimeout dolunca, tarama aralığı beklenmeden kapatılır (bağlantı ömrü burada uzun).
     await withServer(t, async (get, port, server) => {
       assert.ok(server.connectionsCheckingInterval <= 1000);
-      const half = await rawRequest(port, 'GET / HTTP/1.1\r\n', { ms: 1500 });
-      const open = await connections(server);
+      const half = await rawRequest(port, 'GET / HTTP/1.1\r\n', { read: false });
+      const started = Date.now();
+      const open = await untilNoConnections(server);
       half.socket.destroy();
       assert.strictEqual(open, 0, 'yarım başlıklı bağlantı açık kaldı');
+      // Bağlantı ömrü (30 sn) ya da varsayılan tarama aralığı (30 sn) değil, headersTimeout kapatmış olmalı.
+      assert.ok(Date.now() - started < 15000, 'bağlantı headersTimeout ile kapanmadı');
     }, { headersTimeout: 300, requestTimeout: 300, checkInterval: 100 });
     assert.strictEqual(view.createServer(t.results).connectionsCheckingInterval, 1000);
     assert.strictEqual(view.CONNECTION_TIMEOUT, 30000);
