@@ -402,7 +402,7 @@ Güvenlik kuralları (sonuç klasörlerinin içeriği güvenilmeyen girdidir; ad
 
 Sınırlar:
 
-- Anahtar bir paroladır ve adrestedir: başlangıç satırını (terminal, günlük) ya da tarayıcı geçmişini görebilen biri ekranı okuyabilir. Adresi paylaşma; görev yazarı oturumu (aşağıda "Görev yazarı") sürerken görüntüleyiciyi yine de kapalı tut.
+- Anahtar bir paroladır ve adrestedir: başlangıç satırını (terminal, günlük) ya da tarayıcı geçmişini görebilen biri ekranı okuyabilir. Adresi paylaşma; görev yazarı oturumu (yukarıda "Görev yazarı") sürerken görüntüleyiciyi yine de kapalı tut.
 - Sonuç ağacının tamamı (kök, üst klasörleri ve koşu klasörleri) yalnızca kendi hesabının yazabildiği bir yerde olmalıdır. Başkası yazabiliyorsa klasör düzeyindeki değiştirmelere karşı koruma yoktur. Windows'ta bağlantı izlemeyen ve beklemeyen açış yoktur: orada bir koşu klasörünü yazabilen biri, denetim ile açış arasında `summary.json`'u değiştirerek açışı başka bir hedefe (ör. ağ yolu ya da adlandırılmış boru) yöneltebilir; içerik yine gösterilmez ama açış yapılmış olur.
 - 80 dışındaki portlarda `Host` başlığı portu taşımalıdır (tarayıcılar taşır).
 - Okuma eşzamanlıdır: çok büyük özetler sayfayı yavaşlatır, ama yukarıdaki sınırların ötesine geçemez.
