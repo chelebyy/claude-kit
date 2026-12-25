@@ -73,11 +73,16 @@ function parseArgs(argv) {
   return a;
 }
 
+// Dosya sistemi hatası: ham mesaj mutlak yolu taşır; raporlara ve paylaşılan günlüklere girmesin diye yalnızca
+// dosyanın adı (ya da ne olduğu) ve hata kodu yazılır.
+const fsError = (what, e) => Object.assign(new Error(`${what}: ${e.code || 'dosya hatası'}`), { code: e.code });
+
 function readCapped(file, max, what) {
-  const st = fs.statSync(file);
+  let st;
+  try { st = fs.statSync(file); } catch (e) { throw fsError(what, e); }
   if (!st.isFile()) throw new Error(`${what}: normal bir dosya değil`);
   if (st.size > max) throw new Error(`${what}: çok büyük (${st.size} bayt)`);
-  return fs.readFileSync(file);
+  try { return fs.readFileSync(file); } catch (e) { throw fsError(what, e); }
 }
 
 // Kayıtta onaylı ve kısıtlı roldeki Codex modelinin rolü; değilse null.
@@ -114,8 +119,10 @@ function loadManifest(file) {
   }
   if (!Array.isArray(m.runs) || !m.runs.length) throw new Error('manifest.runs: en az bir koşu olmalı');
   if (m.runs.length > 64) throw new Error('manifest.runs: en çok 64 koşu');
-  // Kayıt run.cjs'in okuduğu yerden okunur (hesabın gerçek ev klasörü); okunamazsa tur başlamaz.
-  const registry = run.loadRegistry();
+  // Kayıt run.cjs'in okuduğu yerden okunur (hesabın gerçek ev klasörü); okunamazsa tur başlamaz. run.cjs'in hata
+  // metni kaydın mutlak yolunu taşır; burada yol yazılmaz.
+  let registry;
+  try { registry = run.loadRegistry(); } catch { throw new Error('model kaydı (registry.json) okunamadı; kısıtlı rol denetimi yapılamaz, tur başlamaz'); }
   const runs = m.runs.map((r, i) => {
     const at = `manifest.runs[${i}]`;
     if (!isObject(r)) throw new Error(`${at}: bir JSON nesnesi olmalı`);
@@ -128,7 +135,7 @@ function loadManifest(file) {
     const reuse = r.reuse === undefined ? null : rel(r.reuse, `${at}.reuse`);
     // "reuse" modeli başlatmaz (yalnızca bitmiş bir sonuç klasörünü okur), bu yüzden kısıtlı rol ona engel değildir.
     const role = reuse ? null : restrictedRole(registry, parsed.model);
-    if (role) throw new Error(`${at}: ${parsed.model} kayıtta ${role} rolünde; bu roldeki modelin ölçümünü tur betiği başlatmaz (model-guard manifest dosyasını görmez). Koşuyu kullanıcı run.cjs ile kendisi başlatır (--date ve --stop-on-unmeasured ile); bitmiş sonuç klasörü "reuse" ile gösterilir`);
+    if (role) throw new Error(`${at}: ${parsed.model} kayıtta ${role} rolünde; bu roldeki modelin ölçümünü tur betiği başlatmaz (model-guard manifest dosyasını görmez). Koşuyu kullanıcı run.cjs ile kendisi başlatır (--date ve --stop-on-unmeasured ile); bitmiş sonuç klasörü, planlanan denemelerin tamamını ve yalnızca onları taşıyorsa "reuse" ile gösterilebilir`);
     return { index: i, argv, parsed, provider: parsed.provider, model: parsed.model, effort: parsed.effort, reuse };
   });
   const results = runs[0].parsed.resultsDir;
@@ -142,37 +149,51 @@ function loadManifest(file) {
 const logFile = m => path.join(m.results, `round-${m.name}.jsonl`);
 // Günlük dosyası düz bir dosya olmalıdır. Sonuç kökü, yazarı güvenilmeyen bir görev setinin yanında ya da içinde
 // olabilir; orada önceden konmuş bir bağlantı (ya da özel dosya) üzerinden kök dışına yazılmaz ve okunmaz: önce
-// lstat (bağlantı izlenmez; adlandırılmış boru açılmadan reddedilir), sonra bağlantı izlemeyen açış (destekleyen
-// sistemlerde O_NOFOLLOW) ve açılan tanıtıcının kendisinde tür ve boyut denetimi. Okuma ve yazma o tanıtıcıyla yapılır.
-// append: yoksa oluşturur (O_EXCL: araya giren bir bağlantı izlenmez). Okumada dosya yoksa null döner.
+// lstat (bağlantı izlenmez; adlandırılmış boru açılmadan reddedilir), sonra bağlantı izlemeyen ve beklemeyen açış
+// (destekleyen sistemlerde O_NOFOLLOW ve O_NONBLOCK: araya konan bir boru süreci bekletmez), sonra açılan tanıtıcının
+// kendisinde denetim: düz dosya, tek adlı (başka bir dosyaya sabit bağlantı değil), lstat'ın gördüğü dosyanın aynısı
+// (aygıt ve düğüm numarası; O_NOFOLLOW olmayan sistemde araya konan bir bağlantıyı da yakalar) ve boyut sınırı.
+// Denetimden geçmeyen tanıtıcıya hiçbir şey yazılmaz ve ondan okunmaz. append: yoksa oluşturur (O_EXCL: araya giren
+// bir bağlantı izlenmez). Okumada dosya yoksa null döner. Dönen: { fd, size }.
+// Sınır: sonuç kökünün kendisi ya da üst klasörleri güvenilmeyen birinin yazabildiği bir yerdeyse klasör düzeyindeki
+// değiştirmelere karşı koruma yoktur; sonuç kökünü yalnızca kendi hesabının yazabildiği bir yerde tut.
 function openLog(m, append) {
   const f = logFile(m), name = path.basename(f), C = fs.constants;
-  const notPlain = () => new Error(`${name}: normal bir dosya değil (bağlantı ya da özel dosya); tur günlüğü sonuç kökünde düz bir dosya olmalı`);
+  const notPlain = () => new Error(`${name}: normal bir dosya değil (bağlantı, özel dosya ya da birden çok adı olan dosya); tur günlüğü sonuç kökünde düz bir dosya olmalı`);
   let st = null;
-  try { st = fs.lstatSync(f); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  if (st && !st.isFile()) throw notPlain();
+  try { st = fs.lstatSync(f, { bigint: true }); } catch (e) { if (e.code !== 'ENOENT') throw fsError(name, e); }
+  if (st && (!st.isFile() || st.nlink !== 1n)) throw notPlain();
   if (!st && !append) return null;
-  const fd = fs.openSync(f, (append ? C.O_WRONLY | C.O_APPEND | (st ? 0 : C.O_CREAT | C.O_EXCL) : C.O_RDONLY) | (C.O_NOFOLLOW || 0));
+  let fd;
   try {
-    const fst = fs.fstatSync(fd);
-    if (!fst.isFile()) throw notPlain();
-    if (fst.size > LOG_MAX) throw new Error(`${name}: çok büyük (${fst.size} bayt)`);
+    fd = fs.openSync(f, (append ? C.O_WRONLY | C.O_APPEND | (st ? 0 : C.O_CREAT | C.O_EXCL) : C.O_RDONLY) | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0));
+  } catch (e) { throw fsError(name, e); }
+  try {
+    const fst = fs.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.nlink !== 1n || (st && (fst.dev !== st.dev || fst.ino !== st.ino))) throw notPlain();
+    if (fst.size > BigInt(LOG_MAX)) throw new Error(`${name}: çok büyük (${fst.size} bayt)`);
+    return { fd, size: Number(fst.size) };
   } catch (e) { fs.closeSync(fd); throw e; }
-  return fd;
 }
 function readLog(m) {
-  const fd = openLog(m, false);
-  if (fd === null) return [];
+  const h = openLog(m, false);
+  if (h === null) return [];
   let text;
-  try { text = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
+  try { text = fs.readFileSync(h.fd, 'utf8'); } finally { fs.closeSync(h.fd); }
   return text.split('\n').filter(Boolean).map((line, i) => {
     try { const o = JSON.parse(line); if (isObject(o)) return o; } catch {}
     throw new Error(`${path.basename(logFile(m))}: ${i + 1}. satır okunamadı; tur günlüğü elle değiştirilmiş olabilir`);
   });
 }
+// Satır yazılmadan önce ölçülür: günlüğü boyut sınırının üstüne çıkaracak bir kayıt yazılmaz (yoksa günlük bir daha
+// açılamaz ve tur sürdürülemezdi).
 function appendLog(m, entry) {
-  const fd = openLog(m, true);
-  try { fs.writeSync(fd, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n'); } finally { fs.closeSync(fd); }
+  const line = JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n';
+  const h = openLog(m, true);
+  try {
+    if (h.size + Buffer.byteLength(line) > LOG_MAX) throw new Error(`${path.basename(logFile(m))}: dolu (${LOG_MAX} bayt sınırı); kayıt yazılmadı`);
+    fs.writeSync(h.fd, line);
+  } finally { fs.closeSync(h.fd); }
 }
 
 // Turun başlangıç kaydı; tur başlamadıysa null. Başlamış tur ancak aynı planla ve aynı çalıştırıcı commit'iyle sürer:
@@ -191,8 +212,9 @@ function roundStart(m, events) {
   return first;
 }
 
-// Durmuş sağlayıcılar. Durum tek bir olaydan okunur: "stopped" biten koşu (run-end) sağlayıcısını durdurur;
-// "provider-resumed" onu açar. Sonu yazılmamış bir koşu (run-start var, run-end yok: tur süreci koşu sırasında ya da
+// Durmuş sağlayıcılar. Durum tek bir olaydan okunur: "done" dışında biten her koşu (run-end: "stopped" ya da
+// "error") sağlayıcısını durdurur; "provider-resumed" onu açar. Hata da durdurur: durduktan sonra oturumu
+// kapatamayan run.cjs 1 koduyla çıkar ("error"); o koşu da aslında durmuştur ve neden okunmadan yeniden başlamamalıdır. Sonu yazılmamış bir koşu (run-start var, run-end yok: tur süreci koşu sırasında ya da
 // sonucu yazamadan öldü) da sağlayıcısını durdurur: koşunun nasıl bittiği bilinmez, durmuş olabilir. Böylece yarım
 // kalan bir turdan sonra sağlayıcı, kullanıcı açıkça açmadan yeniden başlamaz.
 function stoppedProviders(events) {
@@ -203,7 +225,7 @@ function stoppedProviders(events) {
     if (e.event === 'run-start') open.set(e.index, e);
     else if (e.event === 'run-end') {
       open.delete(e.index);
-      if (e.status === 'stopped') state[e.provider] = { index: e.index, reason: 'stopped' };
+      if (e.status !== 'done') state[e.provider] = { index: e.index, reason: e.status === 'stopped' ? 'stopped' : 'error' };
     } else if (e.event === 'provider-resumed') {
       delete state[e.provider];
       for (const [i, s] of open) if (s.provider === e.provider) open.delete(i);
@@ -219,7 +241,7 @@ function acquireLock(m) {
   const f = path.join(m.results, `round-${m.name}.lock`);
   try { fs.writeFileSync(f, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { flag: 'wx' }); } catch (e) {
     if (e.code === 'EEXIST') throw new Error(`round-${m.name}: başka bir tur süreci çalışıyor ya da yarım kaldı (${path.basename(f)}); başka süreç olmadığından eminsen dosyayı sil`);
-    throw e;
+    throw fsError(path.basename(f), e);
   }
   return () => fs.rmSync(f, { force: true });
 }
@@ -256,25 +278,34 @@ function counts(s, only, repeats) {
 const REUSE_MAY_DIFFER = new Set(['runner.commit', 'openshell.account']);
 
 // Eski bir sonuç klasörü bu koşunun yerine geçebilir mi? Geçemiyorsa nedeni döner. stored: klasörün summary.json'u;
-// plan: aynı argümanlarla bugün alınan run.cjs --plan çıktısı.
+// plan: aynı argümanlarla bugün alınan run.cjs --plan çıktısı. Kayıtlı özet güvenilmeyen girdidir (aday metni taşır,
+// 256 MiB'a kadar olabilir): neden metni kısaltılır (günlüğe ve rapora girer) ve denetimler satır sayısıyla doğrusal çalışır.
+const PROBLEM_MAX = 400;
+const clip = (s, max) => (s.length > max ? `${s.slice(0, max)}…` : s);
 function reuseProblem(stored, plan) {
+  const problem = reuseProblemFull(stored, plan);
+  return problem === null ? null : clip(problem, PROBLEM_MAX);
+}
+function reuseProblemFull(stored, plan) {
+  const list = keys => `${keys.slice(0, 5).map(k => clip(k, 60)).join(', ')}${keys.length > 5 ? ` (+${keys.length - 5})` : ''}`;
   const same = (a, b) => (a === undefined ? null : a) === (b === undefined ? null : b);
   for (const [k, pk] of [['model', 'model'], ['effort', 'effort'], ['tier', 'tier'], ['cyberAccessProgram', 'cyberAccessProgram'], ['split', 'split']]) {
-    if (!same(stored[k], plan[pk])) return `${k} farklı (kayıtlı ${JSON.stringify(stored[k] === undefined ? null : stored[k])}, istenen ${JSON.stringify(plan[pk] === undefined ? null : plan[pk])})`;
+    if (!same(stored[k], plan[pk])) return `${k} farklı (kayıtlı ${clip(String(JSON.stringify(stored[k] === undefined ? null : stored[k])), 80)}, istenen ${JSON.stringify(plan[pk] === undefined ? null : plan[pk])})`;
   }
-  if ((stored.repeats === undefined ? 1 : stored.repeats) !== plan.repeats) return `tekrar sayısı farklı (kayıtlı ${stored.repeats === undefined ? 1 : stored.repeats}, istenen ${plan.repeats})`;
+  if ((stored.repeats === undefined ? 1 : stored.repeats) !== plan.repeats) return `tekrar sayısı farklı (kayıtlı ${clip(String(JSON.stringify(stored.repeats === undefined ? 1 : stored.repeats)), 80)}, istenen ${plan.repeats})`;
   if (!isObject(stored.environment)) return 'kayıtlı sonuçta ortam bilgisi (environment) yok';
   const diff = run.environmentDiff(stored.environment, plan.environment).filter(k => !REUSE_MAY_DIFFER.has(k));
   if (diff.length) return `ortam farklı: ${diff.join(', ')}`;
   const keys = stored.tasks.map(attemptKey);
-  const dup = [...new Set(keys.filter((k, i) => keys.indexOf(k) !== i))];
-  if (dup.length) return `yinelenen deneme: ${dup.slice(0, 5).join(', ')}${dup.length > 5 ? ` (+${dup.length - 5})` : ''}`;
+  const seenKeys = new Set(), dup = new Set();
+  for (const k of keys) (seenKeys.has(k) ? dup : seenKeys).add(k);
+  if (dup.size) return `yinelenen deneme: ${list([...dup])}`;
   const want = new Set(plan.attempts);
   const measured = new Set(stored.tasks.filter(r => r.pass === true || r.pass === false).map(attemptKey));
   const missing = [...want].filter(k => !measured.has(k));
-  if (missing.length) return `ölçülmemiş ya da eksik deneme: ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ` (+${missing.length - 5})` : ''}`;
-  const extra = stored.tasks.map(attemptKey).filter(k => !want.has(k));
-  if (extra.length) return `planda olmayan deneme: ${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ` (+${extra.length - 5})` : ''}`;
+  if (missing.length) return `ölçülmemiş ya da eksik deneme: ${list(missing)}`;
+  const extra = keys.filter(k => !want.has(k));
+  if (extra.length) return `planda olmayan deneme: ${list(extra)}`;
   const tv = isObject(stored.taskVersions) ? stored.taskVersions : {};
   for (const [id, v] of Object.entries(plan.taskVersions || {})) {
     const o = tv[id];
@@ -314,7 +345,7 @@ function main(argv) {
     console.log(JSON.stringify({ round: m.name, dryRun: true, date, started: Boolean(first), runs: plan }, null, 2));
     return 0;
   }
-  fs.mkdirSync(m.results, { recursive: true });
+  try { fs.mkdirSync(m.results, { recursive: true }); } catch (e) { throw fsError('sonuç kökü', e); }
   const release = acquireLock(m);
   try {
     let events = readLog(m);
@@ -327,8 +358,12 @@ function main(argv) {
     events = readLog(m);
     const stopped = stoppedProviders(events);
     // Her koşunun günlükteki son bitişi: durmuş sağlayıcının bitmiş koşusu raporda bitmiş görünür.
+    // Bitişten sonra yeniden başlamış ve sonu yazılmamış koşu bitmiş sayılmaz (yeni başlangıç eski bitişi siler).
     const ended = new Map();
-    for (const ev of events) if (ev.event === 'run-end') ended.set(ev.index, ev);
+    for (const ev of events) {
+      if (ev.event === 'run-end') ended.set(ev.index, ev);
+      else if (ev.event === 'run-start') ended.delete(ev.index);
+    }
     const report = [];
     let failed = null;
     for (const e of m.runs) {
@@ -354,7 +389,7 @@ function main(argv) {
           report.push({ ...base, status: 'done', dir: name, passed: end.passed, failed: end.failed, notMeasured: end.notMeasured, total: end.total });
           continue;
         }
-        const why = stopped[e.provider].reason === 'interrupted' ? 'koşusu yarım kaldı (tur süreci kesildi)' : 'durdu';
+        const why = { interrupted: 'koşusu yarım kaldı (tur süreci kesildi)', error: 'koşusu hatayla bitti' }[stopped[e.provider].reason] || 'durdu';
         report.push({ ...base, status: 'waiting', reason: `${e.provider} ${why} (runs[${stopped[e.provider].index}]); neden okunup giderilince --resume-provider ${e.provider}` });
         continue;
       }
@@ -396,5 +431,5 @@ function main(argv) {
 if (require.main === module) {
   try { process.exitCode = main(process.argv.slice(2)); } catch (e) { console.error(`model-eval round: ${e.message}`); process.exitCode = 1; }
 } else {
-  module.exports = { main, parseArgs, loadManifest, reuseProblem, stoppedProviders, restrictedRole, readLog, logFile, testHooks, STOPPED_EXIT, REUSE_MAY_DIFFER, RESTRICTED_ROLES };
+  module.exports = { main, parseArgs, loadManifest, reuseProblem, stoppedProviders, restrictedRole, readLog, logFile, testHooks, STOPPED_EXIT, REUSE_MAY_DIFFER, RESTRICTED_ROLES, LOG_MAX, PROBLEM_MAX };
 }

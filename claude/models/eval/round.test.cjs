@@ -521,7 +521,8 @@ test('kısıtlı roldeki Codex modeli (security, advisor, scene-author) turda ç
     assert.deepStrictEqual(r.report.runs.map(x => x.status), ['reuse-refused']);
     // Kayıt okunamıyorsa tur başlamaz.
     fs.writeFileSync(t.registry, '{bozuk');
-    assert.throws(() => go(t, {}), /registry could not be read/);
+    assert.throws(() => go(t, {}), e => /model kaydı \(registry\.json\) okunamadı/.test(e.message) && !e.message.includes(t.base));
+    assert.throws(() => go(t, {}, '--dry-run'), e => /model kaydı/.test(e.message) && !e.message.includes(t.base));
   } finally { delete round.testHooks.today; t.done(); }
 });
 
@@ -554,4 +555,94 @@ test('test yardımcısı OpenShell arka ucunu çalıştırmaz', () => {
     assert.match(r.stderr, /fake-run\.test-helper: --backend is not allowed/);
     assert.deepStrictEqual(fs.readdirSync(t.results), []);
   } finally { t.done(); }
+});
+
+// --- Düzeltme turu 1'in incelemesinde çıkanlar ---
+test('hatayla biten koşu da sağlayıcısını durdurur: hata giderilse de açılmadan yeniden başlamaz', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    // Sonuç klasöründe kalmış bir kilit: run.cjs 1 koduyla durur (durduktan sonra oturumu kapatamayan koşu da böyle biter).
+    const dir = path.join(t.results, '2026-01-05-claude-haiku-5-5-low');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, '.lock'), '{}');
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }).code, 1);
+    fs.rmSync(path.join(dir, '.lock'));
+    const n = calls(t).length;
+    const wait = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' });
+    assert.strictEqual(wait.code, round.STOPPED_EXIT, JSON.stringify(wait.report));
+    assert.deepStrictEqual(wait.report.runs.map(r => r.status), ['waiting']);
+    assert.match(wait.report.runs[0].reason, /hatayla bitti/);
+    assert.strictEqual(calls(t).length, n, 'sağlayıcı açılmadan koşu başlamamalıydı');
+    const done = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }, '--resume-provider', 'claude');
+    assert.strictEqual(done.code, 0);
+    assert.deepStrictEqual(done.report.runs.map(r => [r.status, r.passed]), [['done', 2]]);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('bitmiş bir koşu yeniden başlayıp yarım kalırsa raporda bitmiş görünmez', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }).code, 0);
+    // Aynı komut yeniden çalışırken tur süreci öldü: yeni bir run-start var, sonu yok.
+    fs.appendFileSync(logPath(t), JSON.stringify({ event: 'run-start', index: 0, model: CLAUDE.model, effort: 'low', provider: 'claude', dir: '2026-01-05-claude-haiku-5-5-low' }) + '\n');
+    const r = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' });
+    assert.strictEqual(r.code, round.STOPPED_EXIT, JSON.stringify(r.report));
+    assert.strictEqual(r.report.status, 'stopped');
+    assert.deepStrictEqual(r.report.runs.map(x => x.status), ['waiting']);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('tur günlüğü başka bir dosyaya sabit bağlantıysa ya da adlandırılmış bir boruysa tur başlamaz ve beklemez', ctx => {
+  const t = setup([CLAUDE]);
+  try {
+    const outside = path.join(t.base, 'outside.txt');
+    fs.writeFileSync(outside, 'dokunma\n');
+    try { fs.linkSync(outside, logPath(t)); } catch (e) { if (e.code === 'EPERM' || e.code === 'ENOTSUP') { ctx.skip('bu dosya sistemi sabit bağlantı oluşturamıyor'); return; } throw e; }
+    assert.throws(() => go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }), /normal bir dosya değil/);
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'dokunma\n');
+    fs.rmSync(logPath(t));
+    if (process.platform !== 'win32') {
+      const made = require('child_process').spawnSync('mkfifo', [logPath(t)]);
+      if (!made.error && made.status === 0) {
+        assert.throws(() => go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }), /normal bir dosya değil/);
+        assert.throws(() => go(t, {}, '--dry-run'), /normal bir dosya değil/);
+      }
+    }
+    assert.deepStrictEqual(calls(t), []);
+  } finally { t.done(); }
+});
+
+test('tur günlüğü boyut sınırını aşacak kaydı yazmaz', () => {
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    // Sınırın hemen altında, geçerli tek satırlık bir günlük: sıradaki kayıt sığmaz.
+    const pad = round.LOG_MAX - 40;
+    fs.writeFileSync(logPath(t), JSON.stringify({ event: 'not', pad: 'a'.repeat(pad - 26) }) + '\n');
+    const size = fs.statSync(logPath(t)).size;
+    assert.ok(size <= round.LOG_MAX && size > round.LOG_MAX - 100, String(size));
+    assert.throws(() => go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }), /dolu/);
+    assert.strictEqual(fs.statSync(logPath(t)).size, size, 'günlük büyümemeli');
+    assert.deepStrictEqual(calls(t), []);
+  } finally { delete round.testHooks.today; t.done(); }
+});
+
+test('reuseProblem: büyük ve bozuk bir özet kısa bir nedenle ve doğrusal sürede reddedilir', () => {
+  const env = { runner: { commit: 'a'.repeat(40), digest: '1'.repeat(64) }, taskSet: { digest: '2'.repeat(64) } };
+  const plan = { model: 'm', effort: 'high', tier: null, cyberAccessProgram: null, split: null, repeats: 1, environment: env, taskVersions: {}, attempts: ['t1#1'] };
+  const stored = more => ({ model: 'm', effort: 'high', repeats: 1, environment: env, taskVersions: {}, tasks: [{ id: 't1', run: 1, pass: true }], ...more });
+  // Uyuşmayan dev bir alan nedene (dolayısıyla günlüğe ve rapora) olduğu gibi girmez.
+  const big = round.reuseProblem(stored({ model: 'x'.repeat(2 * 1024 * 1024) }), plan);
+  assert.match(big, /^model farklı/);
+  assert.ok(big.length <= round.PROBLEM_MAX + 1, String(big.length));
+  const longId = round.reuseProblem(stored({ tasks: [{ id: 't1', run: 1, pass: true }, { id: 'y'.repeat(1024 * 1024), run: 1, pass: true }] }), plan);
+  assert.match(longId, /^planda olmayan deneme/);
+  assert.ok(longId.length <= round.PROBLEM_MAX + 1, String(longId.length));
+  // 300 000 farklı satır: karesel bir denetim burada dakikalar sürerdi.
+  const many = Array.from({ length: 300000 }, (_, i) => ({ id: `t${i}`, run: 1, pass: true }));
+  const started = Date.now();
+  assert.match(round.reuseProblem(stored({ tasks: many }), plan), /^(planda olmayan|ölçülmemiş ya da eksik) deneme/);
+  assert.ok(Date.now() - started < 10000, `çok yavaş: ${Date.now() - started} ms`);
 });
