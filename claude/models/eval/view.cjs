@@ -4,23 +4,33 @@
 //
 //   node claude/models/eval/view.cjs --results <sonuç kökü> [--port <n>]
 //
-// Ne yapar: yalnızca 127.0.0.1'i dinler; iki sayfa sunar (koşu listesi ve tek bir koşunun deneme tablosu).
+// Ne yapar: yalnızca 127.0.0.1'i dinler; iki sayfa sunar (koşu listesi ve tek bir koşunun deneme tablosu). Adres her
+// başlatmada değişen rastgele bir anahtar taşır (http://127.0.0.1:<port>/<anahtar>/); anahtarsız istek hiçbir dosyaya
+// dokunmadan reddedilir.
 // Ne yapmaz: hiçbir şey yazmaz, hiçbir şey çalıştırmaz, koşu başlatmaz; summary.json dışında hiçbir dosyayı okumaz
 // (model cevapları, kör anahtarlar, görev dosyaları, tur günlüğü sunulmaz).
 //
 // Tehdit modeli: sonuç klasörlerinin içeriği güvenilmeyen girdidir (aday modelin metnini taşır; yazarı güvenilmeyen
 // bir görev setinin yanında durabilir). Bu yüzden:
 // - Özetten yalnızca aşağıda sayılan alanlar gösterilir; her değer türüne göre denetlenir, kısaltılır ve kaçışlanır.
+//   Gösterilen bir alanın değeri olduğu gibi (kaçışlanarak) gösterilir: özet o alana bir yol yazdıysa o da görünür.
 // - Sayfalarda betik yoktur; Content-Security-Policy hiçbir kaynağa izin vermez (yalnızca bu dosyadaki sabit stil).
-// - Bağlantılar izlenmez: koşu klasörü gerçek bir klasör, summary.json tek adlı düz bir dosya olmalıdır; dosya
-//   beklemeyen ve bağlantı izlemeyen bir açışla açılır, açılan tanıtıcı yeniden denetlenir, boyut sınırlıdır.
-// - İstek yolu çözümlenmez: yalnızca "/" ve "/run/<ad>" (ad sabit bir harf kümesinden) kabul edilir.
-// - Host başlığı 127.0.0.1:<port> ya da localhost:<port> olmalıdır (başka bir alan adını bu adrese çeviren bir
-//   sayfa sonuçları okuyamasın); yalnızca GET kabul edilir.
-// - Yanıtlar ve hata metinleri yerel yol taşımaz.
-// Sınır: denetim dosya düzeyindedir. Sonuç kökünün kendisini ya da üst klasörlerini başkası yazabiliyorsa klasör
-// düzeyindeki değiştirmelere karşı koruma yoktur; sonuç kökünü yalnızca kendi hesabının yazabildiği bir yerde tut.
-// Görev yazarının özel kökünün (~/model-eval-private) altındaki bir sonuç kökü reddedilir.
+// - Bağlantılar izlenmez: koşu klasörü gerçek bir klasör, summary.json tek adlı düz bir dosya olmalıdır; açılan
+//   tanıtıcı yeniden denetlenir (lstat'ın gördüğü dosyanın aynısı), boyut sınırlıdır. POSIX'te dosya ayrıca bağlantı
+//   izlemeyen ve beklemeyen bir açışla açılır; Windows'ta bu açış bayrakları yoktur, koruma açıştan önceki ve sonraki
+//   denetimdir.
+// - İstek yolu çözümlenmez: yalnızca "/<anahtar>/" ve "/<anahtar>/run/<ad>" (ad sabit bir harf kümesinden) kabul edilir.
+// - Host başlığı tek olmalı ve 127.0.0.1:<port> ya da localhost:<port> olmalıdır (başka bir alan adını bu adrese
+//   çeviren bir sayfa sonuçları okuyamasın); yalnızca GET kabul edilir.
+// - Anahtar: adresi bilmeyen yerel bir süreç ya da tarayıcıda açık başka bir sayfa sonuçları okuyamaz ve sunucuya
+//   dosya okutamaz. Anahtar yalnızca başlangıçta yazılan adrestedir.
+// - Her bağlantı kabul edildikten en çok 30 saniye sonra kapatılır (yavaş gönderen ya da yanıtı okumayan istemci
+//   bağlantı yuvasını tutamaz).
+// - Görüntüleyicinin kendi yanıtları ve hata metinleri yerel yol taşımaz.
+// Sınır: sonuç ağacının tamamı (kök, üst klasörleri ve koşu klasörleri) yalnızca kendi hesabının yazabildiği bir yerde
+// olmalıdır. Başkası yazabiliyorsa klasör düzeyindeki değiştirmelere karşı koruma yoktur; Windows'ta bir koşu
+// klasörünü yazabilen biri, denetim ile açış arasında summary.json'u değiştirerek açışı başka bir hedefe yöneltebilir.
+// Görev yazarının özel kökü (~/model-eval-private): onun altındaki ya da onu içeren bir sonuç kökü reddedilir.
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
@@ -35,6 +45,9 @@ const RUNS_MAX = 500;                      // listede gösterilen koşu sayısı
 const ROWS_MAX = 5000;                     // bir koşuda gösterilen deneme sayısı
 const TEXT_MAX = 200;                      // gösterilen tek bir metnin uzunluğu
 const URL_MAX = 300;
+const TOKEN_RE = /^[0-9a-f]{32}$/;          // adresteki anahtar: 16 rastgele bayt
+const ROUTE_RE = new RegExp(`^/([0-9a-f]{32})/(?:run/(${NAME_RE.source.slice(1, -1)}))?$`);   // "/<anahtar>/" ya da "/<anahtar>/run/<ad>"
+const CONNECTION_TIMEOUT = 30000;          // bir bağlantının en uzun ömrü (ms)
 const PRIVATE_DIR = 'model-eval-private';  // görev yazarının özel kökü (run.cjs: PRIVATE_AUTHOR_DIR)
 // Bir deneme satırında gösterilen işaretler (run.cjs'in yazdığı alanlar): değeri tam olarak true olanların adı,
 // değeri tam olarak false olan iki kural alanının sabit açıklaması. Başka hiçbir alan gösterilmez.
@@ -53,27 +66,43 @@ const count = v => (Number.isSafeInteger(v) && v >= 0 ? String(v) : '—');
 const amount = (v, digits) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 1e12 ? v.toFixed(digits) : '—');
 const verdict = v => (v === true ? '<span class="ok">geçti</span>' : v === false ? '<span class="no">kaldı</span>' : v === null ? '<span class="na">ölçülmedi</span>' : '—');
 
-// Sonuç kökü görev yazarının özel kökünün içinde mi? (run.cjs untrustedTaskSet ile aynı kural.)
-function insidePrivate(root, home = os.homedir()) {
-  const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
-  const r = path.relative(real(path.join(home, PRIVATE_DIR)), real(root));
-  const up = r === '..' || r.startsWith('..' + path.sep) || r.startsWith('../');
-  return r === '' || (!up && !path.isAbsolute(r));
+// Ev klasörleri: ortam değişkeninin (HOME, USERPROFILE) gösterdiği ve hesabın kayıtlı ev klasörü. İkisine de bakılır:
+// ortam değişkeni değiştirilmiş bir kabukta özel kök yine tanınır.
+function homes() {
+  const out = new Set();
+  for (const get of [() => os.homedir(), () => os.userInfo().homedir]) {
+    try { const h = get(); if (typeof h === 'string' && h) out.add(h); } catch { /* hesap kaydı yok: ötekine bakılır */ }
+  }
+  return [...out];
 }
+// Sonuç kökünün görev yazarının özel köküyle ilişkisi: 'inside' (özel kökün kendisi ya da altı; run.cjs
+// untrustedTaskSet ile aynı kural), 'contains' (özel kökü içeriyor) ya da null.
+function privateRelation(root, home) {
+  const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const within = (parent, child) => {
+    const r = path.relative(parent, child);
+    const up = r === '..' || r.startsWith('..' + path.sep) || r.startsWith('../');   // yalnızca tam bir `..` bileşeni üst klasöre çıkar
+    return r === '' || (!up && !path.isAbsolute(r));
+  };
+  const priv = real(path.join(real(home), PRIVATE_DIR)), r = real(root);
+  return within(priv, r) ? 'inside' : within(r, priv) ? 'contains' : null;
+}
+const insidePrivate = (root, home) => (home === undefined ? homes() : [home]).some(h => privateRelation(root, h) === 'inside');
 
-// Sonuç kökünün doğrudan altındaki gerçek klasörler (bağlantılar klasör sayılmaz), yeniden eskiye.
+// Sonuç kökünün doğrudan altındaki gerçek klasörler (bağlantılar klasör sayılmaz), yeniden eskiye. Hangisinin koşu
+// klasörü olduğuna (summary.json) burada bakılmaz. truncated: kökte SCAN_MAX'tan çok girdi var, kalanına bakılmadı.
 function listRuns(root) {
   const names = [];
-  let more = false, seen = 0;
+  let truncated = false, seen = 0;
   const dir = fs.opendirSync(root);
   try {
     for (let d = dir.readSync(); d; d = dir.readSync()) {
-      if (++seen > SCAN_MAX) { more = true; break; }
+      if (++seen > SCAN_MAX) { truncated = true; break; }
       if (d.isDirectory() && NAME_RE.test(d.name)) names.push(d.name);
     }
   } finally { dir.closeSync(); }
   names.sort().reverse();
-  return { names: names.slice(0, RUNS_MAX), more: more || names.length > RUNS_MAX };
+  return { names, truncated };
 }
 
 // <kök>/<ad>/summary.json. Dönen: { summary } | { missing: true } | { problem }. budget.left okunan baytla azalır.
@@ -127,14 +156,17 @@ const CSP = `default-src 'none'; style-src 'sha256-${STYLE_HASH}'; base-uri 'non
 
 const page = (title, body) => `<!doctype html>\n<html lang="tr"><head><meta charset="utf-8"><title>${esc(title)}</title><style>${STYLE}</style></head><body>\n${body}\n</body></html>\n`;
 
-function indexPage(root) {
+// base: "/<anahtar>" (sayfadaki bağlantıların öneki).
+function indexPage(root, base) {
   const budget = { left: REQUEST_BUDGET };
-  const { names, more } = listRuns(root);
+  const { names, truncated } = listRuns(root);
   const rows = [];
+  let more = false;
   for (const name of names) {
+    if (rows.length >= RUNS_MAX) { more = true; break; }
     const r = readSummary(root, name, budget);
-    if (r.missing) continue;   // özeti olmayan klasör bir koşu klasörü değildir
-    const link = `<a href="/run/${esc(name)}">${esc(name)}</a>`;
+    if (r.missing) continue;   // özeti olmayan klasör bir koşu klasörü değildir ve sayılmaz
+    const link = `<a href="${base}/run/${esc(name)}">${esc(name)}</a>`;
     if (r.problem) { rows.push(`<tr><td>${link}</td><td colspan="6" class="note">${esc(r.problem)}</td></tr>`); continue; }
     const s = r.summary;
     rows.push(`<tr><td>${link}</td><td>${text(s.model)}</td><td>${text(s.effort)}</td><td>${text(s.tier)}</td><td>${text(s.date)}</td>`
@@ -144,15 +176,16 @@ function indexPage(root) {
     '<p class="note">Salt okunur. Değerler koşu klasörlerindeki summary.json dosyalarından okunur; güvenilmeyen metindir.</p>',
     rows.length
       ? `<table><thead><tr><th>Koşu</th><th>Model</th><th>Efor</th><th>Katman</th><th>Gün</th><th>Geçen / toplam</th><th>Ölçülmeyen</th></tr></thead><tbody>\n${rows.join('\n')}\n</tbody></table>`
-      : '<p>Bu sonuç kökünde koşu klasörü yok.</p>',
-    more ? `<p class="note">Liste kısaltıldı: en çok ${RUNS_MAX} koşu gösterilir.</p>` : ''];
+      : '<p>Gösterilecek koşu bulunamadı.</p>',
+    more ? `<p class="note">Liste kısaltıldı: en çok ${RUNS_MAX} koşu gösterilir; daha eski klasörlere bakılmadı.</p>` : '',
+    truncated ? `<p class="note">Sonuç kökünde çok fazla girdi var: yalnızca ilk ${SCAN_MAX} girdiye bakıldı, liste eksik olabilir.</p>` : ''];
   return page('Ölçüm sonuçları', body.join('\n'));
 }
 
-function runPage(root, name) {
+function runPage(root, name, base) {
   const r = readSummary(root, name, { left: REQUEST_BUDGET });
   if (r.missing) return null;
-  const back = '<p><a href="/">← Koşu listesi</a></p>';
+  const back = `<p><a href="${base}/">← Koşu listesi</a></p>`;
   if (r.problem) return page(name, `${back}\n<h1>${esc(name)}</h1>\n<p class="note">${esc(r.problem)}</p>`);
   const s = r.summary;
   const env = isObject(s.environment) ? s.environment : {};
@@ -194,28 +227,57 @@ function send(res, status, body, extra = {}) {
 }
 
 // root: sonuç kökünün gerçek yolu. Sunucu döner; dinlemeyi çağıran başlatır (yalnızca 127.0.0.1'de: listen()).
-function createServer(root) {
-  const server = http.createServer({ maxHeaderSize: 8192 }, (req, res) => {
+// opts (testler için): token, headersTimeout, requestTimeout, checkInterval, connectionTimeout (ms).
+function createServer(root, opts = {}) {
+  const token = opts.token === undefined ? crypto.randomBytes(16).toString('hex') : opts.token;
+  if (typeof token !== 'string' || !TOKEN_RE.test(token)) throw new Error('anahtar 32 onaltılık karakter olmalı');
+  const tokenBytes = Buffer.from(token, 'latin1');
+  const base = `/${token}`;
+  let hosts = null;   // dinleme başlayınca belirlenir; sunucu kapanırken süren istekler de bunu kullanır
+  const server = http.createServer({
+    maxHeaderSize: 8192,
+    headersTimeout: opts.headersTimeout || 10000,
+    requestTimeout: opts.requestTimeout || 10000,
+    keepAliveTimeout: 2000,
+    // Node süresi dolan bağlantıları bu aralıkla tarar; varsayılan 30 saniye yukarıdaki süreleri fiilen uzatırdı.
+    connectionsCheckingInterval: opts.checkInterval || 1000,
+  }, (req, res) => {
     try {
       req.resume();   // gövde okunmaz
-      const port = server.address().port;
-      if (req.headers.host !== `127.0.0.1:${port}` && req.headers.host !== `localhost:${port}`) return send(res, 403, 'Host başlığı kabul edilmedi\n');
-      if (req.method !== 'GET') return send(res, 405, 'yalnızca GET\n', { Allow: 'GET' });
-      const url = typeof req.url === 'string' && req.url.length <= URL_MAX ? req.url : '';
-      let html = null;
-      if (url === '/') html = indexPage(root);
-      else if (url.startsWith('/run/') && NAME_RE.test(url.slice(5))) html = runPage(root, url.slice(5));
-      if (html === null) return send(res, 404, 'bulunamadı\n');
-      return send(res, 200, html);
+      if (hosts === null) { res.destroy(); return; }
+      // Host başlığı tam olarak bir kez gelmeli (RFC 9112 3.2) ve bu sunucunun adresi olmalı.
+      let hostLines = 0;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) if (String(req.rawHeaders[i]).toLowerCase() === 'host') hostLines++;
+      if (hostLines !== 1) { send(res, 400, 'Host başlığı tek olmalı\n'); return; }
+      if (!hosts.has(req.headers.host)) { send(res, 403, 'Host başlığı kabul edilmedi\n'); return; }
+      if (req.method !== 'GET') { send(res, 405, 'yalnızca GET\n', { Allow: 'GET' }); return; }
+      // Anahtar denetlenmeden hiçbir dosyaya dokunulmaz.
+      const m = typeof req.url === 'string' && req.url.length <= URL_MAX ? ROUTE_RE.exec(req.url) : null;
+      if (!m || !crypto.timingSafeEqual(Buffer.from(m[1], 'latin1'), tokenBytes)) { send(res, 404, 'bulunamadı\n'); return; }
+      const html = m[2] === undefined ? indexPage(root, base) : runPage(root, m[2], base);
+      if (html === null) { send(res, 404, 'bulunamadı\n'); return; }
+      send(res, 200, html);
     } catch {
       // Hata metni yerel yol taşıyabilir; yanıta yazılmaz.
-      try { return send(res, 500, 'sonuç kökü okunamadı\n'); } catch { res.destroy(); }
+      try { send(res, 500, 'sonuç kökü okunamadı\n'); } catch { res.destroy(); }
     }
   });
-  server.headersTimeout = 10000;
-  server.requestTimeout = 10000;
-  server.keepAliveTimeout = 2000;
   server.maxConnections = 32;
+  server.on('listening', () => {
+    const a = server.address();
+    const port = a && typeof a === 'object' ? a.port : null;
+    // Tarayıcılar varsayılan HTTP portunu (80) Host başlığına yazmaz.
+    hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, ...(port === 80 ? ['127.0.0.1', 'localhost'] : [])]);
+  });
+  // Bağlantının mutlak ömrü: başlığı yavaş gönderen, yanıtı okumayan ya da bağlantıyı yarı açık bırakan istemci
+  // bir bağlantı yuvasını (maxConnections) süresiz tutamaz.
+  const connectionTimeout = opts.connectionTimeout || CONNECTION_TIMEOUT;
+  server.on('connection', socket => {
+    const timer = setTimeout(() => socket.destroy(), connectionTimeout);
+    timer.unref();
+    socket.once('close', () => clearTimeout(timer));
+  });
+  server.viewPath = `${base}/`;
   return server;
 }
 const listen = (server, port) => new Promise((resolve, reject) => {
@@ -240,12 +302,17 @@ function parseArgs(argv) {
   return a;
 }
 
-// Sonuç kökünün gerçek yolu; klasör değilse ya da görev yazarının özel kökündeyse hata.
-function resolveRoot(results, home = os.homedir()) {
+// Sonuç kökünün gerçek yolu; klasör değilse, görev yazarının özel kökündeyse ya da onu içeriyorsa hata.
+// home verilmezse hem ortam değişkeninin hem hesabın ev klasörüne bakılır (homes()).
+function resolveRoot(results, home) {
   let root;
   try { root = fs.realpathSync.native(results); if (!fs.statSync(root).isDirectory()) root = null; } catch { root = null; }
   if (root === null) throw new Error('--results var olan bir klasör olmalı');
-  if (insidePrivate(root, home)) throw new Error(`--results görev yazarının özel kökünün (~/${PRIVATE_DIR}) altında olamaz; o setlerin sonuçları bu ekranda sunulmaz`);
+  for (const h of home === undefined ? homes() : [home]) {
+    const rel = privateRelation(root, h);
+    if (rel === 'inside') throw new Error(`--results görev yazarının özel kökünün (~/${PRIVATE_DIR}) altında olamaz; o setlerin sonuçları bu ekranda sunulmaz`);
+    if (rel === 'contains') throw new Error(`--results görev yazarının özel kökünü (~/${PRIVATE_DIR}) içeren bir klasör olamaz; daha dar bir sonuç kökü ver`);
+  }
   return root;
 }
 
@@ -253,7 +320,7 @@ async function main(argv) {
   const a = parseArgs(argv);
   const server = createServer(resolveRoot(a.results));
   const port = await listen(server, a.port);
-  console.log(`Sonuç görüntüleyici: http://127.0.0.1:${port}/  (salt okunur; durdurmak için Ctrl+C)`);
+  console.log(`Sonuç görüntüleyici: http://127.0.0.1:${port}${server.viewPath}  (salt okunur; adres bu başlatmaya özeldir; durdurmak için Ctrl+C)`);
   return server;
 }
 
@@ -261,5 +328,5 @@ if (require.main === module) {
   main(process.argv.slice(2)).catch(e => { console.error(`view: ${e.message}`); process.exit(1); });
 }
 
-module.exports = { createServer, listen, main, parseArgs, resolveRoot, insidePrivate, listRuns, readSummary, indexPage, runPage, text, esc,
-  CSP, NAME_RE, SUMMARY_MAX, REQUEST_BUDGET, RUNS_MAX, ROWS_MAX, TEXT_MAX, FLAGS, BROKEN };
+module.exports = { createServer, listen, main, parseArgs, resolveRoot, insidePrivate, privateRelation, homes, listRuns, readSummary, indexPage, runPage, text, esc,
+  CSP, NAME_RE, SUMMARY_MAX, REQUEST_BUDGET, RUNS_MAX, ROWS_MAX, TEXT_MAX, SCAN_MAX, CONNECTION_TIMEOUT, FLAGS, BROKEN };

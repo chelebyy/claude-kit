@@ -32,12 +32,13 @@ function setup() {
   return { base, results, addRun, done: () => fs.rmSync(base, { recursive: true, force: true }) };
 }
 // Sunucuyu başlatır, fn'i çalıştırır, kapatır. Her yanıtın gövdesi yerel yol taşımamalıdır; bu her istekte denetlenir.
-async function withServer(t, fn) {
-  const server = view.createServer(t.results);
+// get('/x'): adresin anahtarlı hali ("/<anahtar>/x"); get('/x', { raw: true }): yol olduğu gibi (anahtarsız).
+async function withServer(t, fn, serverOpts) {
+  const server = view.createServer(t.results, serverOpts);
   const port = await view.listen(server, 0);
   const get = (url, opts = {}) => new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: url, method: opts.method || 'GET', setHost: false,
-      headers: { Host: opts.host === undefined ? `127.0.0.1:${port}` : opts.host, Connection: 'close' } }, res => {
+    const req = http.request({ host: '127.0.0.1', port, path: opts.raw ? url : server.viewPath.slice(0, -1) + url, method: opts.method || 'GET', setHost: false,
+      headers: { Host: opts.host === undefined ? `127.0.0.1:${port}` : opts.host, Connection: 'close', ...(opts.headers || {}) } }, res => {
       const chunks = [];
       res.on('data', c => chunks.push(c));
       res.on('end', () => {
@@ -50,6 +51,22 @@ async function withServer(t, fn) {
     req.end();
   });
   try { return await fn(get, port, server); } finally { await new Promise(r => server.close(r)); }
+}
+// Ham bağlantı: text'i gönderir, ms sonra o ana kadar gelen veriyi döndürür. read: false ise gelen veri okunmaz.
+const rawRequest = (port, text, { read = true, ms = 600 } = {}) => new Promise(resolve => {
+  const socket = require('net').connect(port, '127.0.0.1');
+  let data = '';
+  socket.on('connect', () => socket.write(text));
+  socket.on('error', () => {});
+  if (read) socket.on('data', d => { data += d; }); else socket.pause();
+  setTimeout(() => resolve({ data, socket }), ms);
+});
+const connections = server => new Promise(resolve => server.getConnections((e, n) => resolve(n)));
+// Sunucunun istek işleyicisine sahte bir istek verir (bağlanılamayan durumlar için: 80. port, kapanmış sunucu).
+function fakeRequest(server, req) {
+  const res = { status: null, body: null, writeHead(s) { this.status = s; }, end(b) { this.body = String(b); }, destroy() { this.status = 'destroyed'; }, once() {}, on() {} };
+  server.emit('request', { method: 'GET', resume() {}, rawHeaders: ['Host', req.headers.host], ...req }, res);
+  return res;
 }
 const canLink = (make) => { try { make(); return true; } catch (e) { if (['EPERM', 'ENOTSUP', 'EACCES', 'ENOSYS'].includes(e.code)) return false; throw e; } };
 const tree = dir => fs.readdirSync(dir, { recursive: true }).sort().map(f => { const s = fs.lstatSync(path.join(dir, f)); return `${f}:${s.size}:${s.mtimeMs}`; });
@@ -69,7 +86,7 @@ test('liste ve koşu sayfası: özetin sayılan alanları gösterilir, yeniden e
       const index = await get('/');
       assert.strictEqual(index.status, 200);
       assert.match(index.headers['content-type'], /^text\/html; charset=utf-8$/);
-      const order = [...index.body.matchAll(/href="\/run\/([^"]+)"/g)].map(m => m[1]);
+      const order = [...index.body.matchAll(/href="\/[0-9a-f]{32}\/run\/([^"]+)"/g)].map(m => m[1]);
       assert.deepStrictEqual(order, ['2026-01-06-claude-haiku-5-5-low', '2026-01-05-gpt-fake-model-high']);
       assert.match(index.body, /<td>gpt-fake-model<\/td><td>high<\/td><td>default<\/td><td>2026-01-05<\/td><td class="n">1 \/ 3<\/td><td class="n">1<\/td>/);
       for (const absent of ['ozet-yok', '.gizli', 'bosluklu', 'not.md']) assert.ok(!index.body.includes(absent), absent);
@@ -124,8 +141,8 @@ test('yanıt başlıkları: hiçbir kaynağa izin vermeyen CSP, stil özeti sayf
   try {
     t.addRun('kosu');
     await withServer(t, async get => {
-      for (const url of ['/', '/run/kosu', '/yok']) {
-        const r = await get(url);
+      for (const [url, raw] of [['/', false], ['/run/kosu', false], ['/yok', false], ['/', true]]) {
+        const r = await get(url, { raw });
         assert.strictEqual(r.headers['content-security-policy'], view.CSP);
         assert.strictEqual(r.headers['x-content-type-options'], 'nosniff');
         assert.strictEqual(r.headers['x-frame-options'], 'DENY');
@@ -162,10 +179,13 @@ test('Host başlığı, yöntem ve yol: yalnızca 127.0.0.1/localhost, yalnızca
       const bad = ['/run/..', '/run/.', '/run/%2e%2e', '/run/..%2fdisarida.txt', '/run/kosu/summary.json', '/run/kosu/', '/run/kosu%2fsummary.json', '/run/', '/run', '//', '/?x=1',
         '/run/kosu?x=1', '/run/kosu#x', '/summary.json', '/../disarida.txt', '/run/kosu\\..', `/run/${'a'.repeat(152)}`, `/${'a'.repeat(400)}`, '/run/ko%73u', '/RUN/kosu'];
       for (const url of bad) {
-        const r = await get(url);
-        assert.strictEqual(r.status, 404, url);
-        assert.ok(!r.body.includes('DISARIDAKI-DOSYA') && !r.body.includes('gpt-fake-model'), url);
+        for (const raw of [false, true]) {   // anahtarlı ve anahtarsız
+          const r = await get(url, { raw });
+          assert.strictEqual(r.status, 404, `${url} raw=${raw}`);
+          assert.ok(!r.body.includes('DISARIDAKI-DOSYA') && !r.body.includes('gpt-fake-model'), url);
+        }
       }
+      assert.strictEqual((await get('/run/kosu')).status, 200);
     });
   } finally { t.done(); }
 });
@@ -198,7 +218,7 @@ test('bağlantılar izlenmez: bağlantı olan koşu klasörü, bağlantı ya da 
       assert.strictEqual(index.status, 200);
       assert.ok(index.body.includes('gpt-fake-model'), 'iyi koşu listede olmalı');
       assert.ok(!index.body.includes('DISARIDAKI-MODEL'), 'bağlantının gösterdiği özet okunmamalı');
-      assert.ok(!index.body.includes('href="/run/baglanti-klasor"'), 'bağlantı olan klasör listelenmemeli');
+      assert.ok(!index.body.includes('/run/baglanti-klasor"'), 'bağlantı olan klasör listelenmemeli');
       for (const name of ['baglanti-klasor', 'baglanti-ozet', 'sabit-baglanti', 'boru']) {
         const r = await get(`/run/${name}`);
         assert.ok(!r.body.includes('DISARIDAKI-MODEL'), `${name}: bağlantının gösterdiği özet okunmamalı`);
@@ -224,7 +244,7 @@ test('sınırlar: büyük, bozuk ve beklenmeyen biçimdeki özet okunmaz; uzun t
     await withServer(t, async get => {
       const index = (await get('/')).body;
       for (const [name, reason] of [['buyuk', /çok büyük/], ['bozuk', /geçerli JSON değil/], ['dizi', /beklenen biçimde değil/], ['gorevsiz', /beklenen biçimde değil/], ['derin', /geçerli JSON değil|okunamadı/]]) {
-        const row = index.split('\n').find(l => l.includes(`href="/run/${name}"`));
+        const row = index.split('\n').find(l => l.includes(`/run/${name}"`));
         assert.ok(row && reason.test(row), `${name}: ${row}`);
         const r = await get(`/run/${name}`);
         assert.strictEqual(r.status, 200);
@@ -242,12 +262,33 @@ test('sınırlar: büyük, bozuk ve beklenmeyen biçimdeki özet okunmaz; uzun t
     const enough = { left: 1024 };
     assert.ok(view.readSummary(t.results, 'gorevsiz', enough).problem);
     assert.strictEqual(enough.left, 1024 - fs.statSync(path.join(t.results, 'gorevsiz', 'summary.json')).size);
-    // Liste en çok RUNS_MAX koşu gösterir ve kısaltıldığını söyler.
-    for (let i = 0; i < view.RUNS_MAX + 3; i++) fs.mkdirSync(path.join(t.results, `kosu-${String(i).padStart(4, '0')}`));
-    const listed = view.listRuns(t.results);
-    assert.strictEqual(listed.names.length, view.RUNS_MAX);
-    assert.strictEqual(listed.more, true);
-    assert.strictEqual(listed.names[0], 'uzun');
+  } finally { t.done(); }
+});
+
+test('liste: özeti olmayan klasörler koşuları gizlemez; en çok RUNS_MAX koşu gösterilir ve kısaltıldığı söylenir', async () => {
+  const t = setup();
+  try {
+    // Adı sıralamada önde gelen 500'den çok boş klasör ve tek bir gerçek koşu: koşu yine listelenir, liste kısaltılmış sayılmaz.
+    for (let i = 0; i < view.RUNS_MAX + 20; i++) fs.mkdirSync(path.join(t.results, `z-bos-${String(i).padStart(4, '0')}`));
+    t.addRun('2026-01-05-gercek-kosu');
+    await withServer(t, async get => {
+      const index = (await get('/')).body;
+      assert.ok(index.includes('/run/2026-01-05-gercek-kosu"'), 'boş klasörler gerçek koşuyu gizledi');
+      assert.ok(!/Liste kısaltıldı|bulunamadı/.test(index));
+    });
+    assert.strictEqual(view.listRuns(t.results).names.length, view.RUNS_MAX + 21);
+    assert.strictEqual(view.listRuns(t.results).truncated, false);
+    // RUNS_MAX'tan çok gerçek koşu: en yeni RUNS_MAX tanesi gösterilir ve kısaltıldığı söylenir.
+    const tiny = JSON.stringify({ model: 'm', tasks: [] });
+    for (let i = 0; i < view.RUNS_MAX + 3; i++) t.addRun(`kosu-${String(i).padStart(4, '0')}`, tiny);
+    await withServer(t, async get => {
+      const index = (await get('/')).body;
+      const shown = [...index.matchAll(/\/run\/(kosu-\d{4})"/g)].map(m => m[1]);
+      assert.strictEqual(shown.length, view.RUNS_MAX);
+      assert.strictEqual(shown[0], `kosu-${String(view.RUNS_MAX + 2).padStart(4, '0')}`);
+      assert.match(index, /Liste kısaltıldı/);
+      assert.ok(!index.includes('2026-01-05-gercek-kosu'), 'sınırın ötesindeki eski koşu gösterilmemeli');
+    });
   } finally { t.done(); }
 });
 
@@ -278,7 +319,7 @@ test('başlatma: argümanlar, var olmayan kök, görev yazarının özel kökü'
     assert.throws(() => view.resolveRoot(path.join(t.base, 'yok')), noPath(/var olan bir klasör/));
     fs.writeFileSync(path.join(t.base, 'dosya'), 'x');
     assert.throws(() => view.resolveRoot(path.join(t.base, 'dosya')), noPath(/var olan bir klasör/));
-    assert.strictEqual(view.resolveRoot(t.results, t.base), t.results);
+    assert.strictEqual(view.resolveRoot(t.results, path.join(t.base, 'ev')), t.results);
     // Görev yazarının özel kökü: kökün kendisi ve altı reddedilir; adı benzeyen kardeş klasör reddedilmez.
     const home = path.join(t.base, 'ev');
     for (const d of ['model-eval-private/set/results', 'model-eval-private-diger/results', 'baska/model-eval-private/results']) fs.mkdirSync(path.join(home, d), { recursive: true });
@@ -286,9 +327,151 @@ test('başlatma: argümanlar, var olmayan kök, görev yazarının özel kökü'
     assert.throws(() => view.resolveRoot(path.join(home, 'model-eval-private'), home), noPath(/özel kökünün/));
     assert.ok(view.resolveRoot(path.join(home, 'model-eval-private-diger', 'results'), home));
     assert.ok(view.resolveRoot(path.join(home, 'baska', 'model-eval-private', 'results'), home));
+    // Özel kökü içeren bir kök de reddedilir (ev klasörünün kendisi gibi): altındaki özel kök bir koşu klasörü gibi sunulmasın.
+    assert.throws(() => view.resolveRoot(home, home), noPath(/özel kökünü .* içeren/));
+    assert.throws(() => view.resolveRoot(t.base, home), noPath(/özel kökünü .* içeren/));
     // Özel köke giden bir bağlantı üzerinden verilen kök de reddedilir.
     if (canLink(() => fs.symlinkSync(path.join(home, 'model-eval-private', 'set'), path.join(t.base, 'kisayol'), 'junction'))) {
       assert.throws(() => view.resolveRoot(path.join(t.base, 'kisayol', 'results'), home), noPath(/özel kökünün/));
     }
+  } finally { t.done(); }
+});
+
+test('özel kök, HOME ya da USERPROFILE değiştirilmiş bir ortamda da tanınır', () => {
+  const t = setup();
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  try {
+    const accountHome = os.userInfo().homedir;
+    process.env.HOME = t.base; process.env.USERPROFILE = t.base;
+    assert.ok(view.homes().includes(accountHome), 'hesabın kayıtlı ev klasörüne de bakılmalı');
+    assert.ok(view.homes().includes(os.homedir()));
+    // Klasörün var olması gerekmez: yalnızca yol karşılaştırılır.
+    assert.strictEqual(view.insidePrivate(path.join(accountHome, 'model-eval-private', 'set', 'results')), true);
+    assert.strictEqual(view.insidePrivate(path.join(t.base, 'model-eval-private', 'set')), true);
+    assert.strictEqual(view.insidePrivate(t.results), false);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    t.done();
+  }
+});
+
+test('anahtar: adresteki anahtar olmadan hiçbir sayfa sunulmaz ve hiçbir dosyaya dokunulmaz; her başlatmada değişir', async () => {
+  const t = setup();
+  try {
+    t.addRun('kosu');
+    const token = 'ab'.repeat(16);
+    await withServer(t, async (get, port, server) => {
+      assert.strictEqual(server.viewPath, `/${token}/`);
+      assert.strictEqual((await get('/')).status, 200);
+      const wrong = ['/', '/run/kosu', `/${'cd'.repeat(16)}/`, `/${'cd'.repeat(16)}/run/kosu`, `/${token}`, `/${token.toUpperCase()}/`, `/${token.slice(0, 31)}/`, `/${token}0/`, `/x/${token}/`];
+      for (const url of wrong) {
+        const r = await get(url, { raw: true, headers: { 'Sec-Fetch-Site': 'cross-site', Origin: 'http://evil.example' } });
+        assert.strictEqual(r.status, 404, url);
+        assert.ok(!r.body.includes('gpt-fake-model'), url);
+      }
+      // Kök silinince anahtarlı istek 500 verir (dosyaya dokunur); anahtarsız istek yine 404 (dokunmaz).
+      fs.rmSync(t.results, { recursive: true, force: true });
+      assert.strictEqual((await get('/')).status, 500);
+      assert.strictEqual((await get('/', { raw: true })).status, 404);
+    }, { token });
+    assert.throws(() => view.createServer(t.base, { token: 'kisa' }), /anahtar/);
+    assert.throws(() => view.createServer(t.base, { token: '' }), /anahtar/);
+    const a = view.createServer(t.base).viewPath, b = view.createServer(t.base).viewPath;
+    assert.match(a, /^\/[0-9a-f]{32}\/$/);
+    assert.notStrictEqual(a, b);
+  } finally { t.done(); }
+});
+
+test('main: yalnızca 127.0.0.1 dinlenir ve yazılan adres anahtarı taşır', async () => {
+  const t = setup();
+  const log = console.log;
+  let out = '';
+  console.log = s => { out += `${s}\n`; };
+  let server;
+  try {
+    server = await view.main(['--results', t.results]);
+    assert.strictEqual(server.address().address, '127.0.0.1');
+    assert.strictEqual(out.split('\n')[0].split('  ')[0], `Sonuç görüntüleyici: http://127.0.0.1:${server.address().port}${server.viewPath}`);
+    assert.ok(!out.includes(t.base), 'başlangıç satırı yerel yol taşımamalı');
+  } finally {
+    console.log = log;
+    if (server) await new Promise(r => server.close(r));
+    t.done();
+  }
+});
+
+test('Host başlığı iki kez gelirse istek reddedilir', async () => {
+  const t = setup();
+  try {
+    t.addRun('kosu');
+    await withServer(t, async (get, port, server) => {
+      const line = `Host: 127.0.0.1:${port}\r\n`;
+      for (const hosts of [line + line, `${line}Host: evil.example\r\n`, `Host: evil.example\r\n${line}`, `${line}hOsT: 127.0.0.1:${port}\r\n`]) {
+        const r = await rawRequest(port, `GET ${server.viewPath} HTTP/1.1\r\n${hosts}Connection: close\r\n\r\n`, { ms: 300 });
+        r.socket.destroy();
+        assert.match(r.data, /^HTTP\/1\.1 400 /, JSON.stringify(hosts));
+        assert.ok(!r.data.includes('gpt-fake-model'));
+      }
+      const ok = await rawRequest(port, `GET ${server.viewPath} HTTP/1.1\r\n${line}Connection: close\r\n\r\n`, { ms: 300 });
+      ok.socket.destroy();
+      assert.match(ok.data, /^HTTP\/1\.1 200 /);
+    });
+  } finally { t.done(); }
+});
+
+test('80. port: tarayıcının gönderdiği portsuz Host kabul edilir; başka portta edilmez', () => {
+  const t = setup();
+  try {
+    t.addRun('kosu');
+    const at = port => {
+      const server = view.createServer(t.results);
+      server.address = () => ({ port, address: '127.0.0.1', family: 'IPv4' });
+      server.emit('listening');
+      return host => fakeRequest(server, { headers: { host }, url: server.viewPath }).status;
+    };
+    const on80 = at(80), on8080 = at(8080);
+    assert.deepStrictEqual(['127.0.0.1', 'localhost', '127.0.0.1:80', 'localhost:80', 'evil.example', '127.0.0.1:8080'].map(on80), [200, 200, 200, 200, 403, 403]);
+    assert.deepStrictEqual(['127.0.0.1', 'localhost', '127.0.0.1:8080', 'localhost:8080', '127.0.0.1:80'].map(on8080), [403, 403, 200, 200, 403]);
+  } finally { t.done(); }
+});
+
+test('dinlemeyen ya da kapanmış sunucuya gelen istek yanıltıcı bir hata sayfası almaz', async () => {
+  const t = setup();
+  try {
+    t.addRun('kosu');
+    const never = view.createServer(t.results);
+    assert.strictEqual(fakeRequest(never, { headers: { host: '127.0.0.1:1' }, url: never.viewPath }).status, 'destroyed');
+    // Kapanırken süren istek (açık kalmış bağlantı) olağan biçimde yanıtlanır.
+    const server = view.createServer(t.results), port = await view.listen(server, 0);
+    await new Promise(r => server.close(r));
+    const res = fakeRequest(server, { headers: { host: `127.0.0.1:${port}` }, url: server.viewPath });
+    assert.strictEqual(res.status, 200);
+    assert.ok(res.body.includes('gpt-fake-model'));
+  } finally { t.done(); }
+});
+
+test('bağlantı süreleri: yanıtı okumayan ve başlığı yarım bırakan istemcinin bağlantısı kapatılır', async () => {
+  const t = setup();
+  try {
+    // Büyük bir sayfa (yaklaşık 4 MB): okumayan istemcide yanıt soket arabelleklerine sığmaz.
+    const long = 'x'.repeat(view.TEXT_MAX);
+    t.addRun('buyuk', { ...SUMMARY, tasks: Array.from({ length: view.ROWS_MAX }, (_, i) => ({ id: long, kind: long, run: i, pass: true, ...Object.fromEntries(view.FLAGS.map(k => [k, true])) })) });
+    // Yanıtı okumayan istemci: bağlantının mutlak ömrü dolunca kapatılır.
+    await withServer(t, async (get, port, server) => {
+      const slow = await rawRequest(port, `GET ${server.viewPath}run/buyuk HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`, { read: false, ms: 1500 });
+      const open = await connections(server);
+      slow.socket.destroy();
+      assert.strictEqual(open, 0, 'okumayan istemcinin bağlantısı açık kaldı');
+    }, { connectionTimeout: 300 });
+    // Başlığı yarım bırakan istemci: headersTimeout dolunca, tarama aralığı beklenmeden kapatılır (bağlantı ömrü burada uzun).
+    await withServer(t, async (get, port, server) => {
+      assert.ok(server.connectionsCheckingInterval <= 1000);
+      const half = await rawRequest(port, 'GET / HTTP/1.1\r\n', { ms: 1500 });
+      const open = await connections(server);
+      half.socket.destroy();
+      assert.strictEqual(open, 0, 'yarım başlıklı bağlantı açık kaldı');
+    }, { headersTimeout: 300, requestTimeout: 300, checkInterval: 100 });
+    assert.strictEqual(view.createServer(t.results).connectionsCheckingInterval, 1000);
+    assert.strictEqual(view.CONNECTION_TIMEOUT, 30000);
   } finally { t.done(); }
 });

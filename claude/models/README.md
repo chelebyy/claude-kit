@@ -376,27 +376,35 @@ Claude adayı (`--model claude-…`) bu arka uçta Codex adayıyla aynı düzend
 node claude/models/eval/view.cjs --results <sonuç kökü> [--port <n>]
 ```
 
-Başlayınca adresi yazar (`http://127.0.0.1:<port>/`; `--port` verilmezse boş bir port seçilir). İki sayfa vardır: koşu listesi (model, efor, katman, gün, geçen ve ölçülmeyen deneme sayısı) ve tek bir koşunun deneme tablosu (görev, tekrar, tür, sonuç, süre, çıktı token sayısı, maliyet, işaretler).
+Başlayınca adresi yazar: `http://127.0.0.1:<port>/<anahtar>/` (`--port` verilmezse boş bir port seçilir). Anahtar her başlatmada değişen rastgele bir değerdir ve adresin parçasıdır; ekranı o adresle aç.
+
+İki sayfa vardır ve özetten yalnızca şu alanlar gösterilir:
+
+- Koşu listesi: klasör adı, model, efor, katman, gün, geçen ve toplam deneme sayısı, ölçülmeyen deneme sayısı.
+- Tek bir koşu: yukarıdakilere ek olarak erişim programı, tekrar sayısı, görev seti bölümü, arka uç, çalıştırıcı commit'inin ilk 12 karakteri; deneme tablosunda görev, tekrar, tür, sonuç, süre, çıktı token sayısı, maliyet ve işaretler (`run.cjs`'in yazdığı sabit bir işaret listesinden).
 
 Ne yapmaz:
 
 - Hiçbir şey yazmaz, hiçbir şey çalıştırmaz, koşu başlatmaz. Arayüzden koşu başlatmak ayrı incelenecek sonraki bir iştir.
 - Koşu klasörlerindeki `summary.json` dışında hiçbir dosyayı okumaz: model cevapları, yamalar, kör paket ve anahtarlar, not dosyaları, görev dosyaları sunulmaz.
-- Görev yazarının özel kökünün (`~/model-eval-private`) altındaki bir sonuç kökünü kabul etmez. Özel bir setin sonuçları başka bir yerde duruyorsa bu ekran onu ayırt edemez: özetteki görev adları gösterilir. Öyle bir kökü bu ekrana verme.
+- Görev yazarının özel kökünün (`~/model-eval-private`) altındaki ya da onu içeren bir sonuç kökünü kabul etmez (ev klasörü hem ortam değişkeninden hem hesap kaydından okunur). Özel bir setin sonuçları başka bir yerde duruyorsa bu ekran onu ayırt edemez: özetteki görev adları gösterilir. Öyle bir kökü bu ekrana verme.
 
 Güvenlik kuralları (sonuç klasörlerinin içeriği güvenilmeyen girdidir; aday modelin metnini taşır):
 
-- Yalnızca `127.0.0.1` dinlenir; başka adres seçeneği yoktur. `Host` başlığı `127.0.0.1:<port>` ya da `localhost:<port>` değilse istek reddedilir (başka bir alan adını bu adrese çeviren bir sayfa sonuçları okuyamaz). Yalnızca `GET` kabul edilir.
-- İstek yolu çözümlenmez: yalnızca `/` ve `/run/<ad>` kabul edilir; ad harf, rakam, `.`, `_`, `-` içerebilir.
-- Özetten yalnızca yukarıda sayılan alanlar gösterilir. Her değer türüne göre denetlenir, 200 karakterde kısaltılır ve kaçışlanır; hata metinleri, değişen dosya adları ve hesap izi gibi alanlar gösterilmez.
+- Yalnızca `127.0.0.1` dinlenir; başka adres seçeneği yoktur. `Host` başlığı tek olmalı ve `127.0.0.1:<port>` ya da `localhost:<port>` olmalıdır (başka bir alan adını bu adrese çeviren bir sayfa sonuçları okuyamaz). Yalnızca `GET` kabul edilir.
+- Adresteki anahtar olmadan hiçbir sayfa sunulmaz ve hiçbir dosyaya dokunulmaz: adresi bilmeyen yerel bir süreç ya da tarayıcıda açık başka bir sayfa sonuçları okuyamaz, sunucuya dosya okutamaz.
+- İstek yolu çözümlenmez: yalnızca `/<anahtar>/` ve `/<anahtar>/run/<ad>` kabul edilir; ad harf, rakam, `.`, `_`, `-` içerebilir.
+- Gösterilen her değer türüne göre denetlenir, 200 karakterde kısaltılır ve kaçışlanır. Yukarıda sayılmayan alanlar (hata metinleri, değişen dosya adları, hesap izi gibi) gösterilmez. Sayılan bir alanın değeri olduğu gibi gösterilir: özet o alana bir yol ya da başka bir metin yazdıysa o da görünür.
 - Sayfalarda betik yoktur ve `Content-Security-Policy` hiçbir kaynağa izin vermez (yalnızca dosyadaki sabit stil, özetiyle).
-- Bağlantılar izlenmez: koşu klasörü gerçek bir klasör, `summary.json` tek adlı düz bir dosya olmalıdır. Bir özet 16 MiB'ı, bir istekte okunan toplam veri 64 MiB'ı geçemez; liste en çok 500 koşu, tablo en çok 5000 deneme gösterir.
-- Yanıtlar ve hata metinleri yerel yol taşımaz.
+- Bağlantılar izlenmez: koşu klasörü gerçek bir klasör, `summary.json` tek adlı düz bir dosya olmalıdır; açılan dosyanın denetlenen dosya olduğuna yeniden bakılır. Bir özet 16 MiB'ı, bir istekte okunan toplam veri 64 MiB'ı geçemez; liste en çok 500 koşu, tablo en çok 5000 deneme gösterir.
+- Her bağlantı en çok 30 saniye açık kalır; başlığını 10 saniyede tamamlamayan istek kapatılır. Yavaş gönderen ya da yanıtı okumayan bir istemci bağlantı yuvalarını (32) süresiz tutamaz.
+- Görüntüleyicinin kendi yanıtları ve hata metinleri yerel yol taşımaz.
 
 Sınırlar:
 
-- Kimlik doğrulama yoktur: aynı makinedeki her yerel süreç ve her yerel kullanıcı ekranı okuyabilir. Paylaşılan bir makinede çalıştırma.
-- Denetim dosya düzeyindedir. Sonuç kökünün kendisini ya da üst klasörlerini başkası yazabiliyorsa klasör düzeyindeki değiştirmelere karşı koruma yoktur; sonuç kökünü yalnızca kendi hesabının yazabildiği bir yerde tut.
+- Anahtar bir paroladır ve adrestedir: başlangıç satırını (terminal, günlük) ya da tarayıcı geçmişini görebilen biri ekranı okuyabilir. Adresi paylaşma; görev yazarı oturumu (aşağıda "Görev yazarı") sürerken görüntüleyiciyi yine de kapalı tut.
+- Sonuç ağacının tamamı (kök, üst klasörleri ve koşu klasörleri) yalnızca kendi hesabının yazabildiği bir yerde olmalıdır. Başkası yazabiliyorsa klasör düzeyindeki değiştirmelere karşı koruma yoktur. Windows'ta bağlantı izlemeyen ve beklemeyen açış yoktur: orada bir koşu klasörünü yazabilen biri, denetim ile açış arasında `summary.json`'u değiştirerek açışı başka bir hedefe (ör. ağ yolu ya da adlandırılmış boru) yöneltebilir; içerik yine gösterilmez ama açış yapılmış olur.
+- 80 dışındaki portlarda `Host` başlığı portu taşımalıdır (tarayıcılar taşır).
 - Okuma eşzamanlıdır: çok büyük özetler sayfayı yavaşlatır, ama yukarıdaki sınırların ötesine geçemez.
 
 ## Bilinen sınırlar
