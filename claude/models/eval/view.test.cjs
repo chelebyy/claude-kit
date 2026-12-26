@@ -65,6 +65,12 @@ const rawRequest = (port, text, { read = true } = {}) => new Promise(resolve => 
   socket.on('connect', () => { socket.write(text); if (!read) finish(); });
 });
 const connections = server => new Promise(resolve => server.getConnections((e, n) => resolve(n)));
+// Sunucunun sıradaki bağlantıyı kabul etmesini bekler. İstemcinin "connect" olayı sunucunun kabulünden önce gelebilir;
+// o anda bağlantı sayısı sıfır görünür ve "kapandı" sanılırdı. Bağlanmadan önce çağrılır; kabul gelmezse reddeder.
+const accepted = server => new Promise((resolve, reject) => {
+  const guard = setTimeout(() => reject(new Error('sunucu bağlantıyı kabul etmedi')), 10000);
+  server.once('connection', () => { clearTimeout(guard); resolve(); });
+});
 // Sunucudaki açık bağlantı sayısı sıfıra inene kadar bekler; inmezse (üst sınır) son sayıyı döndürür.
 async function untilNoConnections(server, limitMs = 15000) {
   const started = Date.now();
@@ -473,7 +479,9 @@ test('bağlantı süreleri: yanıtı okumayan ve başlığı yarım bırakan ist
     t.addRun('buyuk', { ...SUMMARY, tasks: Array.from({ length: view.ROWS_MAX }, (_, i) => ({ id: long, kind: long, run: i, pass: true, ...Object.fromEntries(view.FLAGS.map(k => [k, true])) })) });
     // Yanıtı okumayan istemci: bağlantının mutlak ömrü dolunca kapatılır.
     await withServer(t, async (get, port, server) => {
+      const seen = accepted(server);
       const slow = await rawRequest(port, `GET ${server.viewPath}run/buyuk HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`, { read: false });
+      await seen;
       const open = await untilNoConnections(server);
       slow.socket.destroy();
       assert.strictEqual(open, 0, 'okumayan istemcinin bağlantısı açık kaldı');
@@ -481,7 +489,9 @@ test('bağlantı süreleri: yanıtı okumayan ve başlığı yarım bırakan ist
     // Başlığı yarım bırakan istemci: headersTimeout dolunca, tarama aralığı beklenmeden kapatılır (bağlantı ömrü burada uzun).
     await withServer(t, async (get, port, server) => {
       assert.ok(server.connectionsCheckingInterval <= 1000);
+      const seen = accepted(server);
       const half = await rawRequest(port, 'GET / HTTP/1.1\r\n', { read: false });
+      await seen;
       const started = Date.now();
       const open = await untilNoConnections(server);
       half.socket.destroy();
