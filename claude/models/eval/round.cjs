@@ -350,9 +350,15 @@ function reuseProblemFull(stored, plan) {
   if (oversized(stored.environment, ENV_UNITS_MAX, ENV_DEPTH_MAX)) return 'kayıtlı sonuçtaki ortam bilgisi (environment) beklenenden büyük ya da derin; karşılaştırılmadı';
   const diff = run.environmentDiff(stored.environment, plan.environment).filter(k => !REUSE_MAY_DIFFER.has(k));
   if (diff.length) return `ortam farklı: ${list(diff)}`;
+  // Kayıtlı satırlar anahtara çevrilmeden önce denetlenir: kimlik bir dizge, tekrar numarası yok (eski kayıt: 1. deneme)
+  // ya da 1..repeats arasında bir tam sayı olmalıdır (0 ya da null "1. deneme" yerine geçmesin). Planlanan en uzun
+  // anahtardan uzun bir kimlik planda olamaz: anahtarı kurulmadan ve hiçbir kümeye girmeden reddedilir, böylece iş
+  // kimliğin uzunluğuna bağlı olmaz (plan güvenilir girdidir: run.cjs --plan çıktısı).
+  const idMax = plan.attempts.reduce((n, k) => Math.max(n, String(k).length), 0);
   const keys = [];
   for (const r of stored.tasks) {
-    if (typeof r.id !== 'string' || !(r.run === undefined || r.run === null || Number.isSafeInteger(r.run))) return 'summary.json beklenen biçimde değil (deneme kimliği ya da tekrar numarası)';
+    if (typeof r.id !== 'string' || !(r.run === undefined || (Number.isSafeInteger(r.run) && r.run >= 1 && r.run <= plan.repeats))) return 'summary.json beklenen biçimde değil (deneme kimliği ya da tekrar numarası)';
+    if (r.id.length > idMax) return `planda olmayan deneme: ${clip(r.id, 60)}`;
     keys.push(attemptKey(r));
   }
   const seenKeys = new Set(), dup = new Set();
@@ -369,8 +375,11 @@ function reuseProblemFull(stored, plan) {
     const o = tv[id];
     if (!o || !same(o.version, v.version) || !same(o.split, v.split)) return `${id}: görev sürümü ya da bölümü farklı`;
   }
-  // Buraya gelen özet tam olarak planlanan denemeleri taşır; "total" varsa bunu söylemelidir.
-  if (stored.total !== undefined && stored.total !== want.size) return `toplam deneme sayısı (total) özetin denemeleriyle uyuşmuyor (kayıtlı ${shown(stored.total)}, beklenen ${want.size})`;
+  // Buraya gelen özet tam olarak planlanan denemeleri taşır. "total" varsa bir tam sayı olmalı ve bu sayıdan küçük
+  // olamaz. Büyük olabilir: run.cjs toplamı, özeti yazan koşunun planıyla birlikte sayar (summaryTotal), bu yüzden
+  // yarım kalmış daha geniş bir koşunun klasörü, tek görevi tam ölçülmüşken daha büyük bir toplam taşır. Günlüğe ve
+  // rapora giren sayılar bu alandan değil, denetlenen denemelerden gelir (checkReuse).
+  if (stored.total !== undefined && !(Number.isSafeInteger(stored.total) && stored.total >= want.size)) return `toplam deneme sayısı (total) özetin denemeleriyle uyuşmuyor (kayıtlı ${shown(stored.total)}, en az ${want.size} olmalı)`;
   return null;
 }
 

@@ -722,6 +722,21 @@ test('reuseProblem: kayıtlı değerler dizgeye çevrilmeden ve sıralanmadan, s
   assert.match(round.reuseProblem(stored({ tasks: [{ id: ['t1'], run: 1, pass: true }] }), plan), /beklenen biçimde değil \(deneme kimliği/);
   assert.match(round.reuseProblem(stored({ tasks: [{ id: 't1', run: '1', pass: true }] }), plan), /beklenen biçimde değil \(deneme kimliği/);
   assert.strictEqual(round.reuseProblem(stored({ tasks: [{ id: 't1', pass: true }] }), plan), null);
+  // Tekrar numarası 1..repeats arasında olmalıdır: 0, null, eksi ya da fazla bir numara planlanan denemenin yerine geçemez.
+  for (const bad of [0, null, -1, 2, 1.5, Number.MAX_SAFE_INTEGER]) {
+    assert.match(round.reuseProblem(stored({ tasks: [{ id: 't1', run: bad, pass: true }] }), plan), /beklenen biçimde değil \(deneme kimliği/, String(bad));
+  }
+  const two = { ...plan, repeats: 2, attempts: ['t1#1', 't1#2'] };
+  assert.strictEqual(round.reuseProblem(stored({ repeats: 2, tasks: [{ id: 't1', pass: true }, { id: 't1', run: 2, pass: false }] }), two), null);
+  assert.match(round.reuseProblem(stored({ repeats: 2, tasks: [{ id: 't1', run: 0, pass: true }, { id: 't1', run: 2, pass: false }] }), two), /beklenen biçimde değil/);
+  // Planlanan en uzun anahtardan ("t1#1", 4 karakter) uzun bir kimlik, anahtarı kurulmadan ve hiçbir kümeye girmeden
+  // reddedilir. Bunu gösteren iki şey: neden metni anahtarı ("#1" ekini) taşımaz, ve ret, anahtarların hepsi kurulduktan
+  // sonra yapılan yineleme denetiminden önce gelir.
+  const huge = 'y'.repeat(8 * 1024 * 1024);
+  assert.strictEqual(round.reuseProblem(stored({ tasks: [{ id: 't1', run: 1, pass: true }, { id: huge, run: 1, pass: true }] }), plan), `planda olmayan deneme: ${'y'.repeat(60)}…`);
+  assert.strictEqual(round.reuseProblem(stored({ tasks: [{ id: 't1', run: 1, pass: true }, { id: 't1', run: 1, pass: true }, { id: 't1-uzun', run: 1, pass: true }] }), plan), 'planda olmayan deneme: t1-uzun');
+  assert.match(round.reuseProblem(stored({ tasks: [{ id: 't1', run: 1, pass: true }, { id: 't1-uzun', run: 1, pass: true }] }), plan), /^planda olmayan deneme: t1-uzun$/);
+  assert.match(round.reuseProblem(stored({ tasks: [{ id: 't1', run: 1, pass: true }, { id: 't2', run: 1, pass: true }] }), plan), /^planda olmayan deneme: t2#1$/);
 });
 
 test('yeniden kullanım: özetteki "total" denetlenmeden günlüğe ve rapora girmez', () => {
@@ -730,7 +745,9 @@ test('yeniden kullanım: özetteki "total" denetlenmeden günlüğe ve rapora gi
   const stored = more => ({ model: 'm', effort: 'high', repeats: 2, environment: env, taskVersions: {}, tasks: [{ id: 't1', run: 1, pass: true }, { id: 't1', run: 2, pass: false }], ...more });
   assert.strictEqual(round.reuseProblem(stored({}), plan), null);
   assert.strictEqual(round.reuseProblem(stored({ total: 2 }), plan), null);
-  for (const total of [3, 0, '2', 2.5, null, [2], 'x'.repeat(1024 * 1024)]) {
+  // Daha büyük bir tam sayı kabul edilir: yarım kalmış daha geniş bir koşunun özeti, kendi planını da sayar.
+  assert.strictEqual(round.reuseProblem(stored({ total: 3 }), plan), null);
+  for (const total of [1, 0, -1, '2', 2.5, null, [2], Number.MAX_SAFE_INTEGER + 1, 'x'.repeat(1024 * 1024)]) {
     const r = round.reuseProblem(stored({ total }), plan);
     assert.match(r, /^toplam deneme sayısı \(total\) özetin denemeleriyle uyuşmuyor/, JSON.stringify(total).slice(0, 20));
     assert.ok(r.length <= round.PROBLEM_MAX + 1);
@@ -767,5 +784,15 @@ test('yeniden kullanım: özetteki "total" denetlenmeden günlüğe ve rapora gi
     assert.strictEqual(ok.code, 0);
     const reuse = eventsOf('total-ok').find(e => e.event === 'reuse');
     assert.deepStrictEqual([reuse.passed, reuse.failed, reuse.notMeasured, reuse.total], [2, 0, 0, 2]);
+    // Daha geniş, yarım kalmış bir koşunun özeti (toplamı planlanandan büyük): kabul edilir; günlüğe ve rapora giren
+    // toplam özetin alanı (7) değil, denetlenen deneme sayısıdır (2).
+    const wider = path.join(t.base, 'wider');
+    fs.mkdirSync(wider);
+    fs.writeFileSync(path.join(wider, 'summary.json'), JSON.stringify({ ...s, total: 7 }));
+    next('total-wider', wider);
+    const w = go(t, {});
+    assert.strictEqual(w.code, 0);
+    assert.deepStrictEqual([w.report.runs[0].status, w.report.runs[0].total], ['reused', 2]);
+    assert.strictEqual(eventsOf('total-wider').find(e => e.event === 'reuse').total, 2);
   } finally { delete round.testHooks.today; t.done(); }
 });
