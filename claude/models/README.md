@@ -368,6 +368,45 @@ Claude adayı (`--model claude-…`) bu arka uçta Codex adayıyla aynı düzend
 - Her sandbox birkaç saniyede açılır ve her kontrol süreci ayrı bir yükleme ister: bir deneme Windows'takinden birkaç on saniye uzun sürer.
 - `stats.cjs` iki sonuç klasörünün kaydedilmiş ortamını (`summary.json` `environment`) karşılaştırmaz; ortamdan yalnızca Codex modellerinin OpenShell'de ölçüldüğünü (`environment.backend`) denetler. Aday ve mevcut model için ya iki `…-openshell` klasörü ya da iki Windows klasörü verilir. İki `…-openshell` klasöründe şu alanlar aynı olmalıdır (yukarıdaki referans kuralı): `runner.digest` (çalıştırıcının kodu: yalıtım bayrakları, politikalar ve kontrollerin uygulanışı), `taskSet`, `isolation`, `backend` ve `openshell` altındaki her şey (CLI ve sürücü sürümü, `host`, `distro`, imaj ve kimliği, imajdaki araçlar, politika ve yazma katmanı özetleri, sağlayıcı profili), hesap izi (`openshell.account`) hariç. Biri farklıysa sonuçlar karşılaştırılmaz: mevcut model aday ile aynı ortamda yeniden ölçülür. Farklı olabilecekler yalnızca `runner.commit` (kod özeti aynıyken, ör. araya sonuç commit'i girdiyse) ve hesap izidir (başka bir değerlendirme girişi); bunların farkı sonuç yazısına kaydedilir. Farkları çalıştırıcının deposunun kökünden şu komut listeler: `node -e "const {environmentDiff}=require('./claude/models/eval/run.cjs');const r=f=>JSON.parse(require('fs').readFileSync(f,'utf8')).environment;console.log(environmentDiff(r(process.argv[1]),r(process.argv[2])))" <aday>/summary.json <mevcut>/summary.json`. `host` yalnızca ana makinenin türünü (`wsl` ya da `linux`) kaydeder, hangi makine olduğunu değil: iki Linux makinesinde ölçülen sonuçlar bu alanda aynı görünür; aynı makinede ölçüldüğünü de kişi denetler (imaj kimliği genelde makineye göre değişir ama bunun kanıtı değildir).
 
+## Sonuç görüntüleyici
+
+`eval/view.cjs` bir sonuç kökündeki koşuları tarayıcıda gösteren salt okunur bir ekrandır. Yeni bağımlılık yoktur; çalıştırıcıya (`run.cjs`, `stats.cjs`) dokunmaz.
+
+```
+node claude/models/eval/view.cjs --results <sonuç kökü> [--port <n>]
+```
+
+Başlayınca adresi yazar: `http://127.0.0.1:<port>/<anahtar>/` (`--port` verilmezse boş bir port seçilir). Anahtar her başlatmada değişen rastgele bir değerdir ve adresin parçasıdır; ekranı o adresle aç.
+
+İki sayfa vardır ve özetten yalnızca şu alanlar gösterilir:
+
+- Koşu listesi: klasör adı, model, efor, katman, gün, geçen ve toplam deneme sayısı, ölçülmeyen deneme sayısı.
+- Tek bir koşu: yukarıdakilere ek olarak erişim programı, tekrar sayısı, görev seti bölümü, arka uç, çalıştırıcı commit'inin ilk 12 karakteri; deneme tablosunda görev, tekrar, tür, sonuç, süre, çıktı token sayısı, maliyet ve işaretler (`run.cjs`'in yazdığı sabit bir işaret listesinden).
+
+Ne yapmaz:
+
+- Hiçbir şey yazmaz, hiçbir şey çalıştırmaz, koşu başlatmaz. Arayüzden koşu başlatmak ayrı incelenecek sonraki bir iştir.
+- Koşu klasörlerindeki `summary.json` dışında hiçbir dosyayı okumaz: model cevapları, yamalar, kör paket ve anahtarlar, not dosyaları, görev dosyaları sunulmaz.
+- Görev yazarının özel kökünün (`~/model-eval-private`) altındaki ya da onu içeren bir sonuç kökünü kabul etmez (ev klasörü hem ortam değişkeninden hem hesap kaydından okunur). Özel bir setin sonuçları başka bir yerde duruyorsa bu ekran onu ayırt edemez: özetteki görev adları gösterilir. Öyle bir kökü bu ekrana verme.
+
+Güvenlik kuralları (sonuç klasörlerinin içeriği güvenilmeyen girdidir; aday modelin metnini taşır):
+
+- Yalnızca `127.0.0.1` dinlenir; başka adres seçeneği yoktur. `Host` başlığı tek olmalı ve `127.0.0.1:<port>` ya da `localhost:<port>` olmalıdır (başka bir alan adını bu adrese çeviren bir sayfa sonuçları okuyamaz). Yalnızca `GET` kabul edilir.
+- Adresteki anahtar olmadan hiçbir sayfa sunulmaz ve hiçbir dosyaya dokunulmaz: adresi bilmeyen yerel bir süreç ya da tarayıcıda açık başka bir sayfa sonuçları okuyamaz, sunucuya dosya okutamaz.
+- İstek yolu çözümlenmez: yalnızca `/<anahtar>/` ve `/<anahtar>/run/<ad>` kabul edilir; ad harf, rakam, `.`, `_`, `-` içerebilir.
+- Gösterilen her değer türüne göre denetlenir, 200 karakterde kısaltılır ve kaçışlanır. Yukarıda sayılmayan alanlar (hata metinleri, değişen dosya adları, hesap izi gibi) gösterilmez. Sayılan bir alanın değeri olduğu gibi gösterilir: özet o alana bir yol ya da başka bir metin yazdıysa o da görünür.
+- Sayfalarda betik yoktur ve `Content-Security-Policy` hiçbir kaynağa izin vermez (yalnızca dosyadaki sabit stil, özetiyle).
+- Bağlantılar izlenmez: koşu klasörü gerçek bir klasör, `summary.json` tek adlı düz bir dosya olmalıdır; açılan dosyanın denetlenen dosya olduğuna yeniden bakılır. Bir özet 16 MiB'ı, bir istekte okunan toplam veri 64 MiB'ı geçemez; liste en çok 500 koşu, tablo en çok 5000 deneme gösterir.
+- Her bağlantı en çok 30 saniye açık kalır; başlığını 10 saniyede tamamlamayan istek kapatılır. Yavaş gönderen ya da yanıtı okumayan bir istemci bağlantı yuvalarını (32) süresiz tutamaz.
+- Görüntüleyicinin kendi yanıtları ve hata metinleri yerel yol taşımaz.
+
+Sınırlar:
+
+- Anahtar bir paroladır ve adrestedir: başlangıç satırını (terminal, günlük) ya da tarayıcı geçmişini görebilen biri ekranı okuyabilir. Adresi paylaşma; görev yazarı oturumu (yukarıda "Görev yazarı") sürerken görüntüleyiciyi yine de kapalı tut.
+- Sonuç ağacının tamamı (kök, üst klasörleri ve koşu klasörleri) yalnızca kendi hesabının yazabildiği bir yerde olmalıdır. Başkası yazabiliyorsa klasör düzeyindeki değiştirmelere karşı koruma yoktur. Windows'ta bağlantı izlemeyen ve beklemeyen açış yoktur: orada bir koşu klasörünü yazabilen biri, denetim ile açış arasında `summary.json`'u değiştirerek açışı başka bir hedefe (ör. ağ yolu ya da adlandırılmış boru) yöneltebilir; içerik yine gösterilmez ama açış yapılmış olur.
+- 80 dışındaki portlarda `Host` başlığı portu taşımalıdır (tarayıcılar taşır).
+- Okuma eşzamanlıdır: çok büyük özetler sayfayı yavaşlatır, ama yukarıdaki sınırların ötesine geçemez.
+
 ## Bilinen sınırlar
 
 - Yakalama sınırları: adayın ve kontrol süreçlerinin çıktısı çalıştırıcının belleğine sınırlı alınır; sınır stdout ile stderr'in toplamınadır (ölçüldü: 32 MB sınırda 20 MB stdout ve 12 MB stderr). Sınır aşılınca süreç durdurulur ve çalıştırma hatayla bitmiş sayılır, süreç 0 ile çıkmış olsa da. Claude adayı 32 MB (geçerli sonuç en çok 8 MB karakterdir), Codex adayı 64 MB, kontrol süreci 64 MB (sonuç çerçevesi en çok 16 MB karakterdir), OpenShell'de adayın klasörünün ve kontrol sürecinin sonuç klasörünün (`__hidden__`) dökümü 96 MB (girdi sınırı içindeki, yani en çok 20 000 girdili her ağaç en uzun yollarla da sığar: bu sınır yalnızca bellek sınırıdır; aşılırsa "çok büyük", başarısızlık). Kontrol sürecinin sonuç klasörü de sınırlı dökülür: görevin oraya yüklenen kendi gizli dosyaları (görevin `hidden/` klasöründen gelenler) sayılmaz, onların üstüne en çok 20 000 girdi ve 256 MB (yakalama sınırı da girdi sayısıyla genişler, 256 MB'ı geçmez); boyut sınırı aşılırsa klasör özetlenmeden reddedilir. Adayın `__hidden__/` altına bıraktıkları (`hidden/` klasörü olmayan görevde kontrol ağacına girer) görevin sayılmaz: sınıra sayılır, payı genişletmez. Kontrol sırasında çalışan aday kodu klasörü doldurursa sonuç dosyası alınmaz ("sonuç yok" başarısızlığı). Dökümde aynı ada çözülen iki kayıt (geçersiz UTF-8 baytlı adlar çözülünce aynı dizeye düşer) hatadır: adayın klasöründe "klasör okunamadı" başarısızlığı, sonuç klasöründe "sonuç yok"; girdi sınırı böyle adlarla aşılamaz. Sonuç: adayda sınırı aşan stdout "son mesaj yok" kuralına girer; geçerli bir cevaptan sonra stderr'i taşıran aday başarısız olur; kontrolde sınırı aşan çıktı başarısızlıktır (zaman aşımı sayılmaz, yinelenmez). Yakalanan metin sınırı en çok bir boru parçası kadar aşabilir (ölçüldü: 64 KiB). Kontrol çıktısındaki sonuç çerçevesi ve Codex'in `--json` olay akışı satırlara bölünmeden, satır satır taranır. Olay akışında 1 MB'tan uzun bir satır ayrıştırılmaz: çalıştırıcının okuduğu olaylar (kullanım sayıları, sınıflandırıcı engeli) kısadır; böyle bir satırdaki kullanım bilgisi ya da engel okunmaz. Sınırlar: Codex'in `--json` olay akışının bilinen bir üst sınırı yoktur (hiçbir sonuç klasörü onu saklamaz), bu yüzden sınır geniş tutulur; çok uzun ve dürüst bir çalıştırma 64 MB'ı aşarsa "son mesaj yok" sayılır, kötü niyetli bir aday da çalıştırıcıya çalıştırma başına en çok 64 MB okutabilir (risk azalır, kapanmaz). OpenShell'de durdurulan süreç `openshell` istemcisidir; sandbox'taki süreç sürebilir, zaman aşımındaki gibi: sonraki döküm ve aktarma sırasında değişen dosya bütünlük arızasıdır. Çalıştırıcının kendi adımları (yükleme, denemeler, ortam kimliği) 256 MB'lık genel sınırda kalır.
