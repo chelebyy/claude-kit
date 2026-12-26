@@ -365,7 +365,7 @@ test('yarım kalan koşu (başı yazılmış, sonu yazılmamış) sağlayıcıs�
     round.testHooks.today = '2026-01-05';
     // Tur süreci koşunun ortasında öldü: günlükte run-start var, run-end yok.
     fs.writeFileSync(logPath(t), [{ event: 'round-start', round: 'test-round', manifest: digestOf(t.manifest), date: '2026-01-05', runs: 1 },
-      { event: 'run-start', index: 0, model: CLAUDE.model, effort: 'low', provider: 'claude', dir: '2026-01-05-claude-haiku-5-5-low' }].map(e => JSON.stringify(e) + '\n').join(''));
+      { event: 'run-start', index: 0, model: CLAUDE.model, effort: 'low', provider: 'claude', dir: '2026-01-05-claude-haiku-5-5-low' }].map(e => JSON.stringify(e) + '\n').join(''), { mode: 0o600 });
     const wait = go(t, { FAKE_MODE_CLAUDE: 'claude-fix' });
     assert.strictEqual(wait.code, round.STOPPED_EXIT);
     assert.deepStrictEqual(wait.report.runs.map(r => r.status), ['waiting']);
@@ -620,7 +620,7 @@ test('tur günlüğü boyut sınırını aşacak kaydı yazmaz', () => {
     round.testHooks.today = '2026-01-05';
     // Sınırın hemen altında, geçerli tek satırlık bir günlük: sıradaki kayıt sığmaz.
     const pad = round.LOG_MAX - 40;
-    fs.writeFileSync(logPath(t), JSON.stringify({ event: 'not', pad: 'a'.repeat(pad - 26) }) + '\n');
+    fs.writeFileSync(logPath(t), JSON.stringify({ event: 'not', pad: 'a'.repeat(pad - 26) }) + '\n', { mode: 0o600 });
     const size = fs.statSync(logPath(t)).size;
     assert.ok(size <= round.LOG_MAX && size > round.LOG_MAX - 100, String(size));
     assert.throws(() => go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }), /dolu/);
@@ -645,4 +645,127 @@ test('reuseProblem: büyük ve bozuk bir özet kısa bir nedenle ve doğrusal s�
   const started = Date.now();
   assert.match(round.reuseProblem(stored({ tasks: many }), plan), /^(planda olmayan|ölçülmemiş ya da eksik) deneme/);
   assert.ok(Date.now() - started < 10000, `çok yavaş: ${Date.now() - started} ms`);
+});
+
+test('tur günlüğü 0600 ile oluşturulur; grubun ya da ötekilerin yazabildiği ya da başka hesaba ait günlük reddedilir', ctx => {
+  if (process.platform === 'win32') { ctx.skip('izin bitleri Windows ACL\'ini göstermez; denetim POSIX içindir'); return; }
+  const t = setup([CLAUDE]);
+  const mask = process.umask(0o002);   // grubun yazmasına izin veren süreç maskesi
+  try {
+    round.testHooks.today = '2026-01-05';
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }).code, 0);
+    assert.strictEqual(fs.statSync(logPath(t)).mode & 0o777, round.LOG_MODE);
+    assert.strictEqual(round.LOG_MODE, 0o600);
+    const n = calls(t).length, before = fs.readFileSync(logPath(t), 'utf8');
+    const refused = (re, ...args) => assert.throws(() => go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }, ...args), e => re.test(e.message) && !e.message.includes(t.base));
+    for (const mode of [0o620, 0o602, 0o666, 0o664]) {
+      fs.chmodSync(logPath(t), mode);
+      refused(/yazabildiği izinlerle/);
+      refused(/yazabildiği izinlerle/, '--dry-run');
+      refused(/yazabildiği izinlerle/, '--resume-provider', 'claude');
+    }
+    // Başkalarının yalnızca okuyabildiği günlük kabul edilir.
+    for (const mode of [0o644, 0o640, 0o600]) {
+      fs.chmodSync(logPath(t), mode);
+      assert.strictEqual(go(t, {}, '--dry-run').code, 0, mode.toString(8));
+    }
+    // Başka bir hesaba ait günlük (hesap numarası test için değiştirilir; dosyanın sahibi değiştirilemez).
+    round.testHooks.euid = process.geteuid() + 1;
+    refused(/başka bir hesaba ait/);
+    refused(/başka bir hesaba ait/, '--dry-run');
+    delete round.testHooks.euid;
+    assert.strictEqual(fs.readFileSync(logPath(t), 'utf8'), before, 'reddedilen günlüğe yazılmamalı');
+    assert.strictEqual(calls(t).length, n, 'reddedilen günlükle hiçbir koşu başlamamalı');
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }).code, 0);
+  } finally { process.umask(mask); delete round.testHooks.euid; delete round.testHooks.today; t.done(); }
+});
+
+test('reuseProblem: kayıtlı değerler dizgeye çevrilmeden ve sıralanmadan, sınırlı işle reddedilir', () => {
+  const env = { runner: { commit: 'a'.repeat(40), digest: '1'.repeat(64) }, taskSet: { digest: '2'.repeat(64) } };
+  const plan = { model: 'm', effort: 'high', tier: null, cyberAccessProgram: null, split: null, repeats: 1, environment: env, taskVersions: {}, attempts: ['t1#1'] };
+  const stored = more => ({ model: 'm', effort: 'high', repeats: 1, environment: env, taskVersions: {}, tasks: [{ id: 't1', run: 1, pass: true }], ...more });
+  assert.strictEqual(round.reuseProblem(stored({}), plan), null);
+  // Uyuşmayan alan bir nesneyse içeriği dizgeye çevrilmez (toJSON çağrılmaz); neden yalnızca türünü söyler.
+  let serialized = 0;
+  const probe = { toJSON() { serialized += 1; return 'x'; } };
+  for (const k of ['model', 'effort', 'tier', 'cyberAccessProgram', 'split', 'repeats']) {
+    const r = round.reuseProblem(stored({ [k]: probe }), plan);
+    assert.match(r, k === 'repeats' ? /^tekrar sayısı farklı \(kayıtlı bir nesne/ : new RegExp(`^${k} farklı \\(kayıtlı bir nesne`));
+  }
+  assert.match(round.reuseProblem(stored({ model: ['m'] }), plan), /^model farklı \(kayıtlı bir dizi, istenen "m"\)$/);
+  assert.strictEqual(serialized, 0, 'kayıtlı değer dizgeye çevrildi');
+  // Uyuşmayan dizgenin yalnızca başı gösterilir.
+  assert.strictEqual(round.reuseProblem(stored({ model: 'x'.repeat(5000) }), plan), `model farklı (kayıtlı "${'x'.repeat(80)}"…, istenen "m")`);
+  assert.strictEqual(round.reuseProblem(stored({ tier: 'fast' }), plan), 'tier farklı (kayıtlı "fast", istenen null)');
+  // Çok geniş bir ortam kaydı: karşılaştırılmadan reddedilir ve okunan değer sayısı kayda değil sınıra bağlıdır.
+  const wide = {};
+  for (let i = 0; i < 300000; i++) wide[`k${i}`] = i;
+  let reads = 0;
+  const counted = new Proxy(wide, { get(o, k) { reads += 1; return o[k]; } });
+  assert.match(round.reuseProblem(stored({ environment: { ...env, runner: counted } }), plan), /^kayıtlı sonuçtaki ortam bilgisi \(environment\) beklenenden büyük ya da derin/);
+  assert.ok(reads <= round.ENV_UNITS_MAX, `okunan değer sayısı: ${reads}`);
+  // Dev bir dizge ve çok derin bir yapı da karşılaştırılmadan reddedilir (yığın taşması olmadan).
+  assert.match(round.reuseProblem(stored({ environment: { ...env, runner: { commit: 'a'.repeat(round.ENV_UNITS_MAX + 1) } } }), plan), /beklenenden büyük ya da derin/);
+  const deep = {};
+  for (let i = 0, cur = deep; i < 100000; i++) { cur.x = {}; cur = cur.x; }
+  assert.match(round.reuseProblem(stored({ environment: { ...env, isolation: deep } }), plan), /beklenenden büyük ya da derin/);
+  assert.match(round.reuseProblem(stored({ environment: { ...env, isolation: { args: new Array(round.ENV_UNITS_MAX + 1).fill(0) } } }), plan), /beklenenden büyük ya da derin/);
+  // Sınırın altındaki ve içindeki kayıt olağan biçimde karşılaştırılır.
+  const roomy = { ...env, isolation: { args: Array.from({ length: 200 }, (_, i) => `--arg-${i}`) } };
+  assert.strictEqual(round.reuseProblem(stored({ environment: roomy }), { ...plan, environment: roomy }), null);
+  assert.match(round.reuseProblem(stored({ environment: roomy }), plan), /^ortam farklı: isolation$/);
+  assert.strictEqual(round.oversized({ a: { b: { c: 1 } } }, 100, 3), false);
+  assert.strictEqual(round.oversized({ a: { b: { c: {} } } }, 100, 3), true);
+  assert.strictEqual(round.oversized('x'.repeat(9), 10, 3), false);
+  assert.strictEqual(round.oversized('x'.repeat(10), 10, 3), true);
+  // Deneme kimliği dizge, tekrar numarası tam sayı olmalıdır: dizgeye çevrilince planla eşleşen başka türler kabul edilmez.
+  assert.match(round.reuseProblem(stored({ tasks: [{ id: ['t1'], run: 1, pass: true }] }), plan), /beklenen biçimde değil \(deneme kimliği/);
+  assert.match(round.reuseProblem(stored({ tasks: [{ id: 't1', run: '1', pass: true }] }), plan), /beklenen biçimde değil \(deneme kimliği/);
+  assert.strictEqual(round.reuseProblem(stored({ tasks: [{ id: 't1', pass: true }] }), plan), null);
+});
+
+test('yeniden kullanım: özetteki "total" denetlenmeden günlüğe ve rapora girmez', () => {
+  const env = { runner: { commit: 'a'.repeat(40), digest: '1'.repeat(64) }, taskSet: { digest: '2'.repeat(64) } };
+  const plan = { model: 'm', effort: 'high', tier: null, cyberAccessProgram: null, split: null, repeats: 2, environment: env, taskVersions: {}, attempts: ['t1#1', 't1#2'] };
+  const stored = more => ({ model: 'm', effort: 'high', repeats: 2, environment: env, taskVersions: {}, tasks: [{ id: 't1', run: 1, pass: true }, { id: 't1', run: 2, pass: false }], ...more });
+  assert.strictEqual(round.reuseProblem(stored({}), plan), null);
+  assert.strictEqual(round.reuseProblem(stored({ total: 2 }), plan), null);
+  for (const total of [3, 0, '2', 2.5, null, [2], 'x'.repeat(1024 * 1024)]) {
+    const r = round.reuseProblem(stored({ total }), plan);
+    assert.match(r, /^toplam deneme sayısı \(total\) özetin denemeleriyle uyuşmuyor/, JSON.stringify(total).slice(0, 20));
+    assert.ok(r.length <= round.PROBLEM_MAX + 1);
+  }
+  // Bitmiş koşunun sayıları: "total" yalnızca negatif olmayan bir tam sayıysa taşınır.
+  const rows = [{ id: 't1', run: 1, pass: true }, { id: 't1', run: 2, pass: null }];
+  assert.deepStrictEqual(round.counts({ tasks: rows, total: 2 }), { passed: 1, failed: 0, notMeasured: 1, total: 2 });
+  for (const total of ['x'.repeat(1000), -1, 1.5, null, undefined, { a: 1 }]) assert.strictEqual(round.counts({ tasks: rows, total }).total, null);
+  assert.strictEqual(round.counts({ tasks: rows, total: 'x' }, 't1', 2).total, 2);
+  // Uçtan uca: başka her şeyi tutan ama "total" alanı dev bir dizge olan özet reddedilir; günlük küçük kalır ve tur kapanır.
+  const t = setup([CLAUDE]);
+  try {
+    round.testHooks.today = '2026-01-05';
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }).code, 0);
+    const old = path.join(t.results, '2026-01-05-claude-haiku-5-5-low');
+    const s = summaryIn(t, '2026-01-05-claude-haiku-5-5-low');
+    assert.strictEqual(s.total, 2);
+    const forged = path.join(t.base, 'forged');
+    fs.mkdirSync(forged);
+    fs.writeFileSync(path.join(forged, 'summary.json'), JSON.stringify({ ...s, total: 'a'.repeat(1024 * 1024) }));
+    const next = (name, reuse) => fs.writeFileSync(t.manifest, JSON.stringify({ name, tasks: t.tasks, results: t.results, repeats: 2, runs: [{ ...CLAUDE, reuse }] }));
+    const logOf = name => path.join(t.results, `round-${name}.jsonl`);
+    const eventsOf = name => fs.readFileSync(logOf(name), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+    round.testHooks.today = '2026-01-09';
+    next('total-forged', forged);
+    const bad = go(t, {});
+    assert.strictEqual(bad.code, 1);
+    assert.match(bad.report.runs[0].problem, /^toplam deneme sayısı \(total\)/);
+    assert.deepStrictEqual(eventsOf('total-forged').map(e => e.event), ['round-start', 'reuse-refused', 'round-end']);
+    assert.ok(fs.statSync(logOf('total-forged')).size < 4096, String(fs.statSync(logOf('total-forged')).size));
+    // Geçerli özet: günlüğe giren sayılar denetlenen denemelerden gelir.
+    next('total-ok', old);
+    const ok = go(t, {});
+    assert.strictEqual(ok.code, 0);
+    const reuse = eventsOf('total-ok').find(e => e.event === 'reuse');
+    assert.deepStrictEqual([reuse.passed, reuse.failed, reuse.notMeasured, reuse.total], [2, 0, 0, 2]);
+  } finally { delete round.testHooks.today; t.done(); }
 });

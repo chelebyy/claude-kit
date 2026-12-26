@@ -155,8 +155,14 @@ const logFile = m => path.join(m.results, `round-${m.name}.jsonl`);
 // (aygıt ve düğüm numarası; O_NOFOLLOW olmayan sistemde araya konan bir bağlantıyı da yakalar) ve boyut sınırı.
 // Denetimden geçmeyen tanıtıcıya hiçbir şey yazılmaz ve ondan okunmaz. append: yoksa oluşturur (O_EXCL: araya giren
 // bir bağlantı izlenmez). Okumada dosya yoksa null döner. Dönen: { fd, size }.
+// İzinler (POSIX): günlük 0600 ile oluşturulur (süreç maskesi ne olursa olsun grup ve ötekiler yazamaz) ve var olan
+// günlük bu hesaba ait değilse ya da grubun ya da ötekilerin yazabildiği izinlerle duruyorsa reddedilir: klasöre
+// yazamayan biri de öyle bir dosyayı değiştirip durmuş bir sağlayıcıyı açılmış gösterebilirdi. Windows'ta bu denetim
+// yoktur (izin bitleri ACL'i göstermez).
 // Sınır: sonuç kökünün kendisi ya da üst klasörleri güvenilmeyen birinin yazabildiği bir yerdeyse klasör düzeyindeki
 // değiştirmelere karşı koruma yoktur; sonuç kökünü yalnızca kendi hesabının yazabildiği bir yerde tut.
+const LOG_MODE = 0o600;
+const effectiveUid = () => (testHooks.euid !== undefined ? testHooks.euid : typeof process.geteuid === 'function' ? process.geteuid() : null);
 function openLog(m, append) {
   const f = logFile(m), name = path.basename(f), C = fs.constants;
   const notPlain = () => new Error(`${name}: normal bir dosya değil (bağlantı, özel dosya ya da birden çok adı olan dosya); tur günlüğü sonuç kökünde düz bir dosya olmalı`);
@@ -166,11 +172,15 @@ function openLog(m, append) {
   if (!st && !append) return null;
   let fd;
   try {
-    fd = fs.openSync(f, (append ? C.O_WRONLY | C.O_APPEND | (st ? 0 : C.O_CREAT | C.O_EXCL) : C.O_RDONLY) | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0));
+    fd = fs.openSync(f, (append ? C.O_WRONLY | C.O_APPEND | (st ? 0 : C.O_CREAT | C.O_EXCL) : C.O_RDONLY) | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0), LOG_MODE);
   } catch (e) { throw fsError(name, e); }
   try {
     const fst = fs.fstatSync(fd, { bigint: true });
     if (!fst.isFile() || fst.nlink !== 1n || (st && (fst.dev !== st.dev || fst.ino !== st.ino))) throw notPlain();
+    const uid = effectiveUid();
+    if (uid !== null && (fst.uid !== BigInt(uid) || (fst.mode & 0o022n) !== 0n)) {
+      throw new Error(`${name}: başka bir hesaba ait ya da grubun ya da ötekilerin yazabildiği izinlerle duruyor; içeriğine güvenilmez. İçeriğini gözden geçirip izni yalnızca kendi hesabının yazabileceği hale getir (chmod 600) ya da yeni bir tur adıyla başla`);
+    }
     if (fst.size > BigInt(LOG_MAX)) throw new Error(`${name}: çok büyük (${fst.size} bayt)`);
     return { fd, size: Number(fst.size) };
   } catch (e) { fs.closeSync(fd); throw e; }
@@ -270,8 +280,11 @@ const attemptKey = r => `${r.id}#${r.run || 1}`;
 function counts(s, only, repeats) {
   const rows = only ? s.tasks.filter(r => r.id === only) : s.tasks;
   return { passed: rows.filter(r => r.pass === true).length, failed: rows.filter(r => r.pass === false).length,
-    notMeasured: rows.filter(r => r.pass !== true && r.pass !== false).length, total: only ? repeats : s.total };
+    notMeasured: rows.filter(r => r.pass !== true && r.pass !== false).length, total: only ? repeats : wholeCount(s.total) };
 }
+// Özetteki sayı alanı günlüğe ve rapora yalnızca negatif olmayan bir tam sayıysa girer; başka her şey null olur
+// (özet güvenilmeyen girdi olabilir: uzun bir dizge günlüğü doldururdu).
+const wholeCount = v => (Number.isSafeInteger(v) && v >= 0 ? v : null);
 
 // Karşılaştırmada farklı olabilen iki ortam alanı (README "OpenShell arka ucu"): çalıştırıcının commit'i (kod özeti
 // aynıyken) ve hesap izi. Kod özeti farklıysa environmentDiff runner.digest'i de döndürür; o kabul edilmez.
@@ -279,9 +292,49 @@ const REUSE_MAY_DIFFER = new Set(['runner.commit', 'openshell.account']);
 
 // Eski bir sonuç klasörü bu koşunun yerine geçebilir mi? Geçemiyorsa nedeni döner. stored: klasörün summary.json'u;
 // plan: aynı argümanlarla bugün alınan run.cjs --plan çıktısı. Kayıtlı özet güvenilmeyen girdidir (aday metni taşır,
-// 256 MiB'a kadar olabilir): neden metni kısaltılır (günlüğe ve rapora girer) ve denetimler satır sayısıyla doğrusal çalışır.
+// 256 MiB'a kadar olabilir): neden metni kısaltılır (günlüğe ve rapora girer), denetimler satır sayısıyla doğrusal
+// çalışır ve kayıtlı bir değerin tamamı hiçbir zaman dizgeye çevrilmez ya da sıralanmaz.
 const PROBLEM_MAX = 400;
+const SHOWN_MAX = 80;
+// Ortam kaydı (environment) birkaç yüz karakterlik sabit bir yapıdır; bu sınırların üstündeki kayıt karşılaştırılmadan
+// reddedilir (run.environmentDiff değerleri anahtarlarını sıralayarak dizgeye çevirir).
+const ENV_UNITS_MAX = 64 * 1024;
+const ENV_DEPTH_MAX = 16;
 const clip = (s, max) => (s.length > max ? `${s.slice(0, max)}…` : s);
+// Kayıtlı bir değerin neden metnindeki gösterimi: dizgenin yalnızca başı; nesne ve dizi içerikleriyle gösterilmez.
+function shown(v) {
+  if (typeof v === 'string') return v.length > SHOWN_MAX ? `${JSON.stringify(v.slice(0, SHOWN_MAX))}…` : JSON.stringify(v);
+  if (v === null || v === undefined) return 'null';
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  return Array.isArray(v) ? 'bir dizi' : 'bir nesne';
+}
+// Değer kaba ölçüyle (düğüm sayısı + anahtar ve dizge uzunlukları) maxUnits'i aşıyor ya da maxDepth'ten derin mi?
+// Sınır aşılır aşılmaz durur: yaptığı iş değerin büyüklüğüyle değil sınırla orantılıdır. Özyineleme yoktur.
+function oversized(value, maxUnits, maxDepth) {
+  let units = 0;
+  const stack = [[value, 0]];
+  while (stack.length) {
+    const [v, depth] = stack.pop();
+    units += 1;
+    if (typeof v === 'string') units += v.length;
+    else if (v && typeof v === 'object') {
+      if (depth >= maxDepth) return true;
+      if (Array.isArray(v)) {
+        units += v.length;
+        if (units > maxUnits) return true;
+        for (const x of v) stack.push([x, depth + 1]);
+      } else {
+        for (const k in v) {
+          units += 1 + k.length;
+          if (units > maxUnits) return true;
+          stack.push([v[k], depth + 1]);
+        }
+      }
+    }
+    if (units > maxUnits) return true;
+  }
+  return false;
+}
 function reuseProblem(stored, plan) {
   const problem = reuseProblemFull(stored, plan);
   return problem === null ? null : clip(problem, PROBLEM_MAX);
@@ -290,13 +343,18 @@ function reuseProblemFull(stored, plan) {
   const list = keys => `${keys.slice(0, 5).map(k => clip(k, 60)).join(', ')}${keys.length > 5 ? ` (+${keys.length - 5})` : ''}`;
   const same = (a, b) => (a === undefined ? null : a) === (b === undefined ? null : b);
   for (const [k, pk] of [['model', 'model'], ['effort', 'effort'], ['tier', 'tier'], ['cyberAccessProgram', 'cyberAccessProgram'], ['split', 'split']]) {
-    if (!same(stored[k], plan[pk])) return `${k} farklı (kayıtlı ${clip(String(JSON.stringify(stored[k] === undefined ? null : stored[k])), 80)}, istenen ${JSON.stringify(plan[pk] === undefined ? null : plan[pk])})`;
+    if (!same(stored[k], plan[pk])) return `${k} farklı (kayıtlı ${shown(stored[k])}, istenen ${shown(plan[pk])})`;
   }
-  if ((stored.repeats === undefined ? 1 : stored.repeats) !== plan.repeats) return `tekrar sayısı farklı (kayıtlı ${clip(String(JSON.stringify(stored.repeats === undefined ? 1 : stored.repeats)), 80)}, istenen ${plan.repeats})`;
+  if ((stored.repeats === undefined ? 1 : stored.repeats) !== plan.repeats) return `tekrar sayısı farklı (kayıtlı ${shown(stored.repeats === undefined ? 1 : stored.repeats)}, istenen ${plan.repeats})`;
   if (!isObject(stored.environment)) return 'kayıtlı sonuçta ortam bilgisi (environment) yok';
+  if (oversized(stored.environment, ENV_UNITS_MAX, ENV_DEPTH_MAX)) return 'kayıtlı sonuçtaki ortam bilgisi (environment) beklenenden büyük ya da derin; karşılaştırılmadı';
   const diff = run.environmentDiff(stored.environment, plan.environment).filter(k => !REUSE_MAY_DIFFER.has(k));
-  if (diff.length) return `ortam farklı: ${diff.join(', ')}`;
-  const keys = stored.tasks.map(attemptKey);
+  if (diff.length) return `ortam farklı: ${list(diff)}`;
+  const keys = [];
+  for (const r of stored.tasks) {
+    if (typeof r.id !== 'string' || !(r.run === undefined || r.run === null || Number.isSafeInteger(r.run))) return 'summary.json beklenen biçimde değil (deneme kimliği ya da tekrar numarası)';
+    keys.push(attemptKey(r));
+  }
   const seenKeys = new Set(), dup = new Set();
   for (const k of keys) (seenKeys.has(k) ? dup : seenKeys).add(k);
   if (dup.size) return `yinelenen deneme: ${list([...dup])}`;
@@ -311,6 +369,8 @@ function reuseProblemFull(stored, plan) {
     const o = tv[id];
     if (!o || !same(o.version, v.version) || !same(o.split, v.split)) return `${id}: görev sürümü ya da bölümü farklı`;
   }
+  // Buraya gelen özet tam olarak planlanan denemeleri taşır; "total" varsa bunu söylemelidir.
+  if (stored.total !== undefined && stored.total !== want.size) return `toplam deneme sayısı (total) özetin denemeleriyle uyuşmuyor (kayıtlı ${shown(stored.total)}, beklenen ${want.size})`;
   return null;
 }
 
@@ -323,7 +383,11 @@ function checkReuse(entry) {
   try { plan = JSON.parse(String(r.stdout).trim().split('\n').pop()); } catch { plan = null; }
   if (!isObject(plan) || plan.plan !== true || !isObject(plan.environment) || !Array.isArray(plan.attempts)) return { problem: 'run.cjs --plan çıktısı okunamadı' };
   const problem = reuseProblem(got.summary, plan);
-  return problem ? { problem } : { counts: counts(got.summary), differs: run.environmentDiff(got.summary.environment, plan.environment) };
+  if (problem) return { problem };
+  // Sayılar özetin kendi alanlarından değil, az önce denetlenen denemelerden gelir (özet tam olarak planı taşıyor).
+  const passed = got.summary.tasks.filter(r => r.pass === true).length;
+  return { counts: { passed, failed: got.summary.tasks.length - passed, notMeasured: 0, total: got.summary.tasks.length },
+    differs: run.environmentDiff(got.summary.environment, plan.environment) };
 }
 
 function main(argv) {
@@ -431,5 +495,5 @@ function main(argv) {
 if (require.main === module) {
   try { process.exitCode = main(process.argv.slice(2)); } catch (e) { console.error(`model-eval round: ${e.message}`); process.exitCode = 1; }
 } else {
-  module.exports = { main, parseArgs, loadManifest, reuseProblem, stoppedProviders, restrictedRole, readLog, logFile, testHooks, STOPPED_EXIT, REUSE_MAY_DIFFER, RESTRICTED_ROLES, LOG_MAX, PROBLEM_MAX };
+  module.exports = { main, parseArgs, loadManifest, reuseProblem, counts, oversized, stoppedProviders, restrictedRole, readLog, logFile, testHooks, STOPPED_EXIT, REUSE_MAY_DIFFER, RESTRICTED_ROLES, LOG_MAX, PROBLEM_MAX, ENV_UNITS_MAX, ENV_DEPTH_MAX, LOG_MODE };
 }
