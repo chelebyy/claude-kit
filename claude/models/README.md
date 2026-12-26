@@ -339,7 +339,7 @@ node claude/models/eval/validate-tasks.cjs <görev seti> --backend openshell --o
 
 ### Kurulum (bir kez)
 
-Yalnızca Linux kurulumu belgelenir. Windows yolu (çalıştırıcı Windows'ta, OpenShell WSL2'deki dağıtımda) kodda durur (`openshell.cjs`'teki `wsl.exe` köprüsü, `--openshell-distro`), ama 2026-12-26'dan beri kullanılmıyor ve kurulmuyor; WSL'e özgü kurulum adımları bu belgeden çıkarıldı (git geçmişinde durur).
+Yalnızca Linux kurulumu belgelenir. Windows yolu (çalıştırıcı Windows'ta, OpenShell WSL2'deki dağıtımda) kodda durur (`openshell.cjs`'teki `wsl.exe` köprüsü, `--openshell-distro`), ama artık kullanılmıyor ve kurulmuyor (kullanıcının 2026-12-26 tarihli bildirimi); WSL'e özgü kurulum adımları bu belgeden çıkarıldı (git geçmişinde durur).
 
 2026-12-17'de CachyOS'ta (Arch tabanlı; Podman 6.2.1, `crun`, `/dev/kvm` kullanıcıya açık) kuruldu ve denendi. OpenShell'in Arch paketi yok (AUR'daki `openshell-driver-docker` VM sürücüsü değildir; kullanılmaz).
 
@@ -358,7 +358,7 @@ Yalnızca Linux kurulumu belgelenir. Windows yolu (çalıştırıcı Windows'ta,
    mem_mib = 4096
    ```
 
-   VM sürücüsü imajı Podman'ın yerel deposundan okur (imaj kimliği Podman'ınkiyle aynıdır). Telemetri `~/.config/openshell/gateway.env` içinde `OPENSHELL_TELEMETRY_ENABLED=false`. İkisi de 0600, klasör 0700.
+   VM sürücüsü imajı Podman'ın yerel deposundan okur (imaj kimliği Podman'ınkiyle aynıdır). Telemetri `~/.config/openshell/gateway.env` içinde `OPENSHELL_TELEMETRY_ENABLED=false`. `gateway.toml` ve `gateway.env` 0600, klasör (`~/.config/openshell`) 0700.
 3. Podman'ın API soketi açık olmalı: `systemctl --user enable --now podman.socket`. VM sürücüsü imajları bu soketten (`$XDG_RUNTIME_DIR/podman/podman.sock`) okur; soket yokken `--from sha256:<kimlik>` imajı Docker Hub'da aradı ve sandbox `Error` evresinde kaldı (ölçüldü, 2026-12-17).
 4. `systemctl --user enable --now openshell-gateway`, sonra CLI'yi yerel gateway'e kaydet: `openshell gateway add https://127.0.0.1:17670 --local --name openshell` (mTLS sertifikaları gateway'in ilk açılışında `~/.local/state/openshell/tls` altında üretilir). `openshell status` "Connected" ve "Authenticated (mTLS transport)" demeli.
 5. İmaj: `bash claude/models/eval/openshell/build-image.sh localhost/claude-kit-eval:<etiket>`. Betik Node'u (nodejs.org `SHASUMS256.txt` ve betikteki sabit özet) ve Codex'in linux-x64 npm paketini (betikteki sabit sha512) indirip doğrular, `openshell/Containerfile` ile kurar ve imaj kimliğini yazar. İmaj: `ubuntu:24.04` (özetle sabit) + `ca-certificates libatomic1 git python3 xz-utils`, Node `/usr/local/node` (`/usr/local/bin`'de bağlantılar; OpenShell imajın PATH'ini uygulamaz), Codex `/usr/local/lib/codex/` altında, `start.cjs`, kullanıcı `ubuntu`. Araç takımı bir ölçüm koşuludur; değişirse yeni bir etiketle kurulur. `build-image.sh` doğrudan Linux'ta çalışır.
