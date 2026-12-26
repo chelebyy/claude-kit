@@ -41,6 +41,9 @@ async function withServer(t, fn, serverOpts) {
       headers: { Host: opts.host === undefined ? `127.0.0.1:${port}` : opts.host, Connection: 'close', ...(opts.headers || {}) } }, res => {
       const chunks = [];
       res.on('data', c => chunks.push(c));
+      // Yarıda kesilen yanıt "end" vermez; beklemek yerine reddedilir.
+      res.on('error', reject);
+      res.on('close', () => { if (!res.complete) reject(new Error(`yanıt yarıda kesildi: ${url}`)); });
       res.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         try { assert.ok(!body.includes(t.base), `yanıt yerel yol taşıyor: ${url}`); } catch (e) { return reject(e); }
@@ -65,6 +68,26 @@ const rawRequest = (port, text, { read = true } = {}) => new Promise(resolve => 
   socket.on('connect', () => { socket.write(text); if (!read) finish(); });
 });
 const connections = server => new Promise(resolve => server.getConnections((e, n) => resolve(n)));
+// Sunucunun sıradaki bağlantıyı kabul etmesini bekler. İstemcinin "connect" olayı sunucunun kabulünden önce gelebilir;
+// o anda bağlantı sayısı sıfır görünür ve "kapandı" sanılırdı. Bağlanmadan önce çağrılır. Kabul gelirse true, 10 saniyede
+// gelmezse ya da sunucu kapanırsa false döner; reddetmez ve sunucu kapanınca zamanlayıcısını bırakır.
+const accepted = server => new Promise(resolve => {
+  const done = ok => { clearTimeout(guard); server.off('connection', onAccept); server.off('close', onClose); resolve(ok); };
+  const onAccept = () => done(true), onClose = () => done(false);
+  const guard = setTimeout(() => done(false), 10000);
+  server.once('connection', onAccept);
+  server.once('close', onClose);
+});
+// Okumayan (duraklatılmış) istemci soketinde bekleyen veriyi okur; bağlantı kapanınca okunan bayt sayısını döndürür.
+const drain = socket => new Promise(resolve => {
+  let bytes = 0;
+  const done = () => { clearTimeout(guard); socket.destroy(); resolve(bytes); };
+  const guard = setTimeout(done, 10000);
+  if (socket.destroyed) return done();
+  socket.on('data', d => { bytes += d.length; });
+  socket.once('close', done);
+  socket.resume();
+});
 // Sunucudaki açık bağlantı sayısı sıfıra inene kadar bekler; inmezse (üst sınır) son sayıyı döndürür.
 async function untilNoConnections(server, limitMs = 15000) {
   const started = Date.now();
@@ -471,25 +494,63 @@ test('bağlantı süreleri: yanıtı okumayan ve başlığı yarım bırakan ist
     // Büyük bir sayfa (yaklaşık 4 MB): okumayan istemcide yanıt soket arabelleklerine sığmaz.
     const long = 'x'.repeat(view.TEXT_MAX);
     t.addRun('buyuk', { ...SUMMARY, tasks: Array.from({ length: view.ROWS_MAX }, (_, i) => ({ id: long, kind: long, run: i, pass: true, ...Object.fromEntries(view.FLAGS.map(k => [k, true])) })) });
+    // Sayfanın boyutu, olağan bağlantı ömrüyle çalışan bir sunucudan alınır (aşağıdaki 300 ms bu indirmeyi kesebilirdi).
+    const page = await withServer(t, get => get('/run/buyuk'));
     // Yanıtı okumayan istemci: bağlantının mutlak ömrü dolunca kapatılır.
     await withServer(t, async (get, port, server) => {
-      const slow = await rawRequest(port, `GET ${server.viewPath}run/buyuk HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`, { read: false });
+      // Yanıtların tamamı istemciye ulaşabiliyorsa (çekirdek arabelleklerine sığıyorsa) bağlantıyı bağlantı ömrü değil
+      // keepAliveTimeout kapatır ve bu denetim hiçbir şey ölçmez; o durumda başarısız olur. Tek sayfa (yaklaşık 3,5 MB)
+      // arabelleklere sığabildiği için aynı bağlantıdan art arda sekiz istek gönderilir.
+      const full = 8 * Buffer.byteLength(page.body);
+      const seen = accepted(server);
+      const slow = await rawRequest(port, `GET ${server.viewPath}run/buyuk HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`.repeat(8), { read: false });
+      assert.ok(await seen, 'sunucu bağlantıyı kabul etmedi');
       const open = await untilNoConnections(server);
-      slow.socket.destroy();
+      const received = await drain(slow.socket);
       assert.strictEqual(open, 0, 'okumayan istemcinin bağlantısı açık kaldı');
+      assert.ok(received < full, `yanıtların tamamı istemciye ulaştı (${received} / ${full} bayt); denetim bağlantı ömrünü ölçmedi`);
     }, { connectionTimeout: 300 });
     // Başlığı yarım bırakan istemci: headersTimeout dolunca, tarama aralığı beklenmeden kapatılır (bağlantı ömrü burada uzun).
     await withServer(t, async (get, port, server) => {
       assert.ok(server.connectionsCheckingInterval <= 1000);
+      const seen = accepted(server);
       const half = await rawRequest(port, 'GET / HTTP/1.1\r\n', { read: false });
+      assert.ok(await seen, 'sunucu bağlantıyı kabul etmedi');
       const started = Date.now();
       const open = await untilNoConnections(server);
       half.socket.destroy();
       assert.strictEqual(open, 0, 'yarım başlıklı bağlantı açık kaldı');
-      // Bağlantı ömrü (30 sn) ya da varsayılan tarama aralığı (30 sn) değil, headersTimeout kapatmış olmalı.
-      assert.ok(Date.now() - started < 15000, 'bağlantı headersTimeout ile kapanmadı');
-    }, { headersTimeout: 300, requestTimeout: 300, checkInterval: 100 });
-    assert.strictEqual(view.createServer(t.results).connectionsCheckingInterval, 1000);
+      // Bağlantı ömrü (30 sn), requestTimeout (burada 20 sn), varsayılan headersTimeout (10 sn) ya da varsayılan
+      // tarama aralığı (30 sn) değil, verilen headersTimeout (300 ms) kapatmış olmalı.
+      assert.ok(Date.now() - started < 5000, 'bağlantı headersTimeout ile kapanmadı');
+    }, { headersTimeout: 300, requestTimeout: 20000, checkInterval: 100 });
+    // Varsayılan sunucu (seçenek verilmeden): bağlantı kabul edilince tam CONNECTION_TIMEOUT süreli bir zamanlayıcı kurulur
+    // ve bağlantıyı o zamanlayıcı kapatır. 30 saniye beklenmez: tam o süreyle istenen zamanlayıcı 200 ms ile kurulur ve
+    // kendi kendine çalışır; sunucu onu sonradan iptal ederse (clearTimeout, close) bağlantı açık kalır ve denetim başarısız olur.
+    // (Node'un kendi süre sınırları global setTimeout'u kullanmaz; varsayılan headersTimeout da 5 saniyede dolmaz.)
+    const realSetTimeout = global.setTimeout;
+    let lifetimes = 0;
+    global.setTimeout = (fn, ms, ...rest) => {
+      if (ms !== view.CONNECTION_TIMEOUT) return realSetTimeout(fn, ms, ...rest);
+      lifetimes++;
+      return realSetTimeout(fn, 200, ...rest);
+    };
+    try {
+      await withServer(t, async (get, port, server) => {
+        const seen = accepted(server);
+        const idle = await rawRequest(port, 'GET / HTTP/1.1\r\n', { read: false });
+        assert.ok(await seen, 'sunucu bağlantıyı kabul etmedi');
+        assert.strictEqual(lifetimes, 1, 'varsayılan sunucu bağlantı ömrü zamanlayıcısını kurmadı');
+        const open = await untilNoConnections(server, 5000);
+        idle.socket.destroy();
+        assert.strictEqual(open, 0, 'bağlantı ömrü zamanlayıcısı bağlantıyı kapatmadı');
+      });
+    } finally { global.setTimeout = realSetTimeout; }
+    // README'de yazan varsayılanlar: başlık için 10 saniye, 32 bağlantı yuvası, 30 saniye bağlantı ömrü.
+    const defaults = view.createServer(t.results);
+    assert.strictEqual(defaults.connectionsCheckingInterval, 1000);
+    assert.strictEqual(defaults.headersTimeout, 10000);
+    assert.strictEqual(defaults.maxConnections, 32);
     assert.strictEqual(view.CONNECTION_TIMEOUT, 30000);
   } finally { t.done(); }
 });
