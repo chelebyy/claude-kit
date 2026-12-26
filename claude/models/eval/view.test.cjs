@@ -525,18 +525,22 @@ test('bağlantı süreleri: yanıtı okumayan ve başlığı yarım bırakan ist
       assert.ok(Date.now() - started < 5000, 'bağlantı headersTimeout ile kapanmadı');
     }, { headersTimeout: 300, requestTimeout: 20000, checkInterval: 100 });
     // Varsayılan sunucu (seçenek verilmeden): bağlantı kabul edilince tam CONNECTION_TIMEOUT süreli bir zamanlayıcı kurulur
-    // ve bağlantıyı o zamanlayıcı kapatır. 30 saniye beklenmez: zamanlayıcının işlevi yakalanır ve elle çalıştırılır.
+    // ve bağlantıyı o zamanlayıcı kapatır. 30 saniye beklenmez: tam o süreyle istenen zamanlayıcı 200 ms ile kurulur ve
+    // kendi kendine çalışır; sunucu onu sonradan iptal ederse (clearTimeout, close) bağlantı açık kalır ve denetim başarısız olur.
     // (Node'un kendi süre sınırları global setTimeout'u kullanmaz; varsayılan headersTimeout da 5 saniyede dolmaz.)
-    const realSetTimeout = global.setTimeout, lifetimes = [];
-    global.setTimeout = (fn, ms, ...rest) => { if (ms === view.CONNECTION_TIMEOUT) lifetimes.push(fn); return realSetTimeout(fn, ms, ...rest); };
+    const realSetTimeout = global.setTimeout;
+    let lifetimes = 0;
+    global.setTimeout = (fn, ms, ...rest) => {
+      if (ms !== view.CONNECTION_TIMEOUT) return realSetTimeout(fn, ms, ...rest);
+      lifetimes++;
+      return realSetTimeout(fn, 200, ...rest);
+    };
     try {
       await withServer(t, async (get, port, server) => {
         const seen = accepted(server);
         const idle = await rawRequest(port, 'GET / HTTP/1.1\r\n', { read: false });
         assert.ok(await seen, 'sunucu bağlantıyı kabul etmedi');
-        assert.strictEqual(lifetimes.length, 1, 'varsayılan sunucu bağlantı ömrü zamanlayıcısını kurmadı');
-        assert.strictEqual(await connections(server), 1);
-        lifetimes[0]();
+        assert.strictEqual(lifetimes, 1, 'varsayılan sunucu bağlantı ömrü zamanlayıcısını kurmadı');
         const open = await untilNoConnections(server, 5000);
         idle.socket.destroy();
         assert.strictEqual(open, 0, 'bağlantı ömrü zamanlayıcısı bağlantıyı kapatmadı');
