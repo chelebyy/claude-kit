@@ -141,13 +141,17 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         const h = pending;
         pending = null;
         line.body_bytes = data.length;
+        // Gövdeden sonra gelen başlıklar (trailer) kuralda yer almaz: varsa istek reddedilir.
+        const trailers = ev.whole_body.trailers || [];
+        if (trailers.length) line.trailer_names = [...new Set(trailers.slice(0, 32).map(x => safeText((x && x.name) || '', 60)))].sort();
         const unchanged = () => { stream.write({ whole_body_result: { unchanged: {} } }); finish(); };
-        if (h.next === 'empty') { decide(data.length ? 'body_not_allowed' : null, '', unchanged); return; }
+        if (h.next === 'empty') { decide(data.length ? 'body_not_allowed' : trailers.length ? 'trailers_not_allowed' : null, '', unchanged); return; }
         const r = requestBody(s.rules, h.route, data);
         if (Object.keys(r.observed).length) line.observed = r.observed;
         if (r.paths) { line.paths = r.paths; if (r.pathsTruncated) line.paths_truncated = true; }
         // Yeniden yazılan gövde özgün gövdeden uzun olabilir (ör. 1e15 -> 1000000000000000); sınırı aşarsa reddedilir.
         if (!r.reason && r.replacement && r.replacement.length > h.limit) { r.reason = 'body_too_large'; r.replacement = null; }
+        if (!r.reason && trailers.length) { r.reason = 'trailers_not_allowed'; r.replacement = null; }
         decide(r.reason, r.detail, () => {
           if (r.replacement) stream.write({ whole_body_result: { replacement: r.replacement } }); else stream.write({ whole_body_result: { unchanged: {} } });
           finish();

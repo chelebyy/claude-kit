@@ -188,6 +188,23 @@ test('yeniden yazılınca sınırı aşan gövde reddedilir', async t => {
   assert.strictEqual((await c.next()).data.deny.diagnostics.reason_code, 'body_too_large');
 });
 
+test('gövdeden sonra başlık (trailer) taşıyan istek reddedilir', async t => {
+  const s = await start(t);
+  const c = session(s.hooks, 'EvaluateHttpRequestHook');
+  c.send(reqPreflight());
+  await c.next();
+  c.send({ whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)), trailers: [{ name: 'x-late', value: 'gizli-deger' }] } });
+  assert.strictEqual((await c.next()).data.deny.diagnostics.reason_code, 'trailers_not_allowed');
+  const g = session(s.hooks, 'EvaluateHttpRequestHook');
+  g.send(reqPreflight({ request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: '' }, headers: [] }, permitted_body_modes: [WHOLE], limits: { max_whole_body_bytes: '1024' } }));
+  await g.next();
+  g.send({ whole_body: { data: Buffer.alloc(0), trailers: [{ name: 'x-late', value: '1' }] } });
+  assert.strictEqual((await g.next()).data.deny.diagnostics.reason_code, 'trailers_not_allowed');
+  const lines = s.records('sb-1');
+  assert.deepStrictEqual(lines.map(l => [l.reason, l.trailer_names]), [['trailers_not_allowed', ['x-late']], ['trailers_not_allowed', ['x-late']]]);
+  assert.ok(!fs.readFileSync(path.join(s.dir, 'sb-1.jsonl'), 'utf8').includes('gizli-deger'));
+});
+
 test('geçersiz kuralla gelen istek reddedilir', async t => {
   const s = await start(t);
   const c = session(s.hooks, 'EvaluateHttpRequestHook');

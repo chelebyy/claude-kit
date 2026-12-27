@@ -9,8 +9,8 @@ const claudeRoute = () => ({ id: 'messages', host: 'api.anthropic.com', method: 
   response: 'anthropic', response_headers: ['anthropic-ratelimit-unified-status'],
   headers: { allow: ['content-type', 'accept', 'user-agent'], pins: { 'content-type': ['application/json'] }, tokens: { 'anthropic-beta': ['feature-a', 'feature-b'] } },
   body: { opaque: ['messages', 'system', 'tools[].input_schema', 'tools[].description'],
-    paths: ['model', 'max_tokens', 'stream', 'tools', 'tools[].name', 'output_config', 'output_config.effort', 'thinking', 'thinking.type', 'metadata', 'metadata.user_id'],
-    pins: { model: ['model-a'], 'output_config.effort': ['medium'], 'tools[].name': ['Bash', 'Read'], stream: [true] },
+    paths: ['model', 'max_tokens', 'stream', 'tools', 'tools[].name', 'output_config', 'output_config.effort', 'thinking', 'thinking.type', 'metadata', 'metadata.user_id', 'betas', 'stop', 'stop[]'],
+    pins: { model: ['model-a'], 'output_config.effort': ['medium'], 'tools[].name': ['Bash', 'Read'], stream: [true], 'betas[]': ['b1'] },
     require: ['model', 'output_config.effort', 'messages'], observe: ['model', 'output_config.effort', 'tools[].name'] } });
 const spec = (over = {}) => ({ version: 1, mode: 'enforce', routes: [claudeRoute(),
   { id: 'settings', host: 'api.anthropic.com', method: 'GET', path: '/api/claude_code/settings', kind: 'side' },
@@ -241,4 +241,35 @@ test('record kipinde kayda girecek yolların toplamı sınırlıdır (tek kayıt
   const out = requestBody(r, modelRoute(r), buf(body(wide)));
   assert.strictEqual(out.pathsTruncated, true);
   assert.ok(JSON.stringify(out.paths).length < 200 * 1024, 'satır sınırının altında');
+});
+
+test('dizi elemanları: skaler eleman ancak yolu listedeyse geçer; sabitlenen eleman yolunda nesne ya da iç içe dizi olamaz', () => {
+  const r = rules();
+  const why = o => { const x = requestBody(r, modelRoute(r), buf(o)); return [x.reason, x.detail]; };
+  assert.deepStrictEqual(why(body({ betas: ['b1'], stop: ['a', 'b'] })), [null, '']);
+  assert.deepStrictEqual(why(body({ betas: ['b2'] })), ['value_not_allowed', 'betas[]']);
+  // Sabit değer, elemanı bir dizinin ya da nesnenin içine koyarak atlatılamaz.
+  assert.deepStrictEqual(why(body({ betas: [['b2']] })), ['value_not_allowed', 'betas[]']);
+  assert.deepStrictEqual(why(body({ betas: [{ id: 'b2' }] })), ['value_not_allowed', 'betas[]']);
+  // 'metadata' izinli ama 'metadata[]' değil: skaler elemanlar reddedilir.
+  assert.deepStrictEqual(why(body({ metadata: ['x'] })), ['field_not_allowed', 'metadata[]']);
+  assert.deepStrictEqual(why(body({ stop: [['x']] })), ['field_not_allowed', 'stop[][]']);
+  assert.deepStrictEqual(why(body({ tools: ['web_search'] })), ['field_not_allowed', 'tools[]']);
+});
+
+test('record kipinde skaler dizi elemanlarının yolu da kayda girer', () => {
+  const r = compile(spec({ mode: 'record' }));
+  const out = requestBody(r, modelRoute(r), buf(body({ include: ['x'] })));
+  assert.ok(out.paths.includes('include') && out.paths.includes('include[]'));
+});
+
+test('zorunlu başlık eksikse istek reddedilir; zorunlu başlık izinli sayılır', () => {
+  const s = spec();
+  s.routes[0].headers.require = ['anthropic-version'];
+  const r = compile(s);
+  const d = requestHead(r, head());
+  assert.deepStrictEqual([d.reason, d.detail], ['header_missing', 'anthropic-version']);
+  assert.strictEqual(requestHead(r, head({ headers: [{ name: 'anthropic-version', value: '2023-06-01' }] })).next, 'whole');
+  s.routes[0].headers.require = 'anthropic-version';
+  assert.match(specProblem(s), /headers\.require/);
 });

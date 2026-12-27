@@ -10,12 +10,15 @@
 //   { version: 1, mode: 'enforce' | 'record', routes: [ROUTE, ...] }
 //   ROUTE = { id, host, method, path, kind: 'model' | 'side',
 //             query: 'any' | [tam sorgu metni, ...]   (yoksa yalnızca boş sorgu),
-//             headers: { allow: [ad, ...], pins: { ad: [değer, ...] }, tokens: { ad: [parça, ...] } }   (isteğe bağlı),
+//             headers: { allow: [ad], pins: { ad: [değer] }, tokens: { ad: [parça] }, require: [ad] }   (isteğe bağlı),
 //             body: 'none' | 'any'                      (side; yoksa 'none'),
 //             body: { opaque: [yol], paths: [yol], pins: { yol: [değer] }, require: [yol], observe: [yol] }   (model),
 //             response: 'anthropic' | 'openai-responses' (model; yanıttan alan okuma biçimi),
 //             response_headers: [ad, ...] }             (kayda değeri yazılacak yanıt başlıkları)
-//   Gövde yolu: nesne anahtarları '.' ile, dizi elemanları '[]' ile yazılır (ör. 'tools[].name').
+//   Başlık kuralı: yalnızca allow, pins, tokens ve require'da adı geçen başlıklar gönderilebilir; pins tam değeri,
+//   tokens virgülle ayrılmış parçaları sınar; require'daki her başlık bulunmalıdır.
+//   Gövde yolu: nesne anahtarları '.' ile, dizi elemanları '[]' ile yazılır (ör. 'tools[].name'). Bir dizinin skaler
+//   elemanları ancak 'yol[]' listedeyse (paths ya da pins) geçer.
 //   opaque: içine bakılmayan alt ağaçlar (mesaj içeriği gibi serbest metin). paths: bunların dışında izinli anahtar
 //   yolları. pins: o yoldaki her değer listedeki bir skaler olmalı. require: en az bir kez bulunmalı.
 //
@@ -26,7 +29,7 @@ const LIMITS = { specBytes: 60000, routes: 64, list: 512, text: 256, depth: 64, 
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
 const ROUTE_KEYS = ['id', 'host', 'method', 'path', 'kind', 'query', 'headers', 'body', 'response', 'response_headers'];
 const BODY_KEYS = ['opaque', 'paths', 'pins', 'require', 'observe'];
-const HEADER_KEYS = ['allow', 'pins', 'tokens'];
+const HEADER_KEYS = ['allow', 'pins', 'tokens', 'require'];
 const RESPONSE_KINDS = ['anthropic', 'openai-responses'];
 const BAD_KEY = /[.[\]]/;
 
@@ -79,14 +82,14 @@ function specProblem(spec) {
     if (r.headers !== undefined) {
       const h = r.headers;
       if (!isObj(h) || !onlyKeys(h, HEADER_KEYS)) return at + ': headers has an unknown key';
-      if (h.allow !== undefined && !strList(h.allow)) return at + ': headers.allow must be a list of names';
+      for (const k of ['allow', 'require']) if (h[k] !== undefined && !strList(h[k])) return at + ': headers.' + k + ' must be a list of names';
       for (const k of ['pins', 'tokens']) {
         if (h[k] === undefined) continue;
         const p = pinsProblem(h[k], 'headers.' + k);
         if (p) return at + ': ' + p;
         if (!Object.values(h[k]).every(l => l.every(x => typeof x === 'string'))) return at + ': headers.' + k + ' values must be strings';
       }
-      const names = [...(h.allow || []), ...Object.keys(h.pins || {}), ...Object.keys(h.tokens || {})];
+      const names = [...(h.allow || []), ...(h.require || []), ...Object.keys(h.pins || {}), ...Object.keys(h.tokens || {})];
       if (!names.every(n => /^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(n))) return at + ': header names must be lowercase tokens';
     }
     if (r.response_headers !== undefined && !(strList(r.response_headers, 64) && r.response_headers.every(n => /^[a-z0-9-]+$/.test(n)))) return at + ': response_headers must be a list of lowercase names';
@@ -123,14 +126,15 @@ function compile(spec) {
     const h = r.headers;
     const c = { id: r.id, host: r.host, method: r.method, path: r.path, kind: r.kind,
       query: r.query === 'any' ? null : new Set(r.query || ['']),
-      headers: h ? { allow: new Set([...(h.allow || []), ...Object.keys(h.pins || {}), ...Object.keys(h.tokens || {})]),
+      headers: h ? { allow: new Set([...(h.allow || []), ...(h.require || []), ...Object.keys(h.pins || {}), ...Object.keys(h.tokens || {})]), require: h.require || [],
         pins: new Map(Object.entries(h.pins || {}).map(([k, v]) => [k, new Set(v)])),
         tokens: new Map(Object.entries(h.tokens || {}).map(([k, v]) => [k, new Set(v)])) } : null,
       responseHeaders: new Set(r.response_headers || []), response: r.response || null };
     if (r.kind === 'side') c.body = r.body || 'none';
     else {
       const b = r.body;
-      c.body = { opaque: new Set(b.opaque || []), paths: new Set(b.paths), require: b.require || [], observe: new Set(b.observe || []),
+      // Sabitlenen bir yol izinlidir: 'include[]' sabitlendiyse ayrıca paths'e yazmak gerekmez.
+      c.body = { opaque: new Set(b.opaque || []), paths: new Set([...b.paths, ...Object.keys(b.pins || {})]), require: b.require || [], observe: new Set(b.observe || []),
         pins: new Map(Object.entries(b.pins || {}).map(([k, v]) => [k, v])) };
     }
     return c;
@@ -143,13 +147,16 @@ const routeFor = (rules, target) => rules.byTarget.get(String(target.host || '')
 function headerVerdict(route, headers) {
   const h = route.headers;
   if (!h) return null;
+  const seen = new Set();
   for (const { name, value } of headers) {
     const n = String(name || '').toLowerCase();
     if (!h.allow.has(n)) return { reason: 'header_not_allowed', detail: n };
+    seen.add(n);
     const v = String(value === undefined || value === null ? '' : value);
     if (h.pins.has(n) && !h.pins.get(n).has(v)) return { reason: 'header_value_not_allowed', detail: n };
     if (h.tokens.has(n) && !v.split(',').map(s => s.trim()).filter(Boolean).every(t => h.tokens.get(n).has(t))) return { reason: 'header_value_not_allowed', detail: n };
   }
+  for (const n of h.require) if (!seen.has(n)) return { reason: 'header_missing', detail: n };
   return null;
 }
 
@@ -224,9 +231,17 @@ function requestBody(rules, route, buf) {
     if (depth > LIMITS.depth) { fail('body_too_deep', p); break; }
     if (Array.isArray(node)) {
       const q = p + '[]';
+      const listed = b.paths.has(q);
       for (const x of node) {
-        if (isObj(x) || Array.isArray(x)) stack.push([x, q, depth + 1]);
-        else check(q, x);
+        if (isObj(x) || Array.isArray(x)) {
+          // Sabitlenen eleman yolunda nesne ya da iç içe dizi olamaz; iç içe dizinin elemanları 'yol[][]' diye aranır.
+          if (b.pins.has(q)) fail('value_not_allowed', q);
+          stack.push([x, q, depth + 1]);
+          continue;
+        }
+        if (seen) { if (seen.size < LIMITS.observedPaths) seen.add(safeText(q, 120)); else truncated = true; }
+        if (!listed) fail('field_not_allowed', q);
+        check(q, x);
       }
       continue;
     }
