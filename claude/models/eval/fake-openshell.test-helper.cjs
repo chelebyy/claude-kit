@@ -196,7 +196,7 @@ function sandbox(a) {
     const envFrom = flag(a, '--env-from');
     const m = { name, image: flag(a, '--from'), policy: JSON.parse(fs.readFileSync(flag(a, '--policy'), 'utf8')),
       policy_source: process.env.FAKE_OS_POLICY === 'global' ? 'global' : 'sandbox', provider: flag(a, '--provider') || null,
-      label: flag(a, '--label'), account: envFrom ? process.env[envFrom] || null : null, command: a.slice(sep + 1) };
+      label: flag(a, '--label'), account: envFrom ? process.env[envFrom] || null : null, command: a.slice(sep + 1), id: crypto.randomUUID() };
     fs.mkdirSync(path.join(boxDir(name), 'sandbox'), { recursive: true });
     fs.writeFileSync(path.join(boxDir(name), 'meta.json'), JSON.stringify(m));
     note({ created: name, from: m.image, policy: m.policy, provider: m.provider, command: m.command });
@@ -215,7 +215,35 @@ function sandbox(a) {
     if (process.env.FAKE_OS_NET === 'extra') net.other = { name: 'other', binaries: [{ path: '/usr/bin/curl' }], endpoints: [{ host: 'example.com', port: 443 }] };
     // FAKE_OS_NET=other-provider: aynı codex ikilisi için başka bir sağlayıcının katmanı.
     if (process.env.FAKE_OS_NET === 'other-provider' && m.provider) net._provider_other = { name: '_provider_other', binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'example.com', port: 443, protocol: 'rest' }] };
-    out(JSON.stringify({ name: m.name, phase: 'Ready', policy: Object.keys(net).length ? { ...m.policy, network_policies: net } : m.policy, policy_source: m.policy_source }));
+    // FAKE_OS_NET=wider: sağlayıcının katmanı profilde olmayan bir makineyi de açar.
+    if (process.env.FAKE_OS_NET === 'wider' && m.provider) Object.values(net)[0].endpoints.push({ host: 'example.com', port: 443, protocol: 'rest' });
+    // FAKE_OS_NET=tls-skip|tcp: sağlayıcının uç noktası denetim servisinin göremeyeceği türdendir.
+    if (process.env.FAKE_OS_NET === 'tls-skip' && m.provider) Object.values(net)[0].endpoints[0].tls = 'skip';
+    if (process.env.FAKE_OS_NET === 'tcp' && m.provider) Object.values(net)[0].endpoints[0].protocol = 'tcp';
+    // FAKE_OS_GUARD: gateway'in politikadaki denetim girdisini (network_middlewares) geri bildirme biçimleri. Varsayılan:
+    // gerçek gateway'in yaptığı gibi (OpenShell 0.1.10, canlı görüldü 2026-12-27): gönderilen alanlar ve girdinin
+    // anahtarını yineleyen bir name alanı. no-name: name alanı yok (gönderildiği gibi); other-name: name başka bir ad;
+    // drop: hiç bildirmez; defaults: boş bir exclude listesi ekler; no-on-error: on_error alanını
+    // bildirmez; no-order / other-order: sırayı bildirmez ya da değiştirir; open: fail_open; exclude: bir makineyi
+    // dışlar; other-rule: başka bir kural; extra-field: bilinmeyen bir alan.
+    let policy = m.policy;
+    const g = process.env.FAKE_OS_GUARD;
+    if (policy.network_middlewares) {
+      const mw = JSON.parse(JSON.stringify(policy.network_middlewares));
+      const e = mw[Object.keys(mw)[0]];
+      if (g !== 'no-name') e.name = g === 'other-name' ? 'someone-else' : Object.keys(mw)[0];
+      if (g === 'defaults') e.endpoints.exclude = [];
+      if (g === 'no-on-error') delete e.on_error;
+      if (g === 'no-order') delete e.order;
+      if (g === 'other-order') e.order = 99;
+      if (g === 'open') e.on_error = 'fail_open';
+      if (g === 'exclude') e.endpoints.exclude = [e.endpoints.include[0]];
+      if (g === 'other-rule') e.config = { ...e.config, mode: e.config.mode === 'record' ? 'enforce' : 'record' };
+      if (g === 'extra-field') e.enabled = false;
+      policy = { ...policy, network_middlewares: mw };
+      if (g === 'drop') delete policy.network_middlewares;
+    }
+    out(JSON.stringify({ id: m.id, name: m.name, phase: 'Ready', policy: Object.keys(net).length ? { ...policy, network_policies: net } : policy, policy_source: m.policy_source }));
     return 0;
   }
   if (sub === 'upload') {
@@ -283,6 +311,22 @@ function sandbox(a) {
       if (mode === 'apikey') env.ANTHROPIC_API_KEY = 'fake';
       if (mode === 'baseurl') env.ANTHROPIC_BASE_URL = 'https://example.invalid';
       if (mode === 'bedrock') env.CLAUDE_CODE_USE_BEDROCK = '1';
+    }
+    // Denetim servisinin taklidi: FAKE_OS_RECORD_DIR verilmişse ve sandbox'ın politikasında denetim girdisi varsa, aday
+    // başlatılırken o sandbox'ın kayıt dosyası yazılır (gerçekte servis yazar). FAKE_OS_RECORD: ok (varsayılan: bir model
+    // isteği ve yanıtı, bir reddedilen istek), unanswered (yanıt satırı yok), dropped (ayrıca işaret dosyası), by-name
+    // (dosya adı sandbox kimliğinden türemez), none (dosya yok).
+    const recDir = process.env.FAKE_OS_RECORD_DIR;
+    if (recDir && m.policy.network_middlewares && (cmd.includes(osb.IMAGE_START) || cmd.includes(osb.IMAGE_CLAUDE_START))) {
+      const mode = process.env.FAKE_OS_RECORD || 'ok';
+      const cfg = Object.values(m.policy.network_middlewares)[0].config;
+      const route = cfg.routes.find(r => r.kind === 'model').id;
+      const line = o => JSON.stringify({ t: new Date().toISOString(), sandbox: m.name, ...o }) + '\n';
+      let text = line({ kind: 'request', request_id: 'r1', route, decision: 'allow' });
+      if (mode !== 'unanswered') text += line({ kind: 'response', request_id: 'r1', route, end: 'complete', complete_body: true, fields: { models: ['gpt-fake'], complete: true, usage: { input_tokens: 10, output_tokens: 5 } } });
+      text += line({ kind: 'request', request_id: 'r2', decision: 'deny', reason: 'route_not_allowed' });
+      if (mode !== 'none') fs.writeFileSync(path.join(recDir, (mode === 'by-name' ? 'x-' : '') + m.id + '.jsonl'), text, { mode: 0o600 });
+      if (mode === 'dropped') fs.writeFileSync(path.join(recDir, m.id + '.dropped'), line({ kind: 'dropped', what: 'response' }), { mode: 0o600 });
     }
     const wd = flag(a, '--workdir');
     const cwd = wd ? mapper(name)(wd) : path.join(boxDir(name), 'sandbox');

@@ -1,3 +1,6 @@
 # Gemini inceleme denemesinin istek ve çıktıları (claude/models/README.md, "Gemini inceleme ve danışma").
 # Depo açık olduğu için commit'lenmez: bir rapor henüz düzeltilmemiş bir zayıflığı anlatabilir.
 docs/model-denemeleri/
+
+# Denetim servisinin bağımlılıkları (claude/models/eval/guard: npm ci --ignore-scripts ile kurulur).
+node_modules/
