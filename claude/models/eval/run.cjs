@@ -8,6 +8,11 @@
 //     [--backend <windows|openshell>]  openshell: --openshell-image <imaj> --openshell-codex-home <klasör; yalnızca Codex adayı>
 //       [--openshell-distro <WSL dağıtımı, varsayılan Ubuntu; yalnızca Windows>]
 //       [--openshell-provider <sağlayıcı, varsayılan Codex adayında codex-eval, Claude adayında claude-eval>]
+//       [--guard <gateway'e kayıtlı denetim servisinin adı> --guard-rules <kural dosyası> --guard-record-dir <servisin
+//        kayıt klasörü>; yalnızca Linux, üçü birlikte]
+// --guard: aday sandbox'ına denetim servisini (eval/guard/) bağlar ve her denemenin istek kaydından sayıları sonuca
+// yazar (requestRecord). Varsayılan kapalıdır; verilmezse hiçbir şey değişmez. Çalıştırıcı servisi başlatmaz ve
+// gateway'e kaydetmez (README "Denetim servisi"). Kayıt hiçbir denemenin sonucunu değiştirmez.
 // --date: sonuç klasörünün adındaki gün (varsayılan bugün, UTC). Başka bir gün süren bir çalıştırma, başladığı günün
 // klasörüne bununla devam eder; ortam ve görev sürümü denetimleri aynen uygulanır. Gelecek bir gün reddedilir.
 // --stop-on-unmeasured: bir deneme "ölçülmedi" bitince sıradaki denemeye geçmez, 3 koduyla çıkar (kota koruması:
@@ -28,6 +33,7 @@ const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const { taskStats } = require('./stats.cjs');
 const { OpenShellSession, SB_WORK, LAST_MESSAGE } = require('./openshell.cjs');
+const guardAttach = require('./guard-attach.cjs');
 
 const ROOT = __dirname;
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -45,7 +51,9 @@ const SPLITS = new Set(['dev', 'frozen']);
 // OpenShell sandbox'larında: Windows'ta WSL2'deki, Linux'ta aynı makinedeki; README "OpenShell arka ucu").
 const BACKENDS = new Set(['windows', 'openshell']);
 const OPENSHELL_FLAGS = { '--backend': 'backend', '--openshell-distro': 'openshellDistro', '--openshell-image': 'openshellImage',
-  '--openshell-provider': 'openshellProvider', '--openshell-codex-home': 'openshellCodexHome' };
+  '--openshell-provider': 'openshellProvider', '--openshell-codex-home': 'openshellCodexHome',
+  '--guard': 'guard', '--guard-rules': 'guardRules', '--guard-record-dir': 'guardRecordDir' };
+const GUARD_KEYS = ['guard', 'guardRules', 'guardRecordDir'];
 const IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/;
 
 function parseArgs(argv) {
@@ -129,7 +137,7 @@ function parseBackend(a) {
   const given = Object.values(OPENSHELL_FLAGS).filter(k => k !== 'backend' && a[k] !== undefined);
   const platform = testHooks.platform || process.platform;
   if (a.backend !== 'openshell') {
-    if (given.length) throw new Error('--openshell-* seçenekleri yalnızca --backend openshell ile kullanılır');
+    if (given.length) throw new Error('--openshell-* ve --guard* seçenekleri yalnızca --backend openshell ile kullanılır');
     // Linux'ta Codex'in kendi sandbox'ı ev klasörüne yazmayı kısıtlar ama okumayı kısıtlamaz (ölçüldü 2026-12-16: aday
     // ~/.codex/auth.json, özel görev seti ve ~/.ssh okunabildi); modelin komutlarında ağ kapalıdır ama codex süreci API'ye bağlanır
     // ve modelin gördüğü her şey modele gider. Bu yüzden Linux'ta Codex
@@ -157,6 +165,16 @@ function parseBackend(a) {
   a.openshellProvider = a.openshellProvider || (isClaude ? 'claude-eval' : 'codex-eval');
   if (!SLUG_RE.test(a.openshellProvider)) throw new Error('--openshell-provider geçerli bir sağlayıcı adı olmalı');
   if (typeof a.openshellImage !== 'string' || !IMAGE_RE.test(a.openshellImage)) throw new Error('--openshell-image <imaj> gerekir (ör. localhost/claude-kit-eval:2026-11-28)');
+  // Denetim servisi (varsayılan kapalı): üç seçenek birlikte verilir. Kayıt klasörü çalıştırıcının dosya sisteminden
+  // okunur, bu yüzden yalnızca Linux'ta (OpenShell ve servis aynı makinede). Kural dosyası guardFor'da okunur.
+  const guardGiven = GUARD_KEYS.filter(k => a[k] !== undefined);
+  if (guardGiven.length) {
+    if (guardGiven.length !== GUARD_KEYS.length) throw new Error('--guard, --guard-rules ve --guard-record-dir birlikte verilir');
+    if (platform !== 'linux') throw new Error('--guard yalnızca Linux\'ta kullanılır (denetim servisinin kayıt klasörü çalıştırıcıyla aynı makinede olmalı)');
+    if (!guardAttach.NAME_RE.test(a.guard)) throw new Error('--guard gateway\'e kayıtlı bir servis adı olmalı (küçük harf, rakam, "-" ve "_")');
+    const dirProblem = guardAttach.recordDirProblem(a.guardRecordDir);
+    if (dirProblem) throw new Error('--guard-record-dir: ' + dirProblem);
+  }
   if (isClaude) {
     if (a.openshellCodexHome !== undefined) throw new Error('--openshell-codex-home Claude adaylarında kullanılmaz (hesap kimliği yok; giriş belirtecini gateway tutar)');
     return;
@@ -499,8 +517,14 @@ function codexArgs(a, task, dir, lastMsgFile) {
 // Kullanıcı ayarları zaten yoktur (CODEX_HOME boş); Windows'taki yalıtım bayrakları yine verilir.
 const OPENSHELL_CODEX_ISOLATION = ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins',
   '-c', 'shell_environment_policy.inherit="core"'];
+// Denetim servisi bağlıyken Codex'in istek sıkıştırması kapatılır: Codex model isteğinin gövdesini varsayılan olarak
+// zstd ile sıkıştırır ve OpenShell sıkıştırılmış gövdeyi servise vermez (görüldü 2026-12-27, Codex 0.172.0); kural
+// gövdeyi okuyamadığı isteği reddeder. Bayrak yalnızca servis bağlıyken verilir: servissiz koşuların argümanları ve
+// ortam kaydı değişmez.
+const CODEX_GUARD_ARGS = ['--disable', 'enable_request_compression'];
+const openshellCodexIsolation = a => [...OPENSHELL_CODEX_ISOLATION, ...(a.guard !== undefined ? CODEX_GUARD_ARGS : [])];
 function openshellCodexArgs(a) {
-  return ['exec', '-m', a.model, ...OPENSHELL_CODEX_ISOLATION,
+  return ['exec', '-m', a.model, ...openshellCodexIsolation(a),
     '-c', `model_reasoning_effort="${a.effort}"`, '-c', `service_tier="${a.tier}"`,
     '--dangerously-bypass-approvals-and-sandbox', '-C', SB_WORK, '--skip-git-repo-check', '--ephemeral', '--json',
     ...(a.cyber ? ['--cyber-access-program', a.cyber] : []),
@@ -521,12 +545,26 @@ function readAccountId(codexHome) {
   return id;
 }
 
+// Denetim servisi seçenekleri: kural dosyası bir kez okunur, koşunun modeli ve eforuyla doldurulur ve sınanır
+// (guard-attach.cjs loadRules). Seçenek verilmediyse null. Sonuç a'ya sayılamaz bir alan olarak bağlanır.
+function guardFor(a) {
+  if (a.guard === undefined) return null;
+  if (!a.guardLoaded) {
+    let rules;
+    try { rules = guardAttach.loadRules(a.guardRules, { model: a.model, effort: a.effort }); } catch (e) { throw new Error('--guard-rules: ' + e.message); }
+    Object.defineProperty(a, 'guardLoaded', { value: { name: a.guard, rules, recordDir: a.guardRecordDir }, enumerable: false, configurable: true });
+  }
+  return a.guardLoaded;
+}
+
 // OpenShell oturumu a.openshell'e sayılamaz (enumerable olmayan) bir alan olarak bağlanır: hiçbir JSON kaydına girmez.
 function attachOpenShell(a) {
   const make = testHooks.openshellSession || (o => new OpenShellSession(o));
   const isClaude = a.provider === 'claude';
+  const guard = guardFor(a);
   const session = make({ distro: a.openshellDistro, platform: testHooks.platform, image: a.openshellImage, provider: a.openshellProvider,
-    agent: isClaude ? 'claude' : 'codex', ...(isClaude ? {} : { accountId: readAccountId(a.openshellCodexHome) }), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX });
+    agent: isClaude ? 'claude' : 'codex', ...(isClaude ? {} : { accountId: readAccountId(a.openshellCodexHome) }), hiddenDir: HIDDEN_DIR, resultsMax: RESULTS_MAX,
+    ...(guard ? { guard } : {}), ...(testHooks.recordSettleMs !== undefined ? { recordSettleMs: testHooks.recordSettleMs } : {}) });
   Object.defineProperty(a, 'openshell', { value: session, enumerable: false, configurable: true });
   return session;
 }
@@ -1455,6 +1493,8 @@ function evaluate(a, task, outDir) {
     if (ctx.modelRan) result.errorAfterModel = true;
   }
   if (ctx.osCleanup && ctx.osCleanup.length) markCleanup(result, ctx.osCleanup);
+  // Denetim servisi bağlıysa o denemenin istek kaydından sayılar (yalnızca veri; sonucu değiştirmez).
+  if (ctx.requestRecord) result.requestRecord = ctx.requestRecord;
   // Zaman aşımından sonra codex'in alt süreci klasörü bir süre tutabilir (Windows'ta EBUSY).
   // rmSync bağlantıları izlemez: bağlantının kendisini siler, hedefini değil.
   try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch { result.leftoverDir = work; }
@@ -1493,6 +1533,7 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
         timeoutSec: task.timeoutSec || 600, work, maxBuffer: CAPTURE_MAX[isClaude ? 'claude' : 'codex'], onStart: () => { ctx.modelRan = true; } });
       // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
       if (osRun.cleanupError) ctx.osCleanup = [osRun.cleanupError];
+      if (osRun.requestRecord) ctx.requestRecord = osRun.requestRecord;
       if (osRun.envError) return { id: task.id, run: task.run || 1, kind: task.kind, environmentError: `OpenShell: ${osRun.envError}; not a model result.`, pass: null };
       ({ r, durationMs } = osRun);
     } else {
@@ -1721,7 +1762,7 @@ const ENV_FIELDS = ['runner', 'taskSet', 'codexWindowsSandbox', 'codexAuthStore'
 
 // Çalıştırıcının yüklediği kaynak dosyalar (bu klasörde; testler ve yardımcılar hariç). run.cjs'e yeni bir yerel
 // require eklenirse buraya da eklenir (run.test.cjs denetler).
-const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs'];
+const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs', 'guard-attach.cjs', 'guard/rules.cjs'];
 function runnerDigest() {
   const h = crypto.createHash('sha256');
   for (const f of [...RUNNER_FILES].sort()) {
@@ -1836,7 +1877,7 @@ function isolationRecord(a) {
       claudePermissions: 'bypassed (--permission-mode bypassPermissions); isolation by OpenShell', args };
   }
   if (a.backend === 'openshell') {
-    const args = [...OPENSHELL_CODEX_ISOLATION];
+    const args = openshellCodexIsolation(a);
     return { codexIgnoreUserConfig: args.includes('--ignore-user-config'), codexIgnoreRules: args.includes('--ignore-rules'),
       codexSandbox: 'bypassed (--dangerously-bypass-approvals-and-sandbox); isolation by OpenShell', args };
   }
@@ -2065,6 +2106,8 @@ function summaryOf({ a, stamp, taskVersions, results, tasks, environment }) {
 // hatayla bitirir.
 function main() {
   const a = parseArgs(process.argv.slice(2));
+  // Kural dosyası deneme koşusunda (--dry-run) da okunup sınanır.
+  guardFor(a);
   if (a.backend === 'openshell' && !a.dryRun) attachOpenShell(a);
   let failure = null;
   try { mainRun(a); } catch (e) { failure = e; }
@@ -2178,5 +2221,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, cli, closeFailure, endedWithoutCheck, resultDirName, STOPPED_EXIT, checkDate, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, guardFor, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

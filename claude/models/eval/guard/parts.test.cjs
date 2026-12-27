@@ -47,6 +47,87 @@ test('OpenAI Responses akışı: model, efor, katman, erişim programı, kullan�
     tool_usage: { web_search: 0 }, tool_types: ['namespace'], format: 'sse' });
 });
 
+test('içerik türü başlığı olmayan yanıt: biçim gövdenin başından anlaşılır (canlıda görülen Codex yanıtı böyledir)', () => {
+  const text = sse([['response.created', { type: 'response.created', response: { model: 'model-x', status: 'in_progress' } }],
+    ['response.completed', { type: 'response.completed', response: { model: 'model-x', status: 'completed', service_tier: 'default', usage: { input_tokens: 4, output_tokens: 2 } } }]]);
+  const want = { models: ['model-x'], complete: true, events: 2, service_tier: 'default', status: 'completed', usage: { input_tokens: 4, output_tokens: 2 }, format: 'sse', format_from: 'body' };
+  // Başlık hiç yok, boş ya da yalnızca boşluk; parça boyu ne olursa olsun (tek baytlık parçalar dahil).
+  for (const ct of [undefined, '', '  ']) for (const size of [1, 5, 4096]) assert.deepStrictEqual(feed(reader('openai-responses', ct), text, size), want, JSON.stringify([ct, size]));
+  // Baştaki BOM ve boş satırlar, yorum satırı (":") ve data ile başlayan akış da olay akışıdır.
+  for (const pre of ['\uFEFF', '\r\n\n', ': ping\n\n']) assert.deepStrictEqual(feed(reader('openai-responses', ''), pre + text, 3).models, ['model-x'], JSON.stringify(pre));
+  assert.strictEqual(feed(reader('openai-responses', ''), 'data: ' + JSON.stringify({ type: 'response.completed', response: { model: 'model-y' } }) + '\n\n', 2).format, 'sse');
+  // Akışsız bir JSON gövdesi (hata yanıtı) da başından tanınır.
+  assert.deepStrictEqual(feed(reader('openai-responses', ''), ' ' + JSON.stringify({ error: { code: 'usage_limit_reached', message: 'x' } }), 4),
+    { models: [], complete: false, error_type: 'usage_limit_reached', format: 'json', format_from: 'body' });
+  // Tanınmayan bir baş, yalnızca boşluk ya da boş gövde okunmaz; olay akışına benzeyen ama öyle başlamayan metin de.
+  for (const body of ['<html>event: x', '', '   \n', 'x'.repeat(2000), 'eventually: {}', 'datum']) {
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), body, 3), { models: [], complete: false, format: 'unread' }, JSON.stringify(body.slice(0, 20)));
+  }
+  // Başlık varsa o geçerlidir: başka bir tür bildiren yanıt, gövdesi olay akışına benzese de okunmaz.
+  assert.deepStrictEqual(feed(reader('openai-responses', 'text/html'), text, 64), { models: [], complete: false, format: 'unread' });
+  assert.strictEqual(feed(reader('openai-responses', 'text/event-stream'), text, 64).format_from, undefined);
+});
+
+test('başlıksız yanıt: baştaki BOM ayrıştırıcıya verilmez; olay akışından önce yalnızca boş satır, JSON\'dan önce her boşluk atlanır', () => {
+  const done = { type: 'response.completed', response: { model: 'model-y', status: 'completed', service_tier: 'default' } };
+  const dataFirst = 'data: ' + JSON.stringify(done) + '\n\n';
+  const read = { models: ['model-y'], complete: true, events: 1, service_tier: 'default', status: 'completed', format: 'sse', format_from: 'body' };
+  const unread = { models: [], complete: false, format: 'unread' };
+  for (const size of [1, 2, 3, 4096]) {
+    // BOM'dan hemen sonra gelen ilk alan da okunur (BOM alan adına yapışmaz).
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF' + dataFirst, size), read, 'BOM + data ' + size);
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF\r\n\n' + dataFirst, size), read, 'BOM + boş satır + data ' + size);
+    // Olay adını yalnızca event satırı taşıyorsa o satır da kaybolmaz.
+    assert.deepStrictEqual(feed(reader('anthropic', ''), '\uFEFFevent: message_start\ndata: {"message":{"model":"model-a"}}\n\n', size).models, ['model-a'], 'BOM + event ' + size);
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF' + JSON.stringify({ error: { code: 'usage_limit_reached', message: 'x' } }), size),
+      { models: [], complete: false, error_type: 'usage_limit_reached', format: 'json', format_from: 'body' }, 'BOM + JSON ' + size);
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF \t\r\n' + JSON.stringify({ object: 'response', model: 'model-y', status: 'completed' }), size).models, ['model-y'], 'BOM + boşluk + JSON ' + size);
+    // Alan adından önce boşluk ya da sekme olan satır olay akışı alanı değildir: böyle başlayan gövde okunmaz,
+    // sonraki satırları olay akışına benzese de.
+    for (const pre of [' ', '\t', '\n  ', '  id: 1\n']) assert.deepStrictEqual(feed(reader('openai-responses', ''), pre + dataFirst, size), unread, JSON.stringify(pre) + ' ' + size);
+  }
+  // Sıkıştırılmış (çözülmemiş) bir gövde hiçbir başa benzemez. Ham baytlar verilir (feed bir Buffer'ı olduğu gibi kopyalar).
+  for (const magic of [[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3], [0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58]]) {
+    const raw = Buffer.concat([Buffer.from(magic), Buffer.from(dataFirst)]);
+    assert.ok(Buffer.from(raw).subarray(0, magic.length).equals(Buffer.from(magic)));
+    for (const size of [1, 4, 4096]) assert.deepStrictEqual(feed(reader('openai-responses', ''), raw, size), unread, magic[0] + ' ' + size);
+  }
+});
+
+test('başlıksız yanıt: karar yalnızca ilk 512 bayta bakar ve parçalanmaya bağlı değildir', () => {
+  const dataFirst = 'data: ' + JSON.stringify({ type: 'response.completed', response: { model: 'model-y' } }) + '\n\n';
+  const json = JSON.stringify({ object: 'response', model: 'model-y' });
+  const cases = [['\n'.repeat(507) + dataFirst, 'sse'], ['\n'.repeat(508) + dataFirst, 'unread'], ['\n'.repeat(600) + dataFirst, 'unread'],
+    [' '.repeat(511) + json, 'json'], [' '.repeat(512) + json, 'unread'], ['\uFEFF' + '\n'.repeat(504) + dataFirst, 'sse'], ['\uFEFF' + '\n'.repeat(505) + dataFirst, 'unread']];
+  for (const [body, format] of cases) {
+    for (const size of [1, 5, 511, 512, 513, 4096]) {
+      const f = feed(reader('openai-responses', ''), body, size);
+      assert.deepStrictEqual([f.format, f.models], [format, format === 'unread' ? [] : ['model-y']], body.length + ' bayt, parça ' + size);
+    }
+  }
+});
+
+test('boş parçalar okuyucuda birikmez', () => {
+  const text = 'data: ' + JSON.stringify({ type: 'response.completed', response: { model: 'model-y' } }) + '\n\n';
+  const realConcat = Buffer.concat;
+  let joined = 0;
+  Buffer.concat = (list, n) => { joined += list.length; return realConcat(list, n); };
+  try {
+    for (const [ct, body, format] of [['', text, 'sse'], ['', JSON.stringify({ object: 'response', model: 'model-y' }), 'json'], ['application/json', JSON.stringify({ object: 'response', model: 'model-y' }), 'json']]) {
+      joined = 0;
+      const rd = reader('openai-responses', ct);
+      rd.push(Buffer.from(body.slice(0, 2)));
+      for (let i = 0; i < 2000; i++) rd.push(Buffer.alloc(0));
+      rd.push(Buffer.from(body.slice(2)));
+      for (let i = 0; i < 2000; i++) rd.push(Buffer.alloc(0));
+      rd.end();
+      const f = rd.fields();
+      assert.deepStrictEqual([f.format, f.models], [format, ['model-y']], JSON.stringify(ct));
+      assert.ok(joined <= 8, 'birleştirilen parça sayısı ' + joined + ' (' + JSON.stringify(ct) + ')');
+    }
+  } finally { Buffer.concat = realConcat; }
+});
+
 test('yanıtta iki ayrı model görülürse ikisi de kayda girer', () => {
   const text = sse([['response.created', { type: 'response.created', response: { model: 'model-x' } }], ['response.completed', { type: 'response.completed', response: { model: 'model-y' } }]]);
   assert.deepStrictEqual(feed(reader('openai-responses', 'text/event-stream'), text, 64).models, ['model-x', 'model-y']);
@@ -351,6 +432,8 @@ test('kayıt: bir yanıt satırı yalnızca bir yer geri verir; araya giren redd
   assert.throws(() => { for (let i = 0; i < 500; i++) { rec.write('sb-1', { kind: 'request', decision: 'deny', i }); denied++; } }, e => e.code === 'RECORD_FULL');
   assert.ok(denied > 5, 'reddedilen satır ' + denied);
   assert.ok(fs.statSync(file).size <= 6000 - 4 * 300, 'bekleyen dört yanıtın yeri boş kalmalı');
+  // Alt sınır: gelen yanıt kendi yerini geri vermiştir; vermeseydi dosya beş yanıtlık yerin altında kalırdı.
+  assert.ok(fs.statSync(file).size > 6000 - 5 * 300, 'gelen yanıt ayrılan bir yeri geri vermeli');
   // Kalan dört yanıtın hepsi (sınırına kadar büyük olsa da) yazılır.
   for (let i = 0; i < 4; i++) rec.write('sb-1', { kind: 'response', pad: 'x'.repeat(220) });
   assert.ok(fs.statSync(file).size <= 6000);

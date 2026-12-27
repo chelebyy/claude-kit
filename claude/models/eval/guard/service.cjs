@@ -148,8 +148,10 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       const code = reason && REASON.test(reason) ? reason : reason ? 'denied' : null;
       const out = { kind: 'request', ...s.base, ...line, decision: code && !recordOnly ? 'deny' : 'allow' };
       if (code) { out[recordOnly ? 'would_deny' : 'reason'] = code; if (detail) out.detail = safeText(detail, 160); }
+      // Yazılamayan istek satırı için de kalıcı işaret bırakılır: reddedilen bu isteğin kayıtta satırı olmaz, kaydın
+      // eksik olduğu yalnızca işaretten anlaşılır.
       try { put(s.sandboxId, out); } catch (e) {
-        log('record write failed: ' + safeText(e.message, 120));
+        lost(s.sandboxId, 'request', e);
         stream.write({ deny: { diagnostics: { reason_code: 'record_failed' } } }); finish(); return;
       }
       if (code && !recordOnly) { stream.write({ deny: { diagnostics: { reason_code: code } } }); finish(); } else pass();
@@ -209,7 +211,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       // sonra akış kapalıdır ve bu olay işlenmez.
       if (ev.session_end) {
         if (s && !decided && s.sandboxId !== undefined) {
-          try { put(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, reason: lower(ev.session_end.reason) }); }
+          try { put(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, sandbox: (s.base || {}).sandbox, reason: lower(ev.session_end.reason) }); }
           catch (e) { lost(s.sandboxId, 'request_end', e); }
         }
         finish();

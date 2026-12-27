@@ -233,6 +233,26 @@ const SSE = 'event: message_start\ndata: {"type":"message_start","message":{"mod
   'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"gizli çıktı"}}\n\n' +
   'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n';
 
+test('içerik türü başlığı olmayan model yanıtının alanları da kayda girer', async t => {
+  const s = await start(t);
+  const c = session(s.hooks, 'EvaluateHttpResponseHook');
+  const pre = resPreflight();
+  pre.preflight.response.headers = pre.preflight.response.headers.filter(h => h.name !== 'content-type');
+  c.send(pre);
+  assert.ok((await c.next()).data.preflight_result.inspect.duplex);
+  c.send({ begin: {} });
+  assert.ok((await c.next()).data.output_start);
+  const bytes = Buffer.from(SSE);
+  const out = [];
+  for (let i = 0; i < bytes.length; i += 3) { c.send({ input_chunk: { data: bytes.subarray(i, i + 3) } }); out.push((await c.next()).data.output_chunk.data); }
+  assert.ok(Buffer.concat(out).equals(bytes), 'yanıt bayt bayt aynı');
+  c.send({ input_end: {} });
+  assert.ok((await c.next()).data.finish);
+  const [line] = s.records('sb-1');
+  assert.strictEqual(line.content_type, undefined);
+  assert.deepStrictEqual(line.fields, { models: ['model-a'], complete: true, events: 4, usage: { input_tokens: 3, output_tokens: 9 }, service_tier: 'standard', stop_reason: 'end_turn', format: 'sse', format_from: 'body' });
+});
+
 test('model yanıtı parça parça ve değişmeden iletilir; kayda çıkarılmış alanlar girer', async t => {
   const s = await start(t);
   const c = session(s.hooks, 'EvaluateHttpResponseHook');
@@ -578,6 +598,19 @@ test('yanıt satırı kendi sınırını aşarsa önce ayrıntı, sonra okunan a
   assert.deepStrictEqual(lines.map(l => [l.kind, l.route, l.end, l.line_truncated, 'fields' in l, 'headers' in l]), [['response', 'messages', 'complete', true, false, false]]);
 });
 
+test('istek satırı yazılamazsa istek reddedilir ve işaret bırakılır', () => {
+  const dropped = [];
+  const rec = { write() { throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' }); }, noteDropped(id, what) { dropped.push([id, what]); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', pingPreflight(spec()));
+  assert.deepStrictEqual(st.out.map(m => m.deny && m.deny.diagnostics.reason_code), ['record_failed']);
+  // Reddedilen isteğin kayıtta satırı yoktur; kaydın eksik olduğu yalnızca bu işaretten anlaşılır.
+  assert.deepStrictEqual(dropped, [['sb-1', 'request']]);
+  assert.ok(st.closed);
+});
+
 test('istek sonu satırı yazılamazsa işaret bırakılır', () => {
   const dropped = [];
   const rec = { write() { throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' }); }, noteDropped(id, what) { dropped.push([id, what]); } };
@@ -588,4 +621,14 @@ test('istek sonu satırı yazılamazsa işaret bırakılır', () => {
   st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
   assert.deepStrictEqual(dropped, [['sb-1', 'request_end']]);
   assert.ok(st.closed);
+});
+
+test('istek sonu satırı sandbox adını taşır: çalıştırıcı kaydı ilk satırdaki addan bulabilsin', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight());
+  st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
+  // 'box': reqPreflight'ın bağlamında verilen sandbox adı.
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.sandbox, l.request_id]), [['request_end', 'box', 'req-1']]);
 });
