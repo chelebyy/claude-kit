@@ -219,6 +219,71 @@ test('geçersiz kuralla gelen istek reddedilir', async t => {
   assert.strictEqual((await c.next()).data.deny.diagnostics.reason_code, 'config_invalid');
 });
 
+test('karar verilmeden kapanan akış da istek sonu satırı bırakır: oturum sonu olayı gelmese de istek kayıttan kaybolmaz', () => {
+  const headFail = { request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: 'probe=1' }, headers: [{ name: 'x-other', value: '1' }] } };
+  // Akışın üç kapanma yolu; her birinde gövdesi beklenen istek (record kipi, baş şartına takılmış) tek bir satır bırakır.
+  for (const [event, reason] of [['end', 'stream_end'], ['error', 'stream_error'], ['cancelled', 'stream_cancelled']]) {
+    const { h, lines } = direct();
+    const st = fakeStream();
+    h.requestHook(st);
+    st.emit('data', reqPreflight(headFail, spec('record')));
+    assert.ok(st.out[0].preflight_result.inspect.whole_body, event);
+    st.emit(event, new Error('kapandı'));
+    // Satır, isteğin başında görülenleri de taşır: hedef, sorgu, başlık adları, isteği yapan ikili, kuralın ilk nedeni.
+    assert.deepStrictEqual(lines.map(l => [l.kind, l.reason, l.route, l.would_deny, l.path, l.query, l.header_names, l.binary, l.request_id, l.sandbox, l.decision]),
+      [['request_end', reason, 'messages', 'query_not_allowed', '/v1/messages', 'probe=1', ['x-other'], '/usr/bin/tool', 'req-1', 'box', undefined]], event);
+    // Aynı akışta ikinci bir kapanma olayı ya da geç gelen gövde ikinci satır yazmaz.
+    st.emit('cancelled'); st.emit('error', new Error('yine')); st.emit('end');
+    st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+    assert.strictEqual(lines.length, 1, event);
+  }
+  // Baş şartına takılmamış, gövdesi beklenen istek de (iki kipte) satır bırakır; "reddedilecek" işareti taşımaz.
+  for (const mode of ['record', 'enforce']) {
+    const { h, lines } = direct();
+    const st = fakeStream();
+    h.requestHook(st);
+    st.emit('data', reqPreflight({}, spec(mode)));
+    st.emit('end');
+    assert.deepStrictEqual(lines.map(l => [l.kind, l.reason, l.route, l.would_deny, l.path]), [['request_end', 'stream_end', 'messages', undefined, '/v1/messages']], mode);
+    assert.ok(st.closed);
+  }
+  // Oturum sonu olayı geldiyse satırı o yazar; ardından kapanan akış ikinci satır yazmaz.
+  {
+    const { h, lines } = direct();
+    const st = fakeStream();
+    h.requestHook(st);
+    st.emit('data', reqPreflight(headFail, spec('record')));
+    st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
+    st.emit('end');
+    assert.deepStrictEqual(lines.map(l => [l.kind, l.reason, l.query, l.header_names]), [['request_end', 'downstream_disconnect', 'probe=1', ['x-other']]]);
+  }
+  // Kararı verilmiş istekte kapanan akış satır yazmaz; hiç istek görmemiş akış da yazmaz.
+  {
+    const { h, lines } = direct();
+    const st = fakeStream();
+    h.requestHook(st);
+    st.emit('data', reqPreflight({}, spec('record')));
+    st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+    st.emit('end'); st.emit('error', new Error('geç'));
+    assert.deepStrictEqual(lines.map(l => l.kind), ['request']);
+    const empty = fakeStream();
+    h.requestHook(empty);
+    empty.emit('end'); empty.emit('cancelled');
+    assert.strictEqual(lines.length, 1);
+  }
+});
+
+test('kapanan akışın istek sonu satırı yazılamazsa işaret bırakılır', () => {
+  const dropped = [];
+  const rec = { write() { throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' }); }, noteDropped(id, what) { dropped.push([id, what]); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight({}, spec('record')));
+  st.emit('cancelled');
+  assert.deepStrictEqual(dropped, [['sb-1', 'request_end']]);
+});
+
 test('isteğin nasıl bittiği kayda girer', async t => {
   const s = await start(t);
   const c = session(s.hooks, 'EvaluateHttpRequestHook');
@@ -482,7 +547,7 @@ test('record kipi: baş şartına takılan isteğin gövdesi gelmeden oturum bit
   st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
   assert.deepStrictEqual(lines.map(l => [l.kind, l.reason, l.route, l.would_deny, l.detail, l.request_id, l.sandbox]),
     [['request_end', 'downstream_disconnect', 'messages', 'header_not_allowed', 'x-other', 'req-1', 'box']]);
-  // Baş şartına takılmayan istekte istek sonu satırı yalnızca yolu taşır.
+  // Baş şartına takılmayan istekte istek sonu satırı "reddedilecek" işareti taşımaz.
   const ok = fakeStream();
   h.requestHook(ok);
   ok.emit('data', reqPreflight({}, spec('record')));

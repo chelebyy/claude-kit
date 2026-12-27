@@ -213,6 +213,18 @@ test('kayıt: sandbox kimliğinden bulunur ve sayılır; yorum yapılmaz', () =>
   assert.ok(!JSON.stringify(r).includes(d));
 });
 
+test('kayıt: karar verilmeden biten isteğin "reddedilecek" işareti de sayılır', () => {
+  const d = tmp();
+  const text = line({ kind: 'request', request_id: 'r1', sandbox: 'mev-aa-1', route: 'responses', decision: 'allow' })
+    + line({ kind: 'request_end', request_id: 'r2', sandbox: 'mev-aa-1', route: 'responses', reason: 'stream_end', would_deny: 'query_not_allowed' })
+    + line({ kind: 'request_end', request_id: 'r3', sandbox: 'mev-aa-1', route: 'responses', reason: 'downstream_disconnect' });
+  fs.writeFileSync(path.join(d, 'id-1.jsonl'), text);
+  const r = readRecord(d, { id: 'id-1', name: 'mev-aa-1', modelRoutes: ['responses'] });
+  // Biten istekler "total" içinde değildir (kararları yoktur); işaretleri ve nedenleri sayılır ki tek bir sayı
+  // ("wouldDeny") kuralın hiçbir isteği işaretlemediğini söyleyebilsin.
+  assert.deepStrictEqual([r.requests, r.requestEnds], [{ total: 1, allowed: 1, denied: 0, wouldDeny: 1, reasons: { query_not_allowed: 1 } }, 2]);
+});
+
 test('kayıt: işaret dosyası sayılır; dosya kimlikle bulunamazsa ilk satırdaki sandbox adıyla, tek ise bulunur', () => {
   const d = tmp();
   fs.writeFileSync(path.join(d, 'x-77.jsonl'), sample());

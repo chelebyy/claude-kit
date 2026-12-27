@@ -146,7 +146,21 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
     let line = null;       // kayda yazılacak istek satırı
     let ended = false;
     let decided = false;   // istek satırı yazıldı
+    let endNoted = false;  // istek sonu satırı yazıldı
     const finish = () => { if (!ended) { ended = true; stream.end(); } };
+    // Karar verilmeden biten istek (aday bağlantıyı kesti, politika reddetti, akış kapandı...): tek bir istek sonu satırı
+    // bırakır. Satır isteğin başında görülenleri de taşır (hedef, başlık adları, isteği yapan ikili, kural yolu): istek
+    // satırı hiç yazılmadığı için başka yerde görünmezler. Gövdesi beklenirken biten istek baş şartına takılmışsa
+    // (record kipi) o neden de satırda kalır. Kararı verilmiş istekte ve hiç istek görmemiş akışta bir şey yazılmaz.
+    const noteEnd = reason => {
+      if (endNoted || decided || !s || s.sandboxId === undefined) return;
+      endNoted = true;
+      const end = { kind: 'request_end', ...(s.base || {}), ...(line || {}), reason };
+      const head = pending && pending.head;
+      if (head) { end.would_deny = REASON.test(head.reason) ? head.reason : 'denied'; if (head.detail) end.detail = safeText(head.detail, 160); }
+      try { put(s.sandboxId, end); }
+      catch (e) { lost(s.sandboxId, 'request_end', e); }
+    };
     // Karar: reason null ise geçer. record kipinde reddedilmez; neden "would_deny" olarak kayda girer (force: kipten
     // bağımsız ret). Kayıt yazılamazsa istek geçmez (kip ne olursa olsun): kayıtsız geçen istek olmaz.
     const decide = (reason, detail, pass, force) => {
@@ -233,19 +247,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       }
       // Karar verilmeden gelen oturum sonu (aday bağlantıyı kesti, politika reddetti...): nedeni kayda girer. Karardan
       // sonra akış kapalıdır ve bu olay işlenmez.
-      if (ev.session_end) {
-        if (s && !decided && s.sandboxId !== undefined) {
-          const end = { kind: 'request_end', request_id: (s.base || {}).request_id, sandbox: (s.base || {}).sandbox, reason: lower(ev.session_end.reason) };
-          // Kural yolu ve, gövdesi beklenirken biten istek baş şartına takılmışsa, o neden de satırda kalır: istek
-          // satırı hiç yazılmadığı için başka yerde görünmez.
-          if (line && line.route !== undefined) end.route = line.route;
-          const head = pending && pending.head;
-          if (head) { end.would_deny = REASON.test(head.reason) ? head.reason : 'denied'; if (head.detail) end.detail = safeText(head.detail, 160); }
-          try { put(s.sandboxId, end); }
-          catch (e) { lost(s.sandboxId, 'request_end', e); }
-        }
-        finish();
-      }
+      if (ev.session_end) { noteEnd(lower(ev.session_end.reason)); finish(); }
     };
     stream.on('data', ev => {
       if (ended) return;
@@ -260,9 +262,10 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         if (!ended) { try { stream.write({ deny: { diagnostics: { reason_code: 'guard_error' } } }); } catch { /* akış kapanmış */ } finish(); }
       }
     });
-    stream.on('end', finish);
-    stream.on('error', () => { ended = true; });
-    stream.on('cancelled', () => { ended = true; });
+    // Oturum sonu olayı en iyi çabayla gönderilir: gelmeden kapanan akışta da bekleyen istek kayıtsız kalmaz.
+    stream.on('end', () => { noteEnd('stream_end'); finish(); });
+    stream.on('error', () => { noteEnd('stream_error'); ended = true; });
+    stream.on('cancelled', () => { noteEnd('stream_cancelled'); ended = true; });
   }
 
   function responseHook(stream) {
