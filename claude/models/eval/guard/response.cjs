@@ -150,9 +150,9 @@ const EVENT = { anthropic: anthropicEvent, 'openai-responses': openaiEvent };
 
 // Bir model yanıtının alan okuyucusu. kind: kuraldaki response değeri. contentType: yanıt başlığı.
 // push(parça) / end() çağrılır; fields() kayda girecek nesneyi verir.
-// İçerik türü başlığı hiç yoksa biçim gövdenin başından anlaşılır (fields().format_from: 'body'): canlıda görüldü
-// (2026-12-27), Codex'in model uç noktası olay akışını bu başlık olmadan gönderiyor. Başlık varsa o geçerlidir;
-// başka bir tür bildiren yanıt, gövdesi neye benzerse benzesin okunmaz.
+// İçerik türü başlığı hiç yoksa biçim gövdenin ilk SNIFF_BYTES baytından anlaşılır (fields().format_from: 'body'):
+// canlıda görüldü (2026-12-27), Codex'in model uç noktası olay akışını bu başlık olmadan gönderiyor. Başlık varsa o
+// geçerlidir; başka bir tür bildiren yanıt, gövdesi neye benzerse benzesin okunmaz.
 const SNIFF_BYTES = 512;
 const SSE_START = /^(?:event|data|id|retry):|^:/;
 function reader(kind, contentType) {
@@ -165,37 +165,56 @@ function reader(kind, contentType) {
   let failed = false;
   let oversized = false;
   let fromBody = false;
-  // Başlıksız yanıtın henüz karar verilmemiş ilk baytları (en çok SNIFF_BYTES); null: karar verildi ya da gerekmiyor.
-  let head = onEvent && !ct ? [] : null;
+  // Başlıksız yanıtın henüz karar verilmemiş ilk baytları (SNIFF_BYTES'tan az); null: karar verildi ya da gerekmiyor.
+  let head = onEvent && !ct ? Buffer.alloc(0) : null;
   const startSse = () => { sse = new SseReader((event, data) => { f.events = (f.events || 0) + 1; onEvent(f, event, data); }); };
   const takeJson = buf => { jsonBytes += buf.length; if (jsonBytes <= MAX_JSON_BYTES) json.push(buf); else { json = null; oversized = true; } };
+  const take = buf => { if (sse) sse.push(buf); else if (json) takeJson(buf); };
   if (onEvent && ct.startsWith('text/event-stream')) startSse();
   else if (onEvent && ct.startsWith('application/json')) json = [];
-  // Gövdenin başındaki BOM ve boşluklar atlanır; ilk anlamlı baytlar bir olay akışı alanıyla ("event:", "data:",
-  // "id:", "retry:" ya da yorum satırı ":") başlıyorsa olay akışı, "{" ile başlıyorsa JSON'dur; başka her şey okunmaz.
-  // final değilken karar için yeterli bayt yoksa beklenir.
-  const decide = final => {
-    const all = Buffer.concat(head);
-    let i = all.length >= 3 && all[0] === 0xef && all[1] === 0xbb && all[2] === 0xbf ? 3 : 0;
-    while (i < all.length && (all[i] === 0x20 || all[i] === 0x09 || all[i] === 0x0a || all[i] === 0x0d)) i++;
-    if (!final && all.length - i < 7 && all.length < SNIFF_BYTES) return;
+  // Gövdenin ilk baytlarından (pre: en çok SNIFF_BYTES) biçimi söyler: 'sse', 'json', 'unread' ya da henüz
+  // söylenemiyorsa null. Baştaki BOM atlanır. Olay akışı: boş satırlardan (CR, LF) sonra bir alan ("event:", "data:",
+  // "id:", "retry:") ya da yorum satırı (":"); alan adından önce boşluk ya da sekme olan satır alan değildir. JSON: her
+  // boşluktan sonra "{". Sonuç yalnızca gövdenin ilk SNIFF_BYTES baytına bağlıdır, parçalara nasıl bölündüğüne değil:
+  // erken verilen karar, daha çok bayt gelince değişmeyecek olandır.
+  const sniff = (pre, bom, last) => {
+    let line = bom;
+    while (line < pre.length && (pre[line] === 0x0a || pre[line] === 0x0d)) line++;
+    let any = line;
+    while (any < pre.length && (pre[any] === 0x20 || pre[any] === 0x09 || pre[any] === 0x0a || pre[any] === 0x0d)) any++;
+    if (any < pre.length && pre[any] === 0x7b) return 'json';
+    if (any === pre.length) return last ? 'unread' : null;
+    if (any !== line) return 'unread';
+    if (SSE_START.test(pre.subarray(line, line + 7).toString('latin1'))) return 'sse';
+    return last || pre.length - line >= 7 ? 'unread' : null;
+  };
+  // buf: yeni gelen parça (final ise boş). Karar verilince tutulan baş BOM'suz olarak, ardından parçanın kalanı
+  // okuyucuya verilir; karar verilemezse baş (SNIFF_BYTES'tan az bayt) tutulur.
+  const decide = (buf, final) => {
+    const room = SNIFF_BYTES - head.length;
+    const pre = buf.length ? Buffer.concat([head, buf.subarray(0, room)]) : head;
+    // Yarım gelmiş bir BOM (EF ya da EF BB) henüz karar verdirmez.
+    const partBom = !final && pre.length < 3 && pre.length > 0 && pre[0] === 0xef && (pre.length < 2 || pre[1] === 0xbb);
+    const bom = pre.length >= 3 && pre[0] === 0xef && pre[1] === 0xbb && pre[2] === 0xbf ? 3 : 0;
+    const format = partBom ? null : sniff(pre, bom, final || pre.length >= SNIFF_BYTES);
+    if (!format) { head = pre; return; }
     head = null;
-    const start = all.subarray(i, i + 7).toString('latin1');
-    if (SSE_START.test(start)) { fromBody = true; startSse(); sse.push(all); }
-    else if (start[0] === '{') { fromBody = true; json = []; takeJson(all); }
+    if (format === 'unread') return;
+    fromBody = true;
+    if (format === 'sse') startSse(); else json = [];
+    take(pre.subarray(bom));
+    if (buf.length > room) take(buf.subarray(room));
   };
   const guard = fn => { if (failed) return; try { fn(); } catch { failed = true; } };
   return {
     push(buf) {
-      guard(() => {
-        if (head) { head.push(Buffer.from(buf)); decide(false); }
-        else if (sse) sse.push(buf);
-        else if (json) takeJson(buf);
-      });
+      // Boş parça hiçbir şey taşımaz; tutulmaz ve ayrıştırıcıya verilmez.
+      if (!buf || !buf.length) return;
+      guard(() => { if (head) decide(buf, false); else take(buf); });
     },
     end() {
       guard(() => {
-        if (head) decide(true);
+        if (head) decide(Buffer.alloc(0), true);
         if (sse) sse.end();
         else if (json) {
           let d = null;

@@ -68,6 +68,62 @@ test('içerik türü başlığı olmayan yanıt: biçim gövdenin başından anl
   assert.strictEqual(feed(reader('openai-responses', 'text/event-stream'), text, 64).format_from, undefined);
 });
 
+test('başlıksız yanıt: baştaki BOM ayrıştırıcıya verilmez; olay akışından önce yalnızca boş satır, JSON\'dan önce her boşluk atlanır', () => {
+  const done = { type: 'response.completed', response: { model: 'model-y', status: 'completed', service_tier: 'default' } };
+  const dataFirst = 'data: ' + JSON.stringify(done) + '\n\n';
+  const read = { models: ['model-y'], complete: true, events: 1, service_tier: 'default', status: 'completed', format: 'sse', format_from: 'body' };
+  const unread = { models: [], complete: false, format: 'unread' };
+  for (const size of [1, 2, 3, 4096]) {
+    // BOM'dan hemen sonra gelen ilk alan da okunur (BOM alan adına yapışmaz).
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF' + dataFirst, size), read, 'BOM + data ' + size);
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF\r\n\n' + dataFirst, size), read, 'BOM + boş satır + data ' + size);
+    // Olay adını yalnızca event satırı taşıyorsa o satır da kaybolmaz.
+    assert.deepStrictEqual(feed(reader('anthropic', ''), '\uFEFFevent: message_start\ndata: {"message":{"model":"model-a"}}\n\n', size).models, ['model-a'], 'BOM + event ' + size);
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF' + JSON.stringify({ error: { code: 'usage_limit_reached', message: 'x' } }), size),
+      { models: [], complete: false, error_type: 'usage_limit_reached', format: 'json', format_from: 'body' }, 'BOM + JSON ' + size);
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), '\uFEFF \t\r\n' + JSON.stringify({ object: 'response', model: 'model-y', status: 'completed' }), size).models, ['model-y'], 'BOM + boşluk + JSON ' + size);
+    // Alan adından önce boşluk ya da sekme olan satır olay akışı alanı değildir: böyle başlayan gövde okunmaz,
+    // sonraki satırları olay akışına benzese de.
+    for (const pre of [' ', '\t', '\n  ', '  id: 1\n']) assert.deepStrictEqual(feed(reader('openai-responses', ''), pre + dataFirst, size), unread, JSON.stringify(pre) + ' ' + size);
+  }
+  // Sıkıştırılmış (çözülmemiş) bir gövde hiçbir başa benzemez.
+  assert.deepStrictEqual(feed(reader('openai-responses', ''), Buffer.from([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3]).toString('latin1'), 4), unread);
+});
+
+test('başlıksız yanıt: karar yalnızca ilk 512 bayta bakar ve parçalanmaya bağlı değildir', () => {
+  const dataFirst = 'data: ' + JSON.stringify({ type: 'response.completed', response: { model: 'model-y' } }) + '\n\n';
+  const json = JSON.stringify({ object: 'response', model: 'model-y' });
+  const cases = [['\n'.repeat(507) + dataFirst, 'sse'], ['\n'.repeat(508) + dataFirst, 'unread'], ['\n'.repeat(600) + dataFirst, 'unread'],
+    [' '.repeat(511) + json, 'json'], [' '.repeat(512) + json, 'unread'], ['\uFEFF' + '\n'.repeat(504) + dataFirst, 'sse'], ['\uFEFF' + '\n'.repeat(505) + dataFirst, 'unread']];
+  for (const [body, format] of cases) {
+    for (const size of [1, 5, 511, 512, 513, 4096]) {
+      const f = feed(reader('openai-responses', ''), body, size);
+      assert.deepStrictEqual([f.format, f.models], [format, format === 'unread' ? [] : ['model-y']], body.length + ' bayt, parça ' + size);
+    }
+  }
+});
+
+test('boş parçalar okuyucuda birikmez', () => {
+  const text = 'data: ' + JSON.stringify({ type: 'response.completed', response: { model: 'model-y' } }) + '\n\n';
+  const realConcat = Buffer.concat;
+  let joined = 0;
+  Buffer.concat = (list, n) => { joined += list.length; return realConcat(list, n); };
+  try {
+    for (const [ct, body, format] of [['', text, 'sse'], ['', JSON.stringify({ object: 'response', model: 'model-y' }), 'json'], ['application/json', JSON.stringify({ object: 'response', model: 'model-y' }), 'json']]) {
+      joined = 0;
+      const rd = reader('openai-responses', ct);
+      rd.push(Buffer.from(body.slice(0, 2)));
+      for (let i = 0; i < 2000; i++) rd.push(Buffer.alloc(0));
+      rd.push(Buffer.from(body.slice(2)));
+      for (let i = 0; i < 2000; i++) rd.push(Buffer.alloc(0));
+      rd.end();
+      const f = rd.fields();
+      assert.deepStrictEqual([f.format, f.models], [format, ['model-y']], JSON.stringify(ct));
+      assert.ok(joined <= 8, 'birleştirilen parça sayısı ' + joined + ' (' + JSON.stringify(ct) + ')');
+    }
+  } finally { Buffer.concat = realConcat; }
+});
+
 test('yanıtta iki ayrı model görülürse ikisi de kayda girer', () => {
   const text = sse([['response.created', { type: 'response.created', response: { model: 'model-x' } }], ['response.completed', { type: 'response.completed', response: { model: 'model-y' } }]]);
   assert.deepStrictEqual(feed(reader('openai-responses', 'text/event-stream'), text, 64).models, ['model-x', 'model-y']);
