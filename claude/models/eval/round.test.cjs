@@ -796,3 +796,155 @@ test('yeniden kullanım: özetteki "total" denetlenmeden günlüğe ve rapora gi
     assert.strictEqual(eventsOf('total-wider').find(e => e.event === 'reuse').total, 2);
   } finally { delete round.testHooks.today; t.done(); }
 });
+
+// --- Denetim servisi seçenekleri (guard, guardRecordDir, guardRules) ---
+// Servisli koşu yalnızca OpenShell arka ucunda ve Linux'ta çalışır; fake-run.test-helper.cjs OpenShell'i bilerek
+// çalıştırmaz. Bu yüzden buradaki testlerde run.cjs'in yerine küçük bir vekil başlar: argümanları gerçek run.cjs'in
+// denetiminden geçirir, kural dosyasını gerçek okuyucuyla okur ve run.cjs'in yazacağı biçimde bir özet bırakır
+// (iki deneme, ikisi de geçmiş; ortam kaydında kuralın özeti). Ölçülen round.cjs'in kendi davranışıdır.
+const GUARD_RULE = { version: 1, mode: 'record', routes: [{ id: 'messages', host: 'api.anthropic.com', method: 'POST', path: '/v1/messages', kind: 'model', response: 'anthropic',
+  body: { paths: ['model'], pins: { model: ['${model}'] }, require: ['model'] } }] };
+const SONNET = { model: 'claude-sonnet-5-5', effort: 'low' };
+function guardSetup(runs = [CLAUDE]) {
+  const t = setup(runs);
+  const recordDir = path.join(t.base, 'kayit');
+  fs.mkdirSync(recordDir, { mode: 0o700 });
+  const rules = path.join(t.base, 'kural.json');
+  fs.writeFileSync(rules, JSON.stringify(GUARD_RULE));
+  const stub = path.join(t.base, 'vekil.cjs');
+  fs.writeFileSync(stub, `'use strict';
+const fs = require('fs'), path = require('path');
+const run = require(${JSON.stringify(path.join(__dirname, 'run.cjs'))});
+run.testHooks.platform = 'linux';
+run.testHooks.registryPath = process.env.FAKE_REGISTRY;
+run.testHooks.today = '2026-12-01';
+const argv = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_RUN_LOG, JSON.stringify(argv) + '\\n');
+const a = run.parseArgs(argv);
+const rules = run.guardFor(a).rules;
+if (process.env.STUB_REWRITE) fs.writeFileSync(process.env.STUB_REWRITE, process.env.STUB_REWRITE_TEXT);
+const dir = path.join(a.resultsDir, run.resultDirName(a, a.date));
+fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ total: 2,
+  environment: { openshell: { guard: { middleware: a.guard, mode: rules.mode, rulesDigest: process.env.STUB_DIGEST || rules.digest } } },
+  tasks: [{ id: 'fix-pagination', run: 1, pass: true }, { id: 'fix-pagination', run: 2, pass: true }] }));
+`);
+  const more = { backend: 'openshell', openshellImage: 'localhost/claude-kit-eval:test', guard: 'eval-guard', guardRecordDir: 'kayit' };
+  const withRules = r => r.map(x => ({ ...x, guardRules: 'kural.json' }));
+  t.write(withRules(runs), more);
+  return { ...t, recordDir, rules, stub, more, withRules };
+}
+// Servisli tur: argüman denetimi Linux'ta yapılır, koşular vekille başlar.
+function goGuard(t, env = {}, ...args) {
+  const saved = { runner: round.testHooks.runner, platform: run.testHooks.platform, today: round.testHooks.today, runToday: run.testHooks.today };
+  round.testHooks.runner = t.stub; run.testHooks.platform = 'linux'; round.testHooks.today = '2026-12-01'; run.testHooks.today = '2026-12-01';
+  try { return go(t, env, ...args); } finally {
+    round.testHooks.runner = saved.runner; run.testHooks.platform = saved.platform;
+    for (const [k, o] of [['today', round.testHooks], ['runToday', run.testHooks]]) { if (saved[k] === undefined) delete o.today; else o.today = saved[k]; }
+  }
+}
+const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+
+test('denetim servisi: manifest alanları run.cjs seçeneklerine geçer; göreli yollar manifestin klasörüne göre çözülür', () => {
+  const t = guardSetup();
+  try {
+    const r = goGuard(t);
+    assert.deepStrictEqual([r.code, r.report.status, r.report.runs.map(x => [x.status, x.passed, x.total])], [0, 'done', [['done', 2, 2]]]);
+    const argv = calls(t)[0];
+    const val = flag => argv[argv.indexOf(flag) + 1];
+    assert.deepStrictEqual([val('--guard'), val('--guard-record-dir'), val('--guard-rules')], ['eval-guard', t.recordDir, t.rules]);
+    // Rapor ve günlük kural dosyasının ve kayıt klasörünün yolunu taşımaz.
+    const text = JSON.stringify(r.report) + fs.readFileSync(path.join(t.results, 'round-test-round.jsonl'), 'utf8');
+    assert.ok(!text.includes(t.base) && !text.includes('kural.json') && !text.includes('kayit'));
+  } finally { t.done(); }
+});
+
+test('denetim servisi: üç alan birlikte verilir; bozuk kural dosyası ve OpenShell dışı arka uç hiçbir şey çalışmadan reddedilir', () => {
+  const t = guardSetup([CLAUDE, SONNET]);
+  try {
+    const bad = (runs, more, re) => { t.write(runs, more); assert.throws(() => goGuard(t), re); };
+    // Servisli turda kuralı olmayan koşu; servissiz turda kuralı olan koşu; kayıt klasörü ya da adı eksik tur.
+    bad([{ ...CLAUDE, guardRules: 'kural.json' }, SONNET], t.more, /runs\[1\]: --guard, --guard-rules ve --guard-record-dir birlikte verilir/);
+    const { guard, guardRecordDir, ...plain } = t.more;
+    bad(t.withRules([CLAUDE]), plain, /runs\[0\]: --guard, --guard-rules ve --guard-record-dir birlikte verilir/);
+    bad(t.withRules([CLAUDE]), { ...plain, guard }, /birlikte verilir/);
+    bad(t.withRules([CLAUDE]), { ...plain, guardRecordDir }, /birlikte verilir/);
+    bad(t.withRules([CLAUDE]), { ...t.more, guard: 'Kötü/Ad' }, /kayıtlı bir servis adı/);
+    bad(t.withRules([CLAUDE]), { ...t.more, guardRecordDir: 'yok' }, /--guard-record-dir: does not exist/);
+    bad(t.withRules([CLAUDE]), { ...t.more, backend: undefined }, /yalnızca --backend openshell/);
+    bad([{ ...CLAUDE, guardRules: 7 }], t.more, /runs\[0\]\.guardRules/);
+    // Kural dosyası manifest okunurken doğrulanır: geçersiz kural ve olmayan dosya.
+    fs.writeFileSync(path.join(t.base, 'bozuk.json'), JSON.stringify({ ...GUARD_RULE, mode: 'enforce', routes: [{ ...GUARD_RULE.routes[0], body: { paths: ['model'] } }] }));
+    bad([{ ...CLAUDE, guardRules: 'bozuk.json' }], t.more, /runs\[0\]: --guard-rules: /);
+    bad([{ ...CLAUDE, guardRules: 'yok.json' }], t.more, /runs\[0\]: --guard-rules: /);
+    assert.deepStrictEqual(calls(t), [], 'hiçbir koşu başlamamalı');
+  } finally { t.done(); }
+});
+
+test('denetim servisi: kural dosyasının içeriği planın parçasıdır; tur başladıktan sonra değişirse tur sürmez', () => {
+  const t = guardSetup();
+  try {
+    assert.strictEqual(goGuard(t).code, 0);
+    const original = fs.readFileSync(t.rules);
+    // Manifest aynı, kural dosyası değişti (geçerli bir kural, başka bir içerik).
+    fs.writeFileSync(t.rules, JSON.stringify({ ...GUARD_RULE, mode: 'enforce' }));
+    assert.throws(() => goGuard(t), /manifest ya da bir denetim kural dosyası tur başladıktan sonra değişmiş/);
+    assert.throws(() => goGuard(t, {}, '--dry-run'), /tur başladıktan sonra değişmiş/);
+    assert.strictEqual(calls(t).length, 1, 'değişmiş kuralla koşu başlamamalı');
+    // Eski dosya geri konunca tur sürer.
+    fs.writeFileSync(t.rules, original);
+    assert.strictEqual(goGuard(t).code, 0);
+  } finally { t.done(); }
+});
+
+test('denetim servisi: servissiz turun plan özeti manifest dosyasının özetidir (eski turlar sürer)', () => {
+  const t = setup([CLAUDE]);
+  try {
+    assert.strictEqual(go(t, { FAKE_MODE_CLAUDE: 'claude-fix' }).code, 0);
+    assert.strictEqual(events(t)[0].manifest, sha(t.manifest));
+  } finally { t.done(); }
+  const g = guardSetup();
+  try {
+    assert.strictEqual(goGuard(g).code, 0);
+    assert.notStrictEqual(events(g)[0].manifest, sha(g.manifest));
+  } finally { g.done(); }
+});
+
+test('denetim servisi: kural dosyası tur sürerken değişirse sonraki koşu başlamaz', () => {
+  const t = guardSetup([CLAUDE, SONNET]);
+  try {
+    // İlk koşu sürerken (vekilin içinde) kural dosyası değişir.
+    const r = goGuard(t, { STUB_REWRITE: t.rules, STUB_REWRITE_TEXT: JSON.stringify({ ...GUARD_RULE, mode: 'enforce' }) });
+    assert.deepStrictEqual([r.code, r.report.status, r.report.runs.map(x => x.status)], [1, 'error', ['done', 'guard-rules-changed']]);
+    assert.match(r.errors, /runs\[1\] \(claude-sonnet-5-5\): kural dosyası tur başladıktan sonra değişmiş/);
+    assert.strictEqual(calls(t).length, 1, 'ikinci koşu başlamamalı');
+    const ev = events(t);
+    assert.deepStrictEqual(ev.filter(e => e.event === 'guard-rules-changed').map(e => [e.index, e.model]), [[1, 'claude-sonnet-5-5']]);
+    assert.ok(!ev.some(e => e.event === 'run-start' && e.index === 1));
+    assert.ok(!JSON.stringify([r.report, ev]).includes(t.base));
+  } finally { t.done(); }
+  // Dosya tur sürerken silinirse ya da geçersiz hale gelirse de sonraki koşu başlamaz; neden dosyanın yolunu taşımaz.
+  for (const text of ['', '{']) {
+    const u = guardSetup([CLAUDE, SONNET]);
+    try {
+      const r = goGuard(u, { STUB_REWRITE: u.rules, STUB_REWRITE_TEXT: text });
+      assert.deepStrictEqual([r.code, r.report.runs.map(x => [x.status, x.problem]), calls(u).length],
+        [1, [['done', undefined], ['guard-rules-changed', 'kural dosyası artık okunamıyor ya da geçerli değil']], 1]);
+      assert.ok(!r.errors.includes(u.base));
+    } finally { u.done(); }
+  }
+});
+
+test('denetim servisi: sonuç klasörü plandaki kuralı taşımıyorsa koşu bitmiş sayılmaz', () => {
+  const t = guardSetup();
+  try {
+    // Vekil, ortam kaydına başka bir kural özeti yazar: koşu, denetimle kendi okuması arasında değişen bir dosyayla ölçülmüş gibi.
+    const r = goGuard(t, { STUB_DIGEST: 'f'.repeat(64) });
+    assert.deepStrictEqual([r.code, r.report.status, r.report.runs.map(x => x.status)], [1, 'error', ['error']]);
+    assert.match(r.errors, /ortam kaydı plandaki denetim kuralını taşımıyor/);
+    assert.deepStrictEqual(events(t).filter(e => e.event === 'run-end').map(e => e.status), ['error']);
+    // Hata sağlayıcıyı durdurur: açılmadan yeniden başlamaz.
+    const again = goGuard(t);
+    assert.deepStrictEqual([again.report.runs.map(x => x.status), calls(t).length], [['waiting'], 1]);
+  } finally { t.done(); }
+});

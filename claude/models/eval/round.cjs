@@ -19,6 +19,11 @@
 // - Tur günlüğü: <sonuç kökü>/round-<ad>.jsonl (yalnızca eklenir): başlangıç, her koşunun başı ve sonu, durmalar.
 //   Manifest tur başladıktan sonra değişirse tur durur (plan, ilk denemeden önce sabittir). Çalıştırıcının deposu
 //   başka bir commit'e geçtiyse de durur (run.cjs ortamı değişmiş bir klasöre devam etmez).
+// - Denetim servisi (isteğe bağlı): tur düzeyinde "guard" (ağ geçidine kayıtlı servis adı) ve "guardRecordDir" (servisin
+//   kayıt klasörü), koşu düzeyinde "guardRules" (o koşunun kural dosyası) run.cjs'in --guard seçeneklerine geçer. Üçü
+//   birlikte verilir: bir tur ya bütün koşularıyla servislidir ya da hiç değildir. Kural dosyalarının içeriği de planın
+//   parçasıdır: özetleri tur başlarken sabitlenir; dosya sonradan değişirse tur sürmez. Kaydı bu betik okumaz ve
+//   puanlamaz (run.cjs sayıları deneme sonucuna yazar).
 // - Kısıtlı roller: kayıtta security, advisor ya da scene-author rolüyle onaylı bir Codex modelini bu betik
 //   başlatmaz. model-guard bu modelleri komut metnindeki adlarından tanır; manifest dosyasını görmez.
 // Ayrıntılar: claude/models/README.md, "Ölçüm turu"
@@ -28,6 +33,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const run = require('./run.cjs');
+const guardAttach = require('./guard-attach.cjs');
 
 const RUN = path.join(__dirname, 'run.cjs');
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -47,12 +53,12 @@ const testHooks = {};
 const today = () => testHooks.today || new Date().toISOString().slice(0, 10);
 
 // Manifest alanları. Tur düzeyi: bütün koşularda ortak. Koşu düzeyi: modele özgü.
-const ROUND_KEYS = ['name', 'tasks', 'results', 'split', 'repeats', 'backend', 'untrusted', 'openshellImage', 'openshellDistro', 'runs'];
-const RUN_KEYS = ['model', 'effort', 'tier', 'cyber', 'task', 'openshellProvider', 'openshellCodexHome', 'codexWindowsSandbox', 'codexAuthStore', 'reuse'];
+const ROUND_KEYS = ['name', 'tasks', 'results', 'split', 'repeats', 'backend', 'untrusted', 'openshellImage', 'openshellDistro', 'guard', 'guardRecordDir', 'runs'];
+const RUN_KEYS = ['model', 'effort', 'tier', 'cyber', 'task', 'openshellProvider', 'openshellCodexHome', 'codexWindowsSandbox', 'codexAuthStore', 'guardRules', 'reuse'];
 // Dosya yolu taşıyan koşu alanları (göreli yol manifest dosyasının klasörüne göre çözülür).
-const RUN_PATHS = new Set(['openshellCodexHome']);
+const RUN_PATHS = new Set(['openshellCodexHome', 'guardRules']);
 const RUN_FLAGS = { tier: '--tier', cyber: '--cyber-access-program', task: '--task', openshellProvider: '--openshell-provider',
-  openshellCodexHome: '--openshell-codex-home', codexWindowsSandbox: '--codex-windows-sandbox', codexAuthStore: '--codex-auth-store' };
+  openshellCodexHome: '--openshell-codex-home', codexWindowsSandbox: '--codex-windows-sandbox', codexAuthStore: '--codex-auth-store', guardRules: '--guard-rules' };
 
 const isObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const str = (v, what) => { if (typeof v !== 'string' || !v || v.startsWith('-') || /[\0\r\n]/.test(v)) throw new Error(`${what}: boş olmayan, '-' ile başlamayan tek satırlık bir metin olmalı`); return v; };
@@ -94,7 +100,7 @@ function restrictedRole(registry, model) {
 
 // Manifesti okur ve doğrular; her koşunun run.cjs argümanlarını kurar. Hiçbir koşu başlamadan önce bütün koşular
 // run.cjs'in kendi argüman denetiminden (parseArgs) geçer: bozuk bir koşu, öncekiler kota harcadıktan sonra değil,
-// en başta durdurur. Göreli yollar (tasks, results, reuse, openshellCodexHome) manifest dosyasının klasörüne göre
+// en başta durdurur. Göreli yollar (tasks, results, reuse, openshellCodexHome, guardRecordDir, guardRules) manifest dosyasının klasörüne göre
 // çözülür: tur hangi klasörden başlatılırsa başlatılsın aynı sonuç köküne ve aynı tur günlüğüne gider.
 function loadManifest(file) {
   const raw = readCapped(file, MANIFEST_MAX, 'manifest');
@@ -117,6 +123,10 @@ function loadManifest(file) {
     if (typeof m.untrusted !== 'boolean') throw new Error('manifest.untrusted: true ya da false olmalı');
     if (m.untrusted) common.push('--untrusted');
   }
+  // Denetim servisi: ad ve kayıt klasörü turun bütün koşularında ortaktır; kural dosyası koşuya özgüdür (sağlayıcıya göre
+  // değişir). Üçünün birlikte verilmesini run.cjs denetler: servisli bir turda kuralı olmayan koşu reddedilir.
+  if (m.guard !== undefined) common.push('--guard', str(m.guard, 'manifest.guard'));
+  if (m.guardRecordDir !== undefined) common.push('--guard-record-dir', rel(m.guardRecordDir, 'manifest.guardRecordDir'));
   if (!Array.isArray(m.runs) || !m.runs.length) throw new Error('manifest.runs: en az bir koşu olmalı');
   if (m.runs.length > 64) throw new Error('manifest.runs: en çok 64 koşu');
   // Kayıt run.cjs'in okuduğu yerden okunur (hesabın gerçek ev klasörü); okunamazsa tur başlamaz. run.cjs'in hata
@@ -136,13 +146,36 @@ function loadManifest(file) {
     // "reuse" modeli başlatmaz (yalnızca bitmiş bir sonuç klasörünü okur), bu yüzden kısıtlı rol ona engel değildir.
     const role = reuse ? null : restrictedRole(registry, parsed.model);
     if (role) throw new Error(`${at}: ${parsed.model} kayıtta ${role} rolünde; bu roldeki modelin ölçümünü tur betiği başlatmaz (model-guard manifest dosyasını görmez). Koşuyu kullanıcı run.cjs ile kendisi başlatır (--date ve --stop-on-unmeasured ile); bitmiş sonuç klasörü, planlanan denemelerin tamamını ve yalnızca onları taşıyorsa "reuse" ile gösterilebilir`);
-    return { index: i, argv, parsed, provider: parsed.provider, model: parsed.model, effort: parsed.effort, reuse };
+    // Kural dosyası burada bir kez okunur ve doğrulanır (run.cjs'in okuyucusuyla); özeti planın parçası olur.
+    let rulesDigest = null;
+    if (parsed.guard !== undefined) { try { rulesDigest = run.guardFor(parsed).rules.digest; } catch (e) { throw new Error(`${at}: ${e.message}`); } }
+    return { index: i, argv, parsed, provider: parsed.provider, model: parsed.model, effort: parsed.effort, reuse, rulesDigest };
   });
   const results = runs[0].parsed.resultsDir;
   // Tur günlüğü ve kilit sonuç köküne yazılır: kökün yeri run.cjs'in kuralıyla, hiçbir şey yazılmadan önce denetlenir
   // (görev setinin kendisi ya da bir görev klasörünün içi olamaz; yoksa günlük görev setinin içerik özetini değiştirirdi).
   run.resultsLayout(runs[0].parsed.tasksDir, results);
-  return { name: m.name, results, runs, digest: crypto.createHash('sha256').update(raw).digest('hex') };
+  // Plan özeti: manifest dosyasının baytları; servisli turda her koşunun kural dosyasının özeti de eklenir (manifest
+  // yalnızca dosyanın yolunu taşır; içeriği değişen bir kural başka bir plandır). Servissiz turun özeti eskisiyle aynıdır.
+  const h = crypto.createHash('sha256').update(raw);
+  const pinned = runs.filter(r => r.rulesDigest).map(r => [r.index, r.rulesDigest]);
+  if (pinned.length) h.update('\0guard-rules\0' + JSON.stringify(pinned));
+  return { name: m.name, results, runs, digest: h.digest('hex') };
+}
+
+// Koşunun kural dosyası plandaki dosya mı (yeniden okunur). Servissiz koşuda ve dosya aynıysa null. Neden metni dosyanın
+// yolunu ve okuma hatasının metnini taşımaz (günlüğe ve rapora girer).
+function rulesDrift(e) {
+  if (!e.rulesDigest) return null;
+  let now;
+  try { now = guardAttach.loadRules(e.parsed.guardRules, { model: e.parsed.model, effort: e.parsed.effort }).digest; } catch { return 'kural dosyası artık okunamıyor ya da geçerli değil'; }
+  return now === e.rulesDigest ? null : 'kural dosyası tur başladıktan sonra değişmiş';
+}
+// Sonuç klasörünün ortam kaydındaki kural özeti (run.cjs yazar: environment.openshell.guard.rulesDigest); yoksa undefined.
+function usedRules(summary) {
+  const env = isObject(summary) ? summary.environment : null;
+  const g = isObject(env) && isObject(env.openshell) ? env.openshell.guard : null;
+  return isObject(g) && typeof g.rulesDigest === 'string' ? g.rulesDigest : undefined;
 }
 
 // Tur günlüğü: yalnızca eklenir. Durum (sabit gün, manifest özeti, durmuş sağlayıcılar) bu dosyadan okunur.
@@ -212,7 +245,7 @@ function appendLog(m, entry) {
 function roundStart(m, events) {
   const first = events.find(e => e.event === 'round-start');
   if (!first) return null;
-  if (first.manifest !== m.digest) throw new Error(`round-${m.name}: manifest tur başladıktan sonra değişmiş; plan ilk denemeden önce sabittir. Eski manifesti geri koy ya da yeni bir tur adı ver`);
+  if (first.manifest !== m.digest) throw new Error(`round-${m.name}: manifest${m.runs.some(r => r.rulesDigest) ? ' ya da bir denetim kural dosyası' : ''} tur başladıktan sonra değişmiş; plan ilk denemeden önce sabittir. Eski ${m.runs.some(r => r.rulesDigest) ? 'dosyaları' : 'manifesti'} geri koy ya da yeni bir tur adı ver`);
   run.checkDate(first.date);
   if (first.runner !== undefined) {
     const now = run.runnerCommit();
@@ -441,6 +474,15 @@ function main(argv) {
     let failed = null;
     for (const e of m.runs) {
       const base = { index: e.index, model: e.model, effort: e.effort, provider: e.provider };
+      // Kural dosyası bu çağrı sürerken de değişmiş olabilir (plan tur başında sabitlendi): değiştiyse koşu başlamaz ve
+      // eski sonuç yeniden kullanılmaz. Durmuş sağlayıcının bekleyen koşusunda da bakılır: sürdürülmeden önce görülsün.
+      const drift = rulesDrift(e);
+      if (drift) {
+        appendLog(m, { event: 'guard-rules-changed', ...base, problem: drift });
+        report.push({ ...base, status: 'guard-rules-changed', problem: drift });
+        failed = `runs[${e.index}] (${e.model}): ${drift}; tur durdu. Eski dosyayı geri koy ya da yeni bir tur adı ver`;
+        break;
+      }
       if (e.reuse) {
         const c = checkReuse(e);
         if (c.problem) {
@@ -471,15 +513,18 @@ function main(argv) {
       const code = r.error ? null : r.status;
       const got = readSummary(dir);
       const c = got.summary ? counts(got.summary, e.parsed.task, e.parsed.repeats) : {};
-      if (code === 0 && got.summary && c.notMeasured === 0 && c.passed + c.failed === c.total) {
+      // Servisli koşunun sonuç klasörü plandaki kuralla yazılmış olmalı: denetimle koşunun kendi okuması arasında dosya
+      // değiştiyse koşu başka bir kuralla ölçülmüştür ve bitmiş sayılmaz.
+      const otherRules = Boolean(e.rulesDigest) && Boolean(got.summary) && usedRules(got.summary) !== e.rulesDigest;
+      if (code === 0 && got.summary && !otherRules && c.notMeasured === 0 && c.passed + c.failed === c.total) {
         appendLog(m, { event: 'run-end', ...base, exit: code, status: 'done', ...c });
         report.push({ ...base, status: 'done', dir: name, ...c });
-      } else if (code === STOPPED_EXIT) {
+      } else if (code === STOPPED_EXIT && !otherRules) {
         appendLog(m, { event: 'run-end', ...base, exit: code, status: 'stopped', ...c });
         stopped[e.provider] = { index: e.index, reason: 'stopped' };
         report.push({ ...base, status: 'stopped', dir: name, ...c });
       } else {
-        const why = r.error ? `başlatılamadı (${r.error.code || r.error.message})` : code === 0 ? `çıkış 0 ama özet tamam değil (${got.error || JSON.stringify(c)})` : `çıkış ${code}${r.signal ? ` (${r.signal})` : ''}`;
+        const why = r.error ? `başlatılamadı (${r.error.code || r.error.message})` : otherRules ? 'sonuç klasörünün ortam kaydı plandaki denetim kuralını taşımıyor' : code === 0 ? `çıkış 0 ama özet tamam değil (${got.error || JSON.stringify(c)})` : `çıkış ${code}${r.signal ? ` (${r.signal})` : ''}`;
         appendLog(m, { event: 'run-end', ...base, exit: code, status: 'error', ...c });
         report.push({ ...base, status: 'error', dir: name, ...c });
         failed = `runs[${e.index}] (${e.model}): run.cjs ${why}; tur durdu`;
@@ -504,5 +549,5 @@ function main(argv) {
 if (require.main === module) {
   try { process.exitCode = main(process.argv.slice(2)); } catch (e) { console.error(`model-eval round: ${e.message}`); process.exitCode = 1; }
 } else {
-  module.exports = { main, parseArgs, loadManifest, reuseProblem, counts, oversized, stoppedProviders, restrictedRole, readLog, logFile, testHooks, STOPPED_EXIT, REUSE_MAY_DIFFER, RESTRICTED_ROLES, LOG_MAX, PROBLEM_MAX, ENV_UNITS_MAX, ENV_DEPTH_MAX, LOG_MODE };
+  module.exports = { main, parseArgs, loadManifest, rulesDrift, usedRules, reuseProblem, counts, oversized, stoppedProviders, restrictedRole, readLog, logFile, testHooks, STOPPED_EXIT, REUSE_MAY_DIFFER, RESTRICTED_ROLES, LOG_MAX, PROBLEM_MAX, ENV_UNITS_MAX, ENV_DEPTH_MAX, LOG_MODE };
 }
