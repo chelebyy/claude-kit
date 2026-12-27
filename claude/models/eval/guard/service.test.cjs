@@ -395,6 +395,144 @@ test('komut satırı: yalnızca yerel adres; TLS ve belirteç seçenekleri eksik
 });
 
 // --- İşleyicilerin doğrudan sınanması: gRPC akışının yerine geçen sahte bir akış ---
+// Kayıt kipi bir gözlemdir: izin listesi ondan yazılır. Bilinen bir model yolunda istek sorgu ya da başlık şartına
+// takıldığında gövdesi yine okunmalıdır; yoksa o isteğin gövde alanları kayda girmez ve gözlem yinelenmek zorunda kalır.
+test('record kipi: model yolunda sorgu ya da başlık şartına takılan isteğin gövdesi yine okunur; kararda ilk neden kalır', async t => {
+  const s = await start(t);
+  const rec = spec('record');
+  const target = over => ({ host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '', ...over });
+  const body = Buffer.from(JSON.stringify({ ...GOOD_BODY, model: 'model-b', service_tier: 'priority' }));
+  // Sorgu listede değil.
+  const a = session(s.hooks, 'EvaluateHttpRequestHook');
+  a.send(reqPreflight({ request: { target: target({ query: 'x=1' }), headers: [{ name: 'content-type', value: 'application/json' }] } }, rec));
+  assert.strictEqual((await a.next()).data.preflight_result.inspect.whole_body.max_body_bytes, String(MAX_PAYLOAD));
+  a.send({ whole_body: { data: body } });
+  assert.ok((await a.next()).data.whole_body_result.unchanged, 'gövde değiştirilmeden geçer');
+  assert.ok((await a.next()).end);
+  // Başlık listede değil; gövde de kurala uymuyor: kayıtta ilk takılan neden (başlık) kalır.
+  const b = session(s.hooks, 'EvaluateHttpRequestHook');
+  b.send(reqPreflight({ request: { target: target(), headers: [{ name: 'x-other', value: 'GIZLI-deger' }] } }, rec));
+  assert.ok((await b.next()).data.preflight_result.inspect.whole_body);
+  b.send({ whole_body: { data: body } });
+  assert.ok((await b.next()).data.whole_body_result.unchanged);
+  assert.ok((await b.next()).end);
+  // Kurala uyan gövde de aynı nedenle işaretlenir: baş şartı gövdeyle düzelmez.
+  const c = session(s.hooks, 'EvaluateHttpRequestHook');
+  c.send(reqPreflight({ request: { target: target({ query: 'x=1' }), headers: [] } }, rec));
+  await c.next();
+  c.send({ whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+  assert.ok((await c.next()).data.whole_body_result.unchanged);
+  assert.ok((await c.next()).end);
+  const lines = s.records('sb-1');
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.decision, l.would_deny, l.detail, l.reason, l.route]), [
+    ['request', 'allow', 'query_not_allowed', undefined, undefined, 'messages'],
+    ['request', 'allow', 'header_not_allowed', 'x-other', undefined, 'messages'],
+    ['request', 'allow', 'query_not_allowed', undefined, undefined, 'messages']]);
+  for (const l of lines.slice(0, 2)) {
+    assert.ok(l.paths.includes('service_tier') && l.paths.includes('model'), 'görülen yollar kayda girer');
+    assert.deepStrictEqual(l.observed, { model: ['model-b'], effort: ['medium'] });
+    assert.strictEqual(l.body_bytes, body.length);
+  }
+  assert.deepStrictEqual(lines[2].observed, { model: ['model-a'], effort: ['medium'] });
+  assert.ok(!fs.readFileSync(path.join(s.dir, 'sb-1.jsonl'), 'utf8').includes('GIZLI'));
+});
+
+test('record kipi: baş şartına takılan istekte gövde okunamıyorsa, yan yolda ve yolu bilinmeyen istekte gövde istenmez', async t => {
+  const s = await start(t);
+  const rec = spec('record');
+  const go = async over => { const c = session(s.hooks, 'EvaluateHttpRequestHook'); c.send(reqPreflight(over, rec)); const r = (await c.next()).data; assert.ok((await c.next()).end); return Object.keys(r.preflight_result || r)[0]; };
+  const model = { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: 'x=1' }, headers: [] };
+  // Gövde biçimi sunulmadı (sıkıştırılmış gövde).
+  assert.strictEqual(await go({ request: model, permitted_body_modes: [], unavailable_body_modes: [{ mode: WHOLE, reason: 'HTTP_BODY_UNAVAILABLE_REASON_ENCODED' }] }), 'continue_without_body');
+  // Gövdenin tamamı için sınır sunulmadı.
+  assert.strictEqual(await go({ request: model, limits: { max_whole_body_bytes: '0' } }), 'continue_without_body');
+  // Yan yol: gövdesine bakılmaz.
+  assert.strictEqual(await go({ request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: 'x=1' }, headers: [] } }), 'continue_without_body');
+  // Kuralda yolu olmayan istek.
+  assert.strictEqual(await go({ request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/other', query: '' }, headers: [] } }), 'continue_without_body');
+  const lines = s.records('sb-1');
+  assert.deepStrictEqual(lines.map(l => [l.decision, l.would_deny, l.route, l.paths, l.body_bytes]), [
+    ['allow', 'query_not_allowed', 'messages', undefined, undefined],
+    ['allow', 'query_not_allowed', 'messages', undefined, undefined],
+    ['allow', 'query_not_allowed', 'ping', undefined, undefined],
+    ['allow', 'route_not_allowed', undefined, undefined, undefined]]);
+});
+
+test('enforce kipi: baş şartına takılan model isteği gövdesi istenmeden reddedilir', () => {
+  for (const request of [{ target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: 'x=1' }, headers: [] },
+    { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '' }, headers: [{ name: 'x-other', value: '1' }] }]) {
+    const { h, lines } = direct();
+    const st = fakeStream();
+    h.requestHook(st);
+    st.emit('data', reqPreflight({ request }));
+    assert.deepStrictEqual(Object.keys(st.out[0]), ['deny']);
+    assert.ok(st.closed);
+    st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+    assert.strictEqual(st.out.length, 1, 'retten sonra gövde işlenmez');
+    assert.deepStrictEqual(lines.map(l => [l.decision, l.paths, l.observed]), [['deny', undefined, undefined]]);
+  }
+});
+
+test('record kipi: baş şartına takılan isteğin gövdesi gelmeden oturum biterse neden ve yol istek sonu satırında kalır', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight({ request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '' }, headers: [{ name: 'x-other', value: '1' }] } }, spec('record')));
+  assert.ok(st.out[0].preflight_result.inspect.whole_body);
+  st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.reason, l.route, l.would_deny, l.detail, l.request_id, l.sandbox]),
+    [['request_end', 'downstream_disconnect', 'messages', 'header_not_allowed', 'x-other', 'req-1', 'box']]);
+  // Baş şartına takılmayan istekte istek sonu satırı yalnızca yolu taşır.
+  const ok = fakeStream();
+  h.requestHook(ok);
+  ok.emit('data', reqPreflight({}, spec('record')));
+  ok.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
+  assert.deepStrictEqual([lines[1].kind, lines[1].route, lines[1].would_deny, lines[1].detail], ['request_end', 'messages', undefined, undefined]);
+});
+
+test('kuralın gözlenecek diye yazdığı istek başlıklarının değerleri kayda girer; ötekilerin değeri girmez', () => {
+  const cfg = spec('record');
+  cfg.routes[0].headers = { allow: ['content-type', 'x-feature'], tokens: { 'x-beta': ['feature-a'] }, observe: ['x-beta', 'x-feature'] };
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  // x-beta kuralın reddedeceği bir değer taşıyor: gözlem karardan bağımsızdır.
+  st.emit('data', reqPreflight({ request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '' },
+    headers: [{ name: 'content-type', value: 'GIZLI/tur' }, { name: 'x-beta', value: 'feature-a, web-search' }, { name: 'x-feature', value: 'on' }, { name: 'x-feature', value: 'on' }] } }, cfg));
+  st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.would_deny, l.detail, l.header_values, l.header_values_truncated]),
+    [['request', 'header_value_not_allowed', 'x-beta', { 'x-beta': ['feature-a, web-search'], 'x-feature': ['on'] }, undefined]]);
+  assert.ok(!JSON.stringify(lines).includes('GIZLI'));
+  // Kesilen değer işaretlenir.
+  const long = fakeStream();
+  h.requestHook(long);
+  long.emit('data', reqPreflight({ request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '' }, headers: [{ name: 'x-feature', value: 'v'.repeat(400) }] } }, cfg));
+  long.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+  assert.deepStrictEqual([lines[1].header_values['x-feature'][0].length, lines[1].header_values_truncated], [160, true]);
+  // Gözlem listesi olmayan kuralda alan hiç yazılmaz.
+  const plain = fakeStream();
+  h.requestHook(plain);
+  plain.emit('data', reqPreflight({}, spec('record')));
+  plain.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+  assert.ok(!('header_values' in lines[2]) && !('header_values_truncated' in lines[2]));
+});
+
+test('yanıt başlıklarının adları kayda girer, değerleri girmez', () => {
+  const { h, lines } = direct();
+  const rs = fakeStream();
+  h.responseHook(rs);
+  rs.emit('data', resPreflight({ response: { target: { host: 'api.example.test', method: 'GET', path: '/ping' }, status_code: 200,
+    headers: [{ name: 'x-limit-status', value: 'GIZLI-a' }, { name: 'content-type', value: 'application/json' }, { name: 'x-limit-status', value: 'GIZLI-b' }, { name: 'x-"bad\nname', value: 'v' }] } }));
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.header_names]), [['response', ['content-type', 'x-?bad?name', 'x-limit-status']]]);
+  assert.ok(!JSON.stringify(lines).includes('GIZLI'));
+  // Sınır: en çok 128 başlık satırına bakılır.
+  const many = fakeStream();
+  h.responseHook(many);
+  many.emit('data', resPreflight({ response: { target: { host: 'api.example.test', method: 'GET', path: '/ping' }, status_code: 200,
+    headers: Array.from({ length: 300 }, (_, i) => ({ name: 'h-' + String(i).padStart(3, '0'), value: 'v' })) } }));
+  assert.strictEqual(lines[1].header_names.length, 128);
+});
+
 function fakeStream({ writeOk = () => true } = {}) {
   const st = new EventEmitter();
   Object.assign(st, { metadata: new grpc.Metadata(), out: [], paused: 0, resumed: 0, closed: false,
@@ -585,9 +723,23 @@ test('yanıt bittikten sonra gelen olaylar işlenmez', () => {
   assert.deepStrictEqual(lines.map(l => [l.kind, l.bytes, l.end]), [['response', 1, 'complete']]);
 });
 
+test('yanıt satırı kendi sınırını aşarsa önce başlık adları atılır: kuralda adı yazılı başlıklar ve okunan alanlar kalır', () => {
+  const lines = [];
+  const rec = { write(id, ev) { if (ev.header_names) throw Object.assign(new Error('record line too large'), { code: 'LINE_TOO_LARGE' }); lines.push(ev); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.responseHook(st);
+  st.emit('data', resPreflight());
+  st.emit('data', { begin: {} });
+  st.emit('data', { input_end: {} });
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.route, l.end, l.line_truncated, 'fields' in l, l.headers, 'header_names' in l]),
+    [['response', 'messages', 'complete', true, true, { 'x-limit-status': 'allowed' }, false]]);
+});
+
 test('yanıt satırı kendi sınırını aşarsa önce ayrıntı, sonra okunan alanlar atılır; satır yine yazılır', () => {
   const lines = [];
-  let limit = 2;
+  // Üç deneme sığmaz: tam satır, başlık adları atılmış satır, ayrıntıları atılmış satır.
+  let limit = 3;
   const rec = { write(id, ev) { if (limit-- > 0) throw Object.assign(new Error('record line too large'), { code: 'LINE_TOO_LARGE' }); lines.push(ev); } };
   const { h } = direct(rec);
   const st = fakeStream();

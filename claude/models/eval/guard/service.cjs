@@ -15,7 +15,7 @@
 // 4 MiB'tan büyük bir model isteği reddedilir; WebSocket bağlantısı sunulmaz (ilan edilmez).
 const fs = require('node:fs');
 const path = require('node:path');
-const { compile, specProblem, requestHead, requestBody, responseRoute, safeText, REASON } = require('./rules.cjs');
+const { compile, specProblem, requestHead, requestBody, headerObserved, responseRoute, safeText, REASON } = require('./rules.cjs');
 const { reader } = require('./response.cjs');
 const { openRecord } = require('./record.cjs');
 const { verifier, bearer } = require('./jwt.cjs');
@@ -46,7 +46,8 @@ function unstruct(st, depth = 0) {
 
 const lower = s => String(s || '').replace(/^HTTP_BODY_UNAVAILABLE_REASON_/, '').replace(/^MIDDLEWARE_SESSION_END_REASON_/, '').toLowerCase();
 const headerOf = (headers, name) => { const h = (headers || []).find(x => x && x.name === name); return h ? String(h.value || '') : ''; };
-// Kuralda adı yazılmamış başlıkların değeri kayda girmez; bu iki başlığın yalnızca sınıfı yazılır.
+// Kuralda adı yazılmamış başlıkların değeri kayda girmez (istekte headers.observe, yanıtta response_headers adı
+// yazar); bu iki başlığın yalnızca sınıfı yazılır.
 const ENCODINGS = ['identity', 'gzip', 'deflate', 'br', 'zstd'];
 const encodingClass = v => { const t = v.trim().toLowerCase(); return !t ? undefined : ENCODINGS.includes(t) ? t : 'other'; };
 const typeClass = v => { const t = v.trim().toLowerCase(); return !t ? undefined : t.startsWith('text/event-stream') ? 'sse' : t.startsWith('application/json') ? 'json' : 'other'; };
@@ -74,7 +75,13 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
   const put = (id, out) => {
     const tooLarge = e => { if (!e || e.code !== 'LINE_TOO_LARGE') throw e; };
     try { record.write(id, out); return; } catch (e) { tooLarge(e); }
-    const { paths, observed, header_names, trailer_names, ancestors, headers, detail, ...rest } = out;
+    // Yanıt satırında önce yalnızca başlık adları atılır: sağlayıcının gönderdiği adlar, kuralda adı yazılı yanıt
+    // başlıklarının değerlerini (ör. kullanım sınırı durumu) satırdan düşürmesin.
+    if (out.kind === 'response' && out.header_names) {
+      const { header_names: names, ...keep } = out;
+      try { record.write(id, { ...keep, line_truncated: true }); return; } catch (e) { tooLarge(e); }
+    }
+    const { paths, observed, header_names, header_values, trailer_names, ancestors, headers, detail, ...rest } = out;
     try { record.write(id, { ...rest, line_truncated: true }); return; } catch (e) { tooLarge(e); }
     // Yanıt satırının sınırı daha sıkıdır: son çare olarak yanıttan okunan alanlar da atılır.
     const { fields, unavailable, ...small } = rest;
@@ -175,13 +182,28 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         const h = requestHead(s.rules, { host: target.host, method: target.method, path: target.path, query: target.query, headers,
           declared: p.declared_body_bytes, modes, unavailable });
         line.route = h.route ? h.route.id : undefined;
+        // Kuralın gözlenecek diye adını yazdığı başlıkların değerleri (headers.observe); karardan bağımsızdır.
+        const seenHeaders = headerObserved(h.route, headers);
+        if (Object.keys(seenHeaders.observed).length) line.header_values = seenHeaders.observed;
+        if (seenHeaders.truncated) line.header_values_truncated = true;
         const cont = () => { stream.write({ preflight_result: { continue_without_body: {} } }); finish(); };
-        if (h.next === 'deny') { decide(h.reason, h.detail, cont); return; }
-        if (h.next === 'continue') { decide(null, '', cont); return; }
         const limit = Math.min(MAX_PAYLOAD, Number((p.limits && p.limits.max_whole_body_bytes) || 0));
+        const inspect = () => { stream.write({ preflight_result: { inspect: { whole_body: { max_body_bytes: String(limit) } } } }); };
+        if (h.next === 'deny') {
+          // record kipi bir gözlemdir: bilinen bir model yolunda istek sorgu ya da başlık şartına takılsa da gövdesi
+          // okunur, yoksa o isteğin gövde alanları ve gözlenen değerleri kayda girmez. Kuralın kararı olarak ilk takılan
+          // neden (head) kalır. Gövde sunulmuyorsa okunamaz; enforce kipinde istek gövdesi beklenmeden reddedilir.
+          if (s.rules.mode === 'record' && h.route && h.route.kind === 'model' && modes.includes('whole') && limit > 0) {
+            pending = { next: 'whole', route: h.route, limit, head: { reason: h.reason, detail: h.detail } };
+            inspect();
+            return;
+          }
+          decide(h.reason, h.detail, cont); return;
+        }
+        if (h.next === 'continue') { decide(null, '', cont); return; }
         if (!(limit > 0)) { decide('body_unreadable', 'no whole-body limit offered', cont); return; }
         pending = { ...h, limit };
-        stream.write({ preflight_result: { inspect: { whole_body: { max_body_bytes: String(limit) } } } });
+        inspect();
         return;
       }
       if (ev.whole_body && pending) {
@@ -198,6 +220,8 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         if (Object.keys(r.observed).length) line.observed = r.observed;
         if (r.observedTruncated) line.observed_truncated = true;
         if (r.paths) { line.paths = r.paths; if (r.pathsTruncated) line.paths_truncated = true; }
+        // Baş şartına takılmış istek (yalnızca record kipinde buraya gelir): gövdenin kendi kararı yazılmaz.
+        if (h.head) { decide(h.head.reason, h.head.detail, unchanged); return; }
         // Yeniden yazılan gövde özgün gövdeden uzun olabilir (ör. 1e15 -> 1000000000000000); sınırı aşarsa reddedilir.
         if (!r.reason && r.replacement && r.replacement.length > h.limit) { r.reason = 'body_too_large'; r.replacement = null; }
         if (!r.reason && trailers.length) { r.reason = 'trailers_not_allowed'; r.replacement = null; }
@@ -211,7 +235,13 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       // sonra akış kapalıdır ve bu olay işlenmez.
       if (ev.session_end) {
         if (s && !decided && s.sandboxId !== undefined) {
-          try { put(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, sandbox: (s.base || {}).sandbox, reason: lower(ev.session_end.reason) }); }
+          const end = { kind: 'request_end', request_id: (s.base || {}).request_id, sandbox: (s.base || {}).sandbox, reason: lower(ev.session_end.reason) };
+          // Kural yolu ve, gövdesi beklenirken biten istek baş şartına takılmışsa, o neden de satırda kalır: istek
+          // satırı hiç yazılmadığı için başka yerde görünmez.
+          if (line && line.route !== undefined) end.route = line.route;
+          const head = pending && pending.head;
+          if (head) { end.would_deny = REASON.test(head.reason) ? head.reason : 'denied'; if (head.detail) end.detail = safeText(head.detail, 160); }
+          try { put(s.sandboxId, end); }
           catch (e) { lost(s.sandboxId, 'request_end', e); }
         }
         finish();
@@ -272,7 +302,9 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         const headers = head.headers || [];
         const modes = (p.permitted_body_modes || []).map(m => MODE[m]).filter(Boolean);
         line = { host: safeText(target.host || '', 120), method: safeText(target.method || '', 16), path: safeText(target.path || '', 200),
-          status: Number(head.status_code) || 0, content_type: typeClass(headerOf(headers, 'content-type')) };
+          status: Number(head.status_code) || 0, content_type: typeClass(headerOf(headers, 'content-type')),
+          // Yalnızca adlar (istek satırındaki gibi): sağlayıcının hangi başlıkları gönderdiği kayıttan okunabilsin.
+          header_names: [...new Set(headers.slice(0, 128).map(h => safeText((h && h.name) || '', 60)))].sort() };
         const unavailable = (p.unavailable_body_modes || []).map(u => lower(u.reason));
         if (unavailable.length) line.unavailable = [...new Set(unavailable)].slice(0, 8).map(u => safeText(u, 40));
         const route = s.rules ? responseRoute(s.rules, target) : null;

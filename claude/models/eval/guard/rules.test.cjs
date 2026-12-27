@@ -2,7 +2,7 @@
 // Çalıştırma: node --test claude/models/eval/guard/rules.test.cjs  (kurulum adımı gerekmez)
 const test = require('node:test');
 const assert = require('node:assert');
-const { specProblem, compile, requestHead, requestBody, safeText } = require('./rules.cjs');
+const { specProblem, compile, requestHead, requestBody, headerObserved, safeText, LIMITS } = require('./rules.cjs');
 
 // Gözlenen istek yapılarına benzeyen kurallar (alan adları 2026-12-27 denemesindeki gibidir; değerler uydurmadır).
 const claudeRoute = () => ({ id: 'messages', host: 'api.anthropic.com', method: 'POST', path: '/v1/messages', kind: 'model', query: ['beta=true'],
@@ -476,4 +476,62 @@ test('kısaltılan ya da karakteri değiştirilen yol ve değer kayıtta işaret
   // Yol ayırıcı taşıyan anahtar listeye hiç girmez: liste eksiktir ve bunu söyler (başka bir ret nedeni önce gelse de).
   const odd = run({ aaa: 1, 'b.c': 2 });
   assert.deepStrictEqual([odd.detail, odd.paths.some(p => p.startsWith('b')), odd.pathsTruncated], ['aaa', false, true]);
+});
+
+// --- Gözlenen istek başlıkları (headers.observe) ---
+const observing = (observe, over = {}) => { const s = spec(); s.routes[0].headers = { ...s.routes[0].headers, observe, ...over }; return s; };
+
+test('headers.observe: yalnızca izinli bir başlık gözlenebilir; kimlik bilgisi taşıyabilecek adlar gözlenemez', () => {
+  assert.strictEqual(specProblem(observing(['user-agent', 'anthropic-beta', 'content-type'])), null);
+  assert.match(specProblem(observing(['x-not-listed'])), /observed but not allowed/);
+  assert.match(specProblem(observing(['User-Agent'])), /lowercase/);
+  assert.match(specProblem(observing('user-agent')), /headers\.observe must be a list/);
+  for (const n of ['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'statsig-api-key', 'x-auth-token', 'x-client-secret', 'x-password', 'x-credential-id']) {
+    assert.match(specProblem(observing([n], { allow: ['content-type', 'accept', 'user-agent', n] })), /may carry a credential/, n);
+  }
+  // İzinli olmak yetmez, gözlenmek ayrıca yazılır: observe listesi izin vermez.
+  const r = compile(observing(['user-agent']));
+  assert.strictEqual(requestHead(r, head({ headers: [{ name: 'x-new', value: '1' }] })).reason, 'header_not_allowed');
+});
+
+test('headers.observe: listedeki başlıkların değerleri döner; listede olmayanınki dönmez', () => {
+  const r = compile(observing(['user-agent', 'anthropic-beta']));
+  const got = headerObserved(modelRoute(r), [{ name: 'User-Agent', value: 'tool/1.2' }, { name: 'content-type', value: 'GIZLI' },
+    { name: 'anthropic-beta', value: 'feature-a' }, { name: 'anthropic-beta', value: 'feature-b' }, { name: 'anthropic-beta', value: 'feature-a' }, { name: 'x-unknown', value: 'GIZLI' }]);
+  assert.deepStrictEqual(got, { observed: { 'anthropic-beta': ['feature-a', 'feature-b'], 'user-agent': ['tool/1.2'] }, truncated: false });
+  assert.ok(!JSON.stringify(got).includes('GIZLI'));
+  // Karardan bağımsızdır: kuralın reddedeceği istekte de değerler döner.
+  assert.strictEqual(requestHead(r, head({ headers: [{ name: 'anthropic-beta', value: 'other' }] })).reason, 'header_value_not_allowed');
+  assert.deepStrictEqual(headerObserved(modelRoute(r), [{ name: 'anthropic-beta', value: 'other' }]).observed, { 'anthropic-beta': ['other'] });
+  // Liste yoksa, başlık kuralı yoksa ya da yol bilinmiyorsa hiçbir değer dönmez.
+  assert.deepStrictEqual(headerObserved(modelRoute(rules()), [{ name: 'user-agent', value: 'x' }]), { observed: {}, truncated: false });
+  assert.deepStrictEqual(headerObserved(rules().routes[1], [{ name: 'user-agent', value: 'x' }]), { observed: {}, truncated: false });
+  assert.deepStrictEqual(headerObserved(null, [{ name: 'user-agent', value: 'x' }]), { observed: {}, truncated: false });
+});
+
+test('headers.observe: değerler tek satır, yazdırılabilir ve sınırlıdır; sığmayan ya da değiştirilen değer işaretlenir', () => {
+  const r = modelRoute(compile(observing(['user-agent', 'accept'])));
+  const long = headerObserved(r, [{ name: 'user-agent', value: 'a'.repeat(500) + '\n"x' }]);
+  assert.strictEqual(long.observed['user-agent'][0].length, LIMITS.value);
+  assert.strictEqual(long.truncated, true);
+  const odd = headerObserved(r, [{ name: 'user-agent', value: 'satır\nsonu "tırnak" \\' }]);
+  assert.ok(/^[\x20-\x7e]*$/.test(odd.observed['user-agent'][0]) && !/["\\]/.test(odd.observed['user-agent'][0]));
+  assert.strictEqual(odd.truncated, true);
+  // Bir başlığın çok sayıda ayrı değeri: sayı sınırı.
+  const many = headerObserved(r, Array.from({ length: 40 }, (_, i) => ({ name: 'accept', value: 'v' + i })));
+  assert.strictEqual(many.observed.accept.length, LIMITS.headerObservedValues);
+  assert.strictEqual(many.truncated, true);
+  // Toplam bayt bütçesi: uzun değerler bütçeyi aşamaz.
+  const wide = modelRoute(compile(observing(Array.from({ length: 80 }, (_, i) => 'h' + i), { allow: Array.from({ length: 80 }, (_, i) => 'h' + i) })));
+  const big = headerObserved(wide, Array.from({ length: 80 }, (_, i) => ({ name: 'h' + i, value: String(i).padEnd(160, 'x') })));
+  assert.ok(JSON.stringify(big.observed).length <= LIMITS.headerObservedBytes + 80 * 8, String(JSON.stringify(big.observed).length));
+  assert.strictEqual(big.truncated, true);
+  // Sınıra dayanan baş kesilmiş olabilir: gözlem eksik sayılır.
+  const full = headerObserved(r, Array.from({ length: LIMITS.headerLines }, () => ({ name: 'x', value: '1' })));
+  assert.strictEqual(full.truncated, true);
+  // Nesnenin kendi alanı olmayan bir ad (__proto__) değer taşıyamaz.
+  const proto = modelRoute(compile(observing(['__proto__'], { allow: ['__proto__'] })));
+  const p = headerObserved(proto, [{ name: '__proto__', value: 'v' }]);
+  assert.deepStrictEqual(Object.keys(p.observed), ['__proto__']);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(p.observed))['__proto__'], ['v']);
 });
