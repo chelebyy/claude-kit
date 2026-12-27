@@ -602,3 +602,12 @@ test('istek sonu satırı yazılamazsa işaret bırakılır', () => {
   assert.deepStrictEqual(dropped, [['sb-1', 'request_end']]);
   assert.ok(st.closed);
 });
+
+test('istek sonu satırı sandbox adını taşır: çalıştırıcı kaydı ilk satırdaki addan bulabilsin', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight());
+  st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
+  assert.deepStrictEqual(lines.map(l => [l.kind, typeof l.sandbox, l.sandbox === lines[0].sandbox && l.sandbox.length > 0]), [['request_end', 'string', true]]);
+});

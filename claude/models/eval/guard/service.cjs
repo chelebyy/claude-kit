@@ -211,7 +211,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       // sonra akış kapalıdır ve bu olay işlenmez.
       if (ev.session_end) {
         if (s && !decided && s.sandboxId !== undefined) {
-          try { put(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, reason: lower(ev.session_end.reason) }); }
+          try { put(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, sandbox: (s.base || {}).sandbox, reason: lower(ev.session_end.reason) }); }
           catch (e) { lost(s.sandboxId, 'request_end', e); }
         }
         finish();

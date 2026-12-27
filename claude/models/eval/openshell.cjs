@@ -449,6 +449,9 @@ class OpenShellSession {
     // dosya sisteminden okunur; WSL'de servis başka bir dosya sisteminde çalışırdı, bu yüzden yalnızca Linux'ta.
     if (o.guard && this.host !== 'linux') throw new Error('the guard option only applies on Linux (OpenShell and the guard service on the same machine)');
     this.guard = o.guard || null;
+    // Kayıt klasörü burada bir kez daha sınanır ve kimliği saklanır: kayıt okunurken aynı klasör olmalıdır.
+    this.guardDir = this.guard ? guardAttach.recordDirState(this.guard.recordDir) : null;
+    if (this.guardDir && this.guardDir.problem) throw new Error('the guard record folder ' + this.guardDir.problem);
     this.guardPolicy = null;
     this.prof = null;
     this.recordSettleMs = o.recordSettleMs === undefined ? 300 : o.recordSettleMs;
@@ -723,18 +726,23 @@ class OpenShellSession {
 
   // O sandbox'ın istek kaydından sayılar (guard-attach.cjs readRecord); final: sandbox'ın silindiği doğrulandı mı.
   // Servis yanıt satırını akış kapanırken yazar: silinen sandbox'ın son satırları biraz sonra düşebilir, bu yüzden dosya
-  // iki okumada aynı kalana kadar (en çok on kez) yeniden okunur.
+  // iki okumada aynı kalana kadar yeniden okunur (ilk okumadan sonra en çok on okuma). settled: son iki okuma aynı
+  // mıydı; değilse sayılar hâlâ değişen bir dosyanın son okunan halidir. Kayıt okunurken çıkan bir hata denemenin
+  // sonucunu düşürmez: kayıt okunamadı sayılır.
   recordFacts(box, final) {
-    const read = () => guardAttach.readRecord(this.guard.recordDir, { id: box.id, name: box.name, modelRoutes: this.guard.rules.modelRoutes });
+    const read = () => {
+      try { return guardAttach.readRecord(this.guard.recordDir, { id: box.id, name: box.name, modelRoutes: this.guard.rules.modelRoutes, dirState: this.guardDir }); }
+      catch { return { found: false, problem: 'unreadable' }; }
+    };
     let facts = read();
-    for (let i = 0; i < 10; i++) {
+    let settled = false;
+    for (let i = 0; i < 10 && !settled; i++) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, this.recordSettleMs);
       const again = read();
-      const same = again.found === facts.found && again.digest === facts.digest;
+      settled = again.found === facts.found && again.digest === facts.digest && again.problem === facts.problem;
       facts = again;
-      if (same) break;
     }
-    return { ...facts, final };
+    return { ...facts, settled, final };
   }
 
   // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.

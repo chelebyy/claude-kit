@@ -1917,12 +1917,12 @@ function withEnv(vars, fn) {
   try { return fn(); } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
 }
 
-function runOs(mode, task, extraEnv = {}, sessionOpts = {}) {
+function runOs(mode, task, extraEnv = {}, sessionOpts = {}, argOver = {}) {
   const env = osEnv(sessionOpts);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
   try {
     return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
-      const r = evaluate(osArgs(env.session), typeof task === 'string' ? load(task) : task, outDir);
+      const r = evaluate({ ...osArgs(env.session), ...argOver }, typeof task === 'string' ? load(task) : task, outDir);
       const files = Object.fromEntries(fs.readdirSync(outDir).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
       return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes(), escaped: fs.readdirSync(env.root).filter(n => n.startsWith('ESCAPED-')) };
     });
@@ -2959,14 +2959,14 @@ const claudeOsArgs = session => ({ model: 'claude-fake', effort: 'low', provider
 const claudeStartExec = calls => sub(calls, 'exec').find(c => c.includes(osb.IMAGE_CLAUDE_START));
 const CLAUDE_SESSION = { provider: 'claude-eval', agent: 'claude', accountId: undefined };
 
-function runOsClaude(mode, task, extraEnv = {}, sessionOpts = {}, prep = null) {
+function runOsClaude(mode, task, extraEnv = {}, sessionOpts = {}, prep = null, argOver = {}) {
   const env = osEnv({ ...CLAUDE_SESSION, ...sessionOpts });
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
   try {
     if (prep) prep(outDir, env);
     return withEnv({ FAKE_MODE: mode, ...extraEnv }, () => {
       const t = typeof task === 'string' ? load(task) : task;
-      const r = evaluate(claudeOsArgs(env.session), t, outDir);
+      const r = evaluate({ ...claudeOsArgs(env.session), ...argOver }, t, outDir);
       const files = Object.fromEntries(fs.readdirSync(outDir).filter(f => fs.statSync(path.join(outDir, f)).isFile()).map(f => [f, fs.readFileSync(path.join(outDir, f), 'utf8')]));
       return { r, files, calls: env.calls(), entries: env.entries(), boxes: env.boxes() };
     });
@@ -3750,6 +3750,8 @@ function guardSetup(spec = GUARD_RULES, run = { model: 'gpt-fake', effort: 'low'
   return { dir, recordDir, file, guard: { name: 'eval-guard', rules: guardAttach.loadRules(file, run), recordDir }, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 const created = entries => entries.filter(e => e.created);
+// run.cjs'in seçeneklerden kurduğu alan (bayrağı ve ortam kaydını bu belirler); oturumdaki guard seçeneğinden ayrıdır.
+const GUARD_ARGS = { guard: 'eval-guard' };
 
 test('denetim servisi: --guard seçenekleri birlikte, yalnızca OpenShell arka ucunda ve Linux\'ta verilir', () => {
   const g = guardSetup();
@@ -3823,8 +3825,11 @@ test('denetim servisi: aday sandbox\'ı denetim girdisiyle, kontrol sandbox\'ı 
     const plain = runOs('fix', 'fix-pagination', {}, GUARD_LINUX);
     assert.strictEqual(plain.r.pass, true, JSON.stringify(plain.r));
     assert.ok(!('requestRecord' in plain.r));
-    const { r, entries, boxes } = runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir }, { ...GUARD_LINUX, guard: g.guard });
+    const { r, entries, calls, boxes } = runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir }, { ...GUARD_LINUX, guard: g.guard }, GUARD_ARGS);
     assert.strictEqual(r.pass, true, JSON.stringify(r));
+    // Aday komutunda sıkıştırmayı kapatan bayrak var; servissiz koşuda yok.
+    assert.ok(JSON.stringify(startExec(calls)).includes('"--disable","enable_request_compression"'));
+    assert.ok(!JSON.stringify(plain.calls).includes('enable_request_compression'));
     const made = created(entries);
     assert.strictEqual(made.length, 2);
     const entry = made[0].policy.network_middlewares[guardAttach.ENTRY];
@@ -3834,7 +3839,7 @@ test('denetim servisi: aday sandbox\'ı denetim girdisiyle, kontrol sandbox\'ı 
     assert.deepStrictEqual(rest, osb.POLICIES.candidate);
     assert.deepStrictEqual(made[1].policy, osb.POLICIES.check);
     const rec = r.requestRecord;
-    assert.deepStrictEqual([rec.found, rec.locatedBy, rec.final, rec.lines], [true, 'id', true, 3]);
+    assert.deepStrictEqual([rec.found, rec.locatedBy, rec.settled, rec.final, rec.lines], [true, 'id', true, true, 3]);
     assert.deepStrictEqual(rec.requests, { total: 2, allowed: 1, denied: 1, wouldDeny: 0, reasons: { route_not_allowed: 1 } });
     assert.deepStrictEqual(rec.modelRequests, { admitted: 1, unanswered: 0 });
     assert.deepStrictEqual([rec.responses.total, rec.responses.models, rec.responses.usage], [1, ['gpt-fake'], { input_tokens: 10, output_tokens: 5 }]);
@@ -3849,7 +3854,7 @@ test('denetim servisi: aday sandbox\'ı denetim girdisiyle, kontrol sandbox\'ı 
 test('denetim servisi: eksik, adla bulunan ya da hiç olmayan kayıt yalnızca bildirilir; deneme sonucu aynı kalır', () => {
   const g = guardSetup();
   try {
-    const go = extra => runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir, ...extra }, { ...GUARD_LINUX, guard: g.guard }).r;
+    const go = (extra, opts = {}) => runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir, ...extra }, { ...GUARD_LINUX, guard: g.guard, ...opts }, GUARD_ARGS).r;
     const unanswered = go({ FAKE_OS_RECORD: 'unanswered' });
     assert.deepStrictEqual([unanswered.pass, unanswered.requestRecord.modelRequests, unanswered.requestRecord.responses.total], [true, { admitted: 1, unanswered: 1 }, 0]);
     const dropped = go({ FAKE_OS_RECORD: 'dropped' });
@@ -3857,9 +3862,9 @@ test('denetim servisi: eksik, adla bulunan ya da hiç olmayan kayıt yalnızca b
     const byName = go({ FAKE_OS_RECORD: 'by-name' });
     assert.deepStrictEqual([byName.pass, byName.requestRecord.found, byName.requestRecord.locatedBy], [true, true, 'name']);
     const none = go({ FAKE_OS_RECORD: 'none' });
-    assert.deepStrictEqual([none.pass, none.requestRecord], [true, { found: false, problem: 'not_found', final: true }]);
+    assert.deepStrictEqual([none.pass, none.requestRecord], [true, { found: false, problem: 'not_found', settled: true, final: true }]);
     // Aday sandbox'ının silindiği doğrulanamadıysa kayıt hâlâ büyüyebilir: final false.
-    const kept = go({ FAKE_OS_DELETE: 'fail-candidate' });
+    const kept = go({ FAKE_OS_DELETE: 'fail-candidate' }, { deleteWaitMs: 300 });
     assert.deepStrictEqual([kept.requestRecord.found, kept.requestRecord.final], [true, false]);
   } finally { g.cleanup(); }
 });
@@ -3867,10 +3872,12 @@ test('denetim servisi: eksik, adla bulunan ya da hiç olmayan kayıt yalnızca b
 test('denetim servisi: gateway girdiyi istenenden farklı bildirirse aday hiç başlatılmaz', () => {
   const g = guardSetup();
   try {
-    const go = extra => runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir, ...extra }, { ...GUARD_LINUX, guard: g.guard });
-    // Varsayılanları doldurulmuş biçim aynı şeyi söyler: kabul edilir.
+    const go = extra => runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir, ...extra }, { ...GUARD_LINUX, guard: g.guard }, GUARD_ARGS);
+    // Boş bir dışlama listesi eklenmiş biçim aynı şeyi söyler: kabul edilir.
     assert.strictEqual(go({ FAKE_OS_GUARD: 'defaults' }).r.pass, true);
-    const refused = { drop: /no network_middlewares section/, open: /does not fail closed/, exclude: /excludes endpoints/, 'other-rule': /another rule/, 'extra-field': /unexpected field/ };
+    // Hata davranışı ya da sıra geri okunmuyorsa gateway'in varsayılanı geçerlidir ve o bilinmiyor: aday başlatılmaz.
+    const refused = { drop: /no network_middlewares section/, open: /does not fail closed/, 'no-on-error': /does not fail closed/, 'no-order': /another order/, 'other-order': /another order/,
+      exclude: /excludes endpoints/, 'other-rule': /another rule/, 'extra-field': /unexpected field/ };
     for (const [mode, why] of Object.entries(refused)) {
       const { r, calls, boxes } = go({ FAKE_OS_GUARD: mode });
       assert.strictEqual(r.pass, null, mode);
@@ -3895,13 +3902,40 @@ test('denetim servisi: gateway girdiyi istenenden farklı bildirirse aday hiç b
   } finally { g.cleanup(); }
 });
 
+test('denetim servisi: kayıt klasörü oturum açılırken yeniden sınanır; durulmayan ya da okunurken hata veren kayıt sonucu düşürmez', () => {
+  const g = guardSetup();
+  const env = osEnv(GUARD_LINUX);
+  const saved = guardAttach.readRecord;
+  try {
+    assert.throws(() => env.make({ guard: { ...g.guard, recordDir: path.join(g.dir, 'yok') } }), /the guard record folder does not exist/);
+    if (process.platform !== 'win32') {
+      const open = path.join(g.dir, 'open'); fs.mkdirSync(open); fs.chmodSync(open, 0o755);
+      assert.throws(() => env.make({ guard: { ...g.guard, recordDir: open } }), /the guard record folder must belong to this user/);
+    }
+    const s = env.make({ guard: g.guard });
+    // Her okumada değişen dosya: ilk okumadan sonra on okuma yapılır ve sonuç "durulmadı" diye işaretlenir.
+    let reads = 0;
+    guardAttach.readRecord = () => ({ found: true, digest: 'd' + (++reads) });
+    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, true), { found: true, digest: 'd11', settled: false, final: true });
+    assert.strictEqual(reads, 11);
+    // Okuyucu hata verirse kayıt okunamadı sayılır; hata yukarı çıkmaz.
+    guardAttach.readRecord = () => { throw new Error('beklenmeyen'); };
+    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, false), { found: false, problem: 'unreadable', settled: true, final: false });
+    // Klasör oturum açıldıktan sonra başka bir klasörle değiştirildiyse kayıt okunmaz.
+    guardAttach.readRecord = saved;
+    fs.renameSync(g.recordDir, g.recordDir + '-eski');
+    fs.mkdirSync(g.recordDir, { mode: 0o700 });
+    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, true), { found: false, problem: 'folder_changed', settled: true, final: true });
+  } finally { guardAttach.readRecord = saved; env.cleanup(); g.cleanup(); }
+});
+
 test('denetim servisi + Claude adayı: girdi Claude profilinin makinesine bağlanır, kayıt sonuca yazılır, komut değişmez', () => {
   const spec = { version: 1, mode: 'enforce', routes: [{ id: 'messages', host: 'api.anthropic.com', method: 'POST', path: '/v1/messages', kind: 'model', query: 'any',
     response: 'anthropic', body: { opaque: ['messages'], paths: ['model'], pins: { model: ['${model}'] }, require: ['model'] } }] };
   const g = guardSetup(spec, { model: 'claude-fake', effort: 'low' });
   try {
     const plain = runOsClaude('claude-fix', 'fix-pagination', {}, GUARD_LINUX);
-    const { r, calls, entries, boxes } = runOsClaude('claude-fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir }, { ...GUARD_LINUX, guard: g.guard });
+    const { r, calls, entries, boxes } = runOsClaude('claude-fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir }, { ...GUARD_LINUX, guard: g.guard }, null, GUARD_ARGS);
     assert.strictEqual(r.pass, true, JSON.stringify(r));
     const made = created(entries);
     const entry = made[0].policy.network_middlewares[guardAttach.ENTRY];
@@ -3912,6 +3946,9 @@ test('denetim servisi + Claude adayı: girdi Claude profilinin makinesine bağla
     const cmd = c => claudeStartExec(c).slice(claudeStartExec(c).indexOf('--') + 1);
     assert.deepStrictEqual(cmd(calls), cmd(plain.calls));
     assert.ok(!JSON.stringify(calls).includes('enable_request_compression'));
+    const on = { ...claudeOsArgs(null), ...GUARD_ARGS };
+    assert.deepStrictEqual(runModule.isolationRecord(on), runModule.isolationRecord(claudeOsArgs(null)));
+    assert.deepStrictEqual(runModule.openshellClaudeArgs(on, load('fix-pagination')), runModule.openshellClaudeArgs(claudeOsArgs(null), load('fix-pagination')));
     assert.deepStrictEqual(boxes, []);
     // Codex profiline yazılmış bir kural Claude adayında hiçbir sandbox açılmadan reddedilir.
     const codexRule = guardSetup();
@@ -3973,7 +4010,8 @@ test('denetim servisi: uçtan uca çalıştırma (main): seçenekler özete ve a
     assert.ok(at > 0 && start[at - 1] === '--disable', JSON.stringify(start));
     // Kural dosyasının ve kayıt klasörünün yolu hiçbir sonuç dosyasına girmez.
     const texts = [path.join(resultsRoot, 'runs.jsonl'), ...fs.readdirSync(out).map(f => path.join(out, f))].map(f => fs.readFileSync(f, 'utf8'));
-    for (const t of texts) assert.ok(!t.includes(g.dir), t.slice(0, 300));
+    // (Sonuçlardaki yollar <tmp> gibi yer tutucularla yazılır: tam yol değil, klasörün kendine özgü adı aranır.)
+    for (const t of texts) assert.ok(!t.includes(path.basename(g.dir)), t.slice(0, 300));
     assert.deepStrictEqual(env.boxes(), []);
   } finally {
     console.log = logSaved;

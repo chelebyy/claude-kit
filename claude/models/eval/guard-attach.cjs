@@ -23,6 +23,7 @@ const DROPPED_MAX = 128 * 1024;
 const SCAN_MAX_FILES = 20000;
 const FIRST_LINE_MAX = 300 * 1024;
 const PLACEHOLDER = /^\$\{([^}]*)\}$/;
+const MODELS_MAX = 16;
 const USAGE_KEYS = ['input_tokens', 'output_tokens', 'total_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
 
 const sha256 = b => crypto.createHash('sha256').update(b).digest('hex');
@@ -32,9 +33,10 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x
 
 // Kural dosyasını okur. Gövde sabitlerindeki '${model}' ve '${effort}' değerleri koşunun değerleriyle doldurulur; başka
 // bir '${…}' değeri hatadır (yanlış yazılmış bir yer tutucu, hiçbir isteğin taşımadığı bir değeri sabitlerdi). Kural
-// açıkken ('enforce') her model yolunda model sabitlenmiş ve zorunlu olmalıdır: sabit '${model}' ile yazılmamışsa
-// çalıştırıcı, ölçülen modelden başka bir modele sabitlenmiş bir kuralla (her istek reddedilir, deneme başarısız
-// sayılır) hiçbir sandbox açmadan durur. Hata iletileri dosyanın içeriğini taşımaz.
+// açıkken ('enforce') en az bir model yolu olmalı ve her model yolunda gövdenin 'model' alanı tam olarak ["${model}"]
+// değerine sabitlenmiş ve zorunlu olmalıdır (iki sağlayıcının model isteğinde de model bu alandadır): başka bir modele
+// ya da başka bir alana sabitlenmiş, ya da model uç noktasını yan yol sayan bir kuralla hiçbir sandbox açılmaz.
+// Hata iletileri dosyanın içeriğini taşımaz.
 // Dönüş: { spec (doldurulmuş), mode, digest (dosyanın özeti), modelRoutes (model yollarının kimlikleri), hosts }.
 function loadRules(file, { model, effort }) {
   let raw;
@@ -52,10 +54,10 @@ function loadRules(file, { model, effort }) {
     if (!isObj(r) || r.kind !== 'model') continue;
     if (typeof r.id === 'string') modelRoutes.push(r.id);
     const pins = isObj(r.body) && isObj(r.body.pins) ? r.body.pins : {};
-    let modelPinned = false;
+    const modelPinned = Object.hasOwn(pins, 'model') && canon(pins.model) === canon(['${model}']) &&
+      Array.isArray(r.body.require) && r.body.require.includes('model');
     for (const [key, list] of Object.entries(pins)) {
       if (!Array.isArray(list)) continue;
-      const before = canon(list);
       for (let i = 0; i < list.length; i++) {
         const m = typeof list[i] === 'string' ? PLACEHOLDER.exec(list[i]) : null;
         if (!m) continue;
@@ -63,10 +65,10 @@ function loadRules(file, { model, effort }) {
         if (typeof values[m[1]] !== 'string' || !values[m[1]]) throw new Error('route ' + safeText(r.id, 40) + ': this run has no value for ${' + m[1] + '}');
         list[i] = values[m[1]];
       }
-      if (before === canon(['${model}']) && Array.isArray(r.body.require) && r.body.require.includes(key)) modelPinned = true;
     }
-    if (spec.mode === 'enforce' && !modelPinned) throw new Error('route ' + safeText(r.id, 40) + ': an enforcing model route must pin one required body path to exactly ["${model}"]');
+    if (spec.mode === 'enforce' && !modelPinned) throw new Error('route ' + safeText(r.id, 40) + ': an enforcing model route must pin the body path "model" to exactly ["${model}"] and require it');
   }
+  if (spec.mode === 'enforce' && !spec.routes.some(r => isObj(r) && r.kind === 'model')) throw new Error('an enforcing rule needs at least one model route');
   const problem = specProblem(spec);
   if (problem) throw new Error('the rule file is not a valid rule: ' + problem);
   const hosts = [...new Set(spec.routes.map(r => r.host))].sort();
@@ -90,8 +92,9 @@ function policyEntry({ name, spec, hosts }) {
 }
 
 // Gateway'in geri bildirdiği network_middlewares bölümü istenenle aynı şeyi söylüyor mu? Biçim 0.1.10'da canlı
-// görülmedi; bu yüzden alan alan ve kapalı okunur: bilinmeyen bir anahtar, başka bir servis, başka bir kural, eksik ya da
-// fazla makine, bir dışlama listesi ya da fail_closed dışında bir hata davranışı uyuşmazlıktır. Uyuşuyorsa null döner.
+// görülmedi; bu yüzden alan alan ve kapalı okunur: bilinmeyen bir anahtar, başka bir servis, başka bir sıra, başka bir
+// kural, eksik ya da fazla makine, boş olmayan bir dışlama listesi, fail_closed dışında ya da hiç yazılmamış bir hata
+// davranışı (yazılmamışsa gateway'in varsayılanı geçerlidir ve o bilinmiyor) uyuşmazlıktır. Uyuşuyorsa null döner.
 function attachedProblem(readBack, want) {
   if (!isObj(readBack)) return 'the sandbox policy has no network_middlewares section';
   const keys = Object.keys(readBack);
@@ -100,7 +103,8 @@ function attachedProblem(readBack, want) {
   const w = want[ENTRY];
   if (!isObj(got) || !Object.keys(got).every(k => ['middleware', 'order', 'on_error', 'config', 'endpoints'].includes(k))) return 'the guard entry has an unexpected field';
   if (got.middleware !== w.middleware) return 'the guard entry names another service';
-  if (got.on_error !== undefined && got.on_error !== 'fail_closed') return 'the guard entry does not fail closed';
+  if (got.order !== w.order) return 'the guard entry has another order';
+  if (got.on_error !== 'fail_closed') return 'the guard entry does not fail closed';
   if (canon(got.config) !== canon(w.config)) return 'the guard entry carries another rule';
   const ep = got.endpoints;
   if (!isObj(ep) || !Object.keys(ep).every(k => k === 'include' || k === 'exclude')) return 'the guard entry has unexpected endpoint fields';
@@ -110,22 +114,44 @@ function attachedProblem(readBack, want) {
 }
 
 // Kayıt klasörü servisin yazdığı klasördür: mutlak, var olan, bu kullanıcıya ait ve başkasına kapalı (POSIX).
-function recordDirProblem(dir) {
-  if (typeof dir !== 'string' || !path.isAbsolute(dir)) return 'must be an absolute path';
-  let st;
-  try { st = fs.lstatSync(dir); } catch { return 'does not exist'; }
-  if (!st.isDirectory()) return 'is not a directory';
-  if (process.platform !== 'win32' && (st.uid !== process.getuid() || (st.mode & 0o077))) return 'must belong to this user and be closed to group and others (chmod 700)';
-  return null;
+// Yolun hiçbir bileşeni bağlantı olamaz ve hiçbir üst klasörü başka bir kullanıcının değiştirebileceği bir klasör
+// olamaz (başkasına ait, ya da yapışkan bit olmadan gruba/herkese yazılabilir): öyle bir üst klasörde başka bir
+// kullanıcı kayıt klasörünü yeniden adlandırıp yerine kendi klasörünü koyabilir. Dönüş: { problem } ya da klasörün
+// kimliği { dev, ino }; kayıt okunurken aynı klasör olduğu bununla yeniden sınanır (readRecord dirState).
+function recordDirState(dir) {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir)) return { problem: 'must be an absolute path' };
+  // path.resolve sondaki bölüyü atar: "bağlantı/" yazımı lstat'ın bağlantıyı izlemesine yol açmasın.
+  const clean = path.resolve(dir);
+  let st, real;
+  try { st = fs.lstatSync(clean); } catch { return { problem: 'does not exist' }; }
+  if (st.isSymbolicLink()) return { problem: 'is a symbolic link' };
+  if (!st.isDirectory()) return { problem: 'is not a directory' };
+  try { real = fs.realpathSync(clean); } catch { return { problem: 'does not exist' }; }
+  if (real !== clean) return { problem: 'has a symbolic link in its path' };
+  if (process.platform !== 'win32') {
+    const me = process.getuid();
+    if (st.uid !== me || (st.mode & 0o077)) return { problem: 'must belong to this user and be closed to group and others (chmod 700)' };
+    for (let p = path.dirname(clean); ; p = path.dirname(p)) {
+      let up;
+      try { up = fs.lstatSync(p); } catch { return { problem: 'a parent folder could not be read' }; }
+      const othersWrite = (up.mode & 0o022) && !(up.mode & 0o1000);
+      if ((up.uid !== me && up.uid !== 0) || othersWrite) return { problem: 'a parent folder can be changed by other users' };
+      if (p === path.dirname(p)) break;
+    }
+  }
+  return { dev: st.dev, ino: st.ino };
 }
+const recordDirProblem = dir => recordDirState(dir).problem || null;
 
-// Bağlantıyı izlemeden, normal ve sınırı aşmayan bir dosyayı okur; okunamazsa null.
+// Bağlantıyı izlemeden, normal ve sınırı aşmayan bir dosyayı okur; okunamazsa null. Servis dosyalarını bu kullanıcıyla
+// ve tek adla yazar: başkasına ait ya da birden çok adı olan (sabit bağlantı) bir dosya okunmaz.
 function readPlain(file, max, onlyHead) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return null;
+    if (process.platform !== 'win32' && (st.uid !== process.getuid() || st.nlink !== 1)) return null;
     if (!onlyHead && st.size > max) return { tooLarge: st.size };
     const buf = Buffer.alloc(Math.min(st.size, max));
     let k = 0, n;
@@ -140,8 +166,10 @@ const parseLine = text => { try { const j = JSON.parse(text); return isObj(j) ? 
 // bu kutunun adı olan tek dosya aranır (servisin dosya adında kullandığı kimliğin gateway'in bildirdiğiyle aynı olduğu
 // canlı görülmedi). Kutu adları koşuya özgü ve rastgeledir.
 function locate(dir, { id, name }) {
-  if (typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
-    const f = path.join(dir, id + '.jsonl');
+  if (typeof id === 'string' && id) {
+    // Servisin dosya adı kuralı (guard/record.cjs fileFor): güvenli karakterler değilse kimliğin özeti.
+    const base = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ? id : 'id-' + sha256(id).slice(0, 32);
+    const f = path.join(dir, base + '.jsonl');
     try { if (fs.lstatSync(f).isFile()) return { file: f, by: 'id' }; } catch { /* aşağıda adla aranır */ }
   }
   let names;
@@ -151,24 +179,40 @@ function locate(dir, { id, name }) {
   for (const n of names) {
     const head = readPlain(path.join(dir, n), FIRST_LINE_MAX, true);
     if (!head || !head.buf) continue;
+    // Sandbox adını taşıyan ilk satıra bakılır (eski biçimli bir istek sonu satırı ad taşımaz).
     const text = head.buf.toString('utf8');
-    const j = parseLine(text.slice(0, text.indexOf('\n') < 0 ? text.length : text.indexOf('\n')));
-    if (j && j.sandbox === name) hits.push(n);
+    let owner;
+    for (let from = 0; from < text.length && owner === undefined;) {
+      let to = text.indexOf('\n', from);
+      if (to < 0) to = text.length;
+      const j = parseLine(text.slice(from, to));
+      if (j && typeof j.sandbox === 'string') owner = j.sandbox;
+      from = to + 1;
+    }
+    if (owner === name) hits.push(n);
   }
   if (hits.length === 1) return { file: path.join(dir, hits[0]), by: 'name' };
   return { problem: hits.length ? 'ambiguous' : 'not_found' };
 }
 
 // Sayaç anahtarı kayıttan gelen bir metindir: kısaltılır, sayısı sınırlıdır ve nesnenin kendi alanı olarak tutulur.
+// Sınır dolunca yeni anahtarlar '(other)' altında sayılır: hiçbir satır sayısız kalmaz.
 const bump = (map, key, cap = 32) => {
-  let k = safeText(key === undefined ? '' : key, 64) || '(none)';
+  let k = (typeof key === 'string' ? safeText(key, 64) : key === undefined ? '' : '(invalid)') || '(none)';
   if (k === '__proto__') k = '(invalid)';
-  if (Object.hasOwn(map, k) || Object.keys(map).length < cap) map[k] = (Object.hasOwn(map, k) ? map[k] : 0) + 1;
+  if (!Object.hasOwn(map, k) && Object.keys(map).filter(x => x !== '(other)').length >= cap) k = '(other)';
+  map[k] = (Object.hasOwn(map, k) ? map[k] : 0) + 1;
 };
 
 // Bir sandbox'ın istek kaydından sayılar. modelRoutes: kuraldaki model yollarının kimlikleri. Dönen nesne yerel yol
-// taşımaz. found false ise problem alanı nedenini söyler (not_found, ambiguous, unreadable, too_large, too_many_files).
-function readRecord(dir, { id, name, modelRoutes = [] }) {
+// taşımaz. found false ise problem alanı nedenini söyler (not_found, ambiguous, unreadable, too_large, too_many_files,
+// folder_changed). dirState (isteğe bağlı): recordDirState'in daha önce döndürdüğü kimlik; verilirse klasör yeniden
+// sınanır ve aynı klasör değilse kayıt okunmaz.
+function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
+  if (dirState) {
+    const now = recordDirState(dir);
+    if (now.problem || now.dev !== dirState.dev || now.ino !== dirState.ino) return { found: false, problem: 'folder_changed' };
+  }
   const at = locate(dir, { id, name });
   if (at.problem) return { found: false, problem: at.problem };
   const got = readPlain(at.file, RECORD_MAX, false);
@@ -180,8 +224,13 @@ function readRecord(dir, { id, name, modelRoutes = [] }) {
     modelRequests: { admitted: 0, unanswered: 0 },
     responses: { total: 0, completeBody: 0, providerComplete: 0, byEnd: {}, models: [], usage: {} },
     requestEnds: 0, dropped: { present: false, lines: 0 } };
-  const admitted = new Set();
-  const answered = new Set();
+  // Kimlik başına sayılır: kimliği boş ya da yinelenen istekler tek istek sayılmasın. Yanıt satırı yalnızca model
+  // yolundansa bir model isteğini yanıtlamış sayılır; kimliği boş bir istek hiçbir yanıtla eşleştirilemez.
+  const inexact = new Set();
+  const admitted = new Map();
+  const answered = new Map();
+  const count = (map, key) => map.set(key, (map.get(key) || 0) + 1);
+  let admittedTotal = 0;
   const text = got.buf.toString('utf8');
   for (let from = 0; from < text.length;) {
     let to = text.indexOf('\n', from);
@@ -199,28 +248,34 @@ function readRecord(dir, { id, name, modelRoutes = [] }) {
       if (j.decision === 'allow') q.allowed++; else q.denied++;
       if (j.would_deny !== undefined) q.wouldDeny++;
       if (j.reason !== undefined || j.would_deny !== undefined) bump(q.reasons, j.reason !== undefined ? j.reason : j.would_deny);
-      if (j.decision === 'allow' && models.has(j.route) && typeof j.request_id === 'string') admitted.add(j.request_id);
+      if (j.decision === 'allow' && models.has(j.route)) { admittedTotal++; count(admitted, typeof j.request_id === 'string' ? j.request_id : ''); }
     } else if (j.kind === 'response') {
       const p = out.responses;
       p.total++;
       if (j.complete_body === true) p.completeBody++;
       bump(p.byEnd, j.end);
-      if (typeof j.request_id === 'string') answered.add(j.request_id);
+      if (typeof j.request_id === 'string' && j.request_id && models.has(j.route)) count(answered, j.request_id);
       const f = isObj(j.fields) ? j.fields : {};
       if (f.complete === true) p.providerComplete++;
       for (const m of Array.isArray(f.models) ? f.models : []) {
         const shown = typeof m === 'string' ? safeText(m, 80) : '';
-        if (shown && !p.models.includes(shown) && p.models.length < 16) p.models.push(shown);
+        if (!shown || p.models.includes(shown)) continue;
+        if (p.models.length < MODELS_MAX) p.models.push(shown); else p.modelsTruncated = true;
       }
-      for (const k of USAGE_KEYS) if (isObj(f.usage) && Number.isSafeInteger(f.usage[k]) && f.usage[k] >= 0) p.usage[k] = (p.usage[k] || 0) + f.usage[k];
+      for (const k of USAGE_KEYS) {
+        if (!isObj(f.usage) || !Number.isSafeInteger(f.usage[k]) || f.usage[k] < 0 || inexact.has(k)) continue;
+        const sum = (p.usage[k] || 0) + f.usage[k];
+        // Güvenli tamsayı aralığını aşan toplam yanlış bir sayı olurdu: o alan yazılmaz ve işaretlenir.
+        if (Number.isSafeInteger(sum)) p.usage[k] = sum; else { inexact.add(k); delete p.usage[k]; p.usageInexact = true; }
+      }
     } else if (j.kind === 'request_end') out.requestEnds++;
   }
   out.responses.models.sort();
-  out.modelRequests.admitted = admitted.size;
-  out.modelRequests.unanswered = [...admitted].filter(x => !answered.has(x)).length;
+  out.modelRequests.admitted = admittedTotal;
+  for (const [key, n] of admitted) out.modelRequests.unanswered += key === '' ? n : Math.max(0, n - (answered.get(key) || 0));
   const mark = readPlain(at.file.replace(/\.jsonl$/, '.dropped'), DROPPED_MAX, true);
   if (mark && mark.buf) { out.dropped.present = true; out.dropped.lines = mark.buf.toString('utf8').split('\n').filter(Boolean).length; }
   return out;
 }
 
-module.exports = { ENTRY, NAME_RE, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, readRecord, canon };
+module.exports = { ENTRY, NAME_RE, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, canon };

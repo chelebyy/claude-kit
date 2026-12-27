@@ -6,11 +6,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { ENTRY, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, readRecord } = require('./guard-attach.cjs');
+const { ENTRY, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord } = require('./guard-attach.cjs');
 
 const POSIX = process.platform !== 'win32';
 const dirs = [];
-const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-attach-test-')); dirs.push(d); return d; };
+const tmp = () => { const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'guard-attach-test-')); dirs.push(d); return d; };
 test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 const modelRoute = (over = {}) => ({ id: 'responses', host: 'chatgpt.com', method: 'POST', path: '/backend-api/codex/responses', kind: 'model', response: 'openai-responses',
@@ -33,13 +33,21 @@ test('kural dosyası: yer tutucular koşunun modeli ve eforuyla doldurulur; öze
 test('kural dosyası: kural açıkken model, koşunun modeline sabitlenmiş ve zorunlu olmalıdır', () => {
   // Başka bir modele elle sabitlenmiş kural: her istek reddedilirdi; hiçbir sandbox açılmadan durulur.
   const fixed = ruleSpec(); fixed.routes[0].body.pins.model = ['gpt-other'];
-  assert.throws(() => loadRules(ruleFile(fixed), run), /must pin one required body path to exactly \["\$\{model\}"\]/);
+  assert.throws(() => loadRules(ruleFile(fixed), run), /must pin the body path "model" to exactly \["\$\{model\}"\] and require it/);
   // Yer tutucunun yanında ikinci bir model: ölçülen modelden başkası da geçerdi.
   const two = ruleSpec(); two.routes[0].body.pins.model = ['${model}', 'gpt-other'];
-  assert.throws(() => loadRules(ruleFile(two), run), /must pin one required body path/);
+  assert.throws(() => loadRules(ruleFile(two), run), /must pin the body path "model"/);
   // Sabit ama zorunlu değil: aday alanı göndermeyip sağlayıcının varsayılanıyla çalışabilirdi.
   const optional = ruleSpec(); optional.routes[0].body.require = ['reasoning.effort'];
-  assert.throws(() => loadRules(ruleFile(optional), run), /must pin one required body path/);
+  assert.throws(() => loadRules(ruleFile(optional), run), /must pin the body path "model"/);
+  // Yer tutucu başka bir alanda: model alanının kendisi serbest kalırdı.
+  const elsewhere = ruleSpec();
+  elsewhere.routes[0].body = { opaque: ['input'], paths: ['model', 'metadata', 'metadata.model'], pins: { 'metadata.model': ['${model}'] }, require: ['metadata.model'] };
+  assert.throws(() => loadRules(ruleFile(elsewhere), run), /must pin the body path "model"/);
+  // Model yolu hiç olmayan bir kural (ör. model uç noktası yan yol olarak, gövdesi serbest yazılmış) hiçbir modeli sabitlemez.
+  const sideOnly = ruleSpec({ routes: [{ id: 'responses', host: 'chatgpt.com', method: 'POST', path: '/backend-api/codex/responses', kind: 'side', body: 'any' }] });
+  assert.throws(() => loadRules(ruleFile(sideOnly), run), /an enforcing rule needs at least one model route/);
+  assert.strictEqual(loadRules(ruleFile({ ...sideOnly, mode: 'record' }), run).mode, 'record');
   // Gözlem kipinde (record) kural henüz yazılmamıştır: sabit aranmaz.
   const rec = ruleSpec({ mode: 'record' }); delete rec.routes[0].body.pins; delete rec.routes[0].body.require;
   assert.strictEqual(loadRules(ruleFile(rec), run).mode, 'record');
@@ -80,8 +88,8 @@ test('geri okunan girdi: aynısı ve varsayılanları doldurulmuş hali kabul ed
   const want = policyEntry({ name: 'eval-guard', spec, hosts: ['api.openai.com', 'chatgpt.com'] });
   const copy = () => JSON.parse(JSON.stringify(want));
   assert.strictEqual(attachedProblem(copy(), want), null);
-  // Varsayılanlar doldurulmuş, anahtar ve makine sırası değişmiş.
-  const filled = copy(); delete filled[ENTRY].on_error; filled[ENTRY].endpoints = { exclude: [], include: ['chatgpt.com', 'api.openai.com'] };
+  // Boş dışlama listesi eklenmiş, anahtar ve makine sırası değişmiş.
+  const filled = copy(); filled[ENTRY].endpoints = { exclude: [], include: ['chatgpt.com', 'api.openai.com'] };
   assert.strictEqual(attachedProblem(filled, want), null);
   const cases = [
     [undefined, /no network_middlewares/],
@@ -90,6 +98,10 @@ test('geri okunan girdi: aynısı ve varsayılanları doldurulmuş hali kabul ed
     [{ other: copy()[ENTRY] }, /exactly the one guard entry/],
     [(c => { c[ENTRY].middleware = 'another'; return c; })(copy()), /another service/],
     [(c => { c[ENTRY].on_error = 'fail_open'; return c; })(copy()), /does not fail closed/],
+    // Yazılmamış hata davranışı gateway'in varsayılanıdır ve o bilinmiyor: gönderilen değer geri okunmalıdır.
+    [(c => { delete c[ENTRY].on_error; return c; })(copy()), /does not fail closed/],
+    [(c => { c[ENTRY].order = 99; return c; })(copy()), /another order/],
+    [(c => { delete c[ENTRY].order; return c; })(copy()), /another order/],
     [(c => { c[ENTRY].config.mode = 'record'; return c; })(copy()), /another rule/],
     [(c => { c[ENTRY].config.routes[0].body.pins.model = ['gpt-other']; return c; })(copy()), /another rule/],
     [(c => { delete c[ENTRY].config; return c; })(copy()), /another rule/],
@@ -116,9 +128,48 @@ test('kayıt klasörü: mutlak, var olan, bu kullanıcıya ait ve başkasına ka
   if (POSIX) {
     const open = tmp(); fs.chmodSync(open, 0o755);
     assert.match(recordDirProblem(open), /chmod 700/);
-    // Bağlantı klasör sayılmaz (izlenmez).
+    // Bağlantı klasör sayılmaz (izlenmez); sondaki bölü de bağlantıyı izletmez.
     const link = path.join(d, 'link'); fs.symlinkSync(open, link);
-    assert.match(recordDirProblem(link), /not a directory/);
+    assert.match(recordDirProblem(link), /not a directory|symbolic link/);
+    const good = path.join(d, 'good'); fs.mkdirSync(good, { mode: 0o700 });
+    const toGood = path.join(d, 'to-good'); fs.symlinkSync(good, toGood);
+    assert.match(String(recordDirProblem(toGood + '/')), /symbolic link/);
+    // Yolun bir bileşeni bağlantıysa da reddedilir.
+    const via = path.join(d, 'via'); fs.symlinkSync(d, via);
+    assert.match(String(recordDirProblem(path.join(via, 'good'))), /symbolic link/);
+    assert.strictEqual(recordDirProblem(good + '/'), null);
+  }
+});
+
+test('kayıt klasörü: başkasının yeniden adlandırabileceği bir üst klasörün altında olamaz', { skip: !POSIX }, () => {
+  const base = tmp();
+  // Yapışkan bit olmadan herkese yazılabilir üst klasör: başka bir kullanıcı kayıt klasörünü kendi klasörüyle değiştirebilir.
+  const loose = path.join(base, 'loose'); fs.mkdirSync(loose); fs.chmodSync(loose, 0o777);
+  const rec = path.join(loose, 'rec'); fs.mkdirSync(rec, { mode: 0o700 });
+  assert.match(String(recordDirProblem(rec)), /a parent folder can be changed by other users/);
+  // Yapışkan bit varsa (ör. /tmp) başkası bu kullanıcının klasörünü yeniden adlandıramaz.
+  fs.chmodSync(loose, 0o1777);
+  assert.strictEqual(recordDirProblem(rec), null);
+  fs.chmodSync(loose, 0o775);
+  assert.match(String(recordDirProblem(rec)), /a parent folder can be changed by other users/);
+  fs.chmodSync(loose, 0o755);
+  assert.strictEqual(recordDirProblem(rec), null);
+});
+
+test('kayıt: klasör doğrulandıktan sonra başka bir klasörle değiştirilmişse okunmaz', () => {
+  const base = tmp();
+  const rec = path.join(base, 'rec'); fs.mkdirSync(rec, { mode: 0o700 });
+  fs.writeFileSync(path.join(rec, 'id-1.jsonl'), sample());
+  const state = recordDirState(rec);
+  assert.strictEqual(state.problem, undefined);
+  assert.strictEqual(readRecord(rec, { id: 'id-1', name: 'mev-aa-1', dirState: state }).found, true);
+  fs.renameSync(rec, path.join(base, 'old'));
+  fs.mkdirSync(rec, { mode: 0o700 });
+  fs.writeFileSync(path.join(rec, 'id-1.jsonl'), sample());
+  assert.deepStrictEqual(readRecord(rec, { id: 'id-1', name: 'mev-aa-1', dirState: state }), { found: false, problem: 'folder_changed' });
+  if (POSIX) {
+    fs.chmodSync(rec, 0o755);
+    assert.deepStrictEqual(readRecord(rec, { id: 'id-1', name: 'mev-aa-1', dirState: recordDirState(path.join(base, 'old')) }), { found: false, problem: 'folder_changed' });
   }
 });
 
@@ -178,12 +229,69 @@ test('kayıt: kayıttan gelen metinler sayaç anahtarı olarak sınırlıdır', 
   for (let i = 0; i < 20; i++) text += line({ kind: 'response', request_id: 'r' + i, end: 'complete', fields: { models: ['model-' + i] } });
   fs.writeFileSync(path.join(d, 'id-1.jsonl'), text);
   const r = readRecord(d, { id: 'id-1', name: 'mev-aa-1' });
-  assert.deepStrictEqual([r.requests.denied, Object.keys(r.requests.reasons).length, r.requests.reasons['(invalid)'], r.requests.reasons.constructor], [42, 32, 1, 1]);
+  // 42 ayrı neden: ilk 32'si adıyla, kalan 10'u '(other)' altında sayılır (hiçbir satır sayısız kalmaz).
+  assert.deepStrictEqual([r.requests.denied, Object.keys(r.requests.reasons).length, r.requests.reasons['(invalid)'], r.requests.reasons.constructor, r.requests.reasons['(other)']], [42, 33, 1, 1, 10]);
+  assert.strictEqual(Object.values(r.requests.reasons).reduce((a, b) => a + b, 0), 42);
   assert.strictEqual(Object.getPrototypeOf(r.requests.reasons), Object.prototype);
   // Kısaltılınca aynı görünen iki model tek girdidir; liste 16 girdiyle sınırlıdır.
   assert.strictEqual(r.responses.models.length, 16);
   assert.strictEqual(r.responses.models.filter(m => m.startsWith('mmm')).length, 1);
   assert.ok(r.responses.models.every(m => m.length <= 80));
+});
+
+test('kayıt: kimliği boş ya da yinelenen istekler tek istek sayılmaz', () => {
+  const d = tmp();
+  // Kimlik gelmezse servis boş metin yazar: üç geçirilmiş model isteği, biri yanıtlı.
+  let text = '';
+  for (let i = 0; i < 3; i++) text += line({ kind: 'request', request_id: '', route: 'responses', decision: 'allow' });
+  text += line({ kind: 'response', request_id: '', route: 'responses', end: 'complete' });
+  // Aynı kimliği taşıyan iki istek, bir yanıt; yan yolun yanıtı model isteğini yanıtlamış saymaz.
+  text += line({ kind: 'request', request_id: 'same', route: 'responses', decision: 'allow' }) + line({ kind: 'request', request_id: 'same', route: 'responses', decision: 'allow' });
+  text += line({ kind: 'response', request_id: 'same', route: 'responses', end: 'complete' });
+  text += line({ kind: 'request', request_id: 'm1', route: 'responses', decision: 'allow' }) + line({ kind: 'response', request_id: 'm1', route: 'models', end: 'not_inspected' });
+  fs.writeFileSync(path.join(d, 'id-1.jsonl'), text);
+  const r = readRecord(d, { id: 'id-1', name: 'mev-aa-1', modelRoutes: ['responses'] });
+  // Boş kimlikli üç isteğin hiçbiri bir yanıtla eşleştirilemez; "same" çiftinden biri ve m1 yanıtsızdır.
+  assert.deepStrictEqual(r.modelRequests, { admitted: 6, unanswered: 5 });
+});
+
+test('kayıt: sınırı aşan liste ve toplam işaretlenir; beklenmeyen türde alan okuyucuyu düşürmez', () => {
+  const d = tmp();
+  let text = '';
+  for (let i = 0; i < 17; i++) text += line({ kind: 'response', request_id: 'r' + i, end: 'complete', fields: { models: ['model-' + String(i).padStart(2, '0')], usage: { input_tokens: i === 0 ? Number.MAX_SAFE_INTEGER : 2 } } });
+  for (let i = 0; i < 40; i++) text += line({ kind: 'request', request_id: 'q' + i, decision: 'deny', reason: 'neden-' + i });
+  text += line({ kind: 'request', request_id: 'x', decision: 'deny', reason: { a: 1 } }) + line({ kind: 'response', request_id: 7, end: ['x'], fields: 'metin' });
+  fs.writeFileSync(path.join(d, 'id-1.jsonl'), text);
+  const r = readRecord(d, { id: 'id-1', name: 'mev-aa-1' });
+  assert.deepStrictEqual([r.responses.models.length, r.responses.modelsTruncated], [16, true]);
+  // Güvenli tamsayı aralığını aşan toplam yanlış bir sayı olarak yazılmaz.
+  assert.deepStrictEqual([r.responses.usage.input_tokens, r.responses.usageInexact], [undefined, true]);
+  assert.deepStrictEqual([r.requests.denied, Object.keys(r.requests.reasons).length, r.requests.reasons['(other)']], [41, 33, 9]);
+  // İşaret yokken alanlar da yoktur.
+  fs.writeFileSync(path.join(d, 'id-2.jsonl'), sample());
+  const plain = readRecord(d, { id: 'id-2', name: 'mev-aa-1' });
+  assert.ok(!('modelsTruncated' in plain.responses) && !('usageInexact' in plain.responses));
+});
+
+test('kayıt: servisin özet adla yazdığı dosya ve sandbox adı taşımayan ilk satır', () => {
+  const d = tmp();
+  // Güvenli karakterler taşımayan kimlik için servis dosyayı kimliğin özetiyle adlandırır (guard/record.cjs).
+  const odd = 'sandbox/7 x';
+  fs.writeFileSync(path.join(d, 'id-' + crypto.createHash('sha256').update(odd).digest('hex').slice(0, 32) + '.jsonl'), sample());
+  assert.deepStrictEqual([readRecord(d, { id: odd, name: 'mev-yok-1' }).locatedBy, readRecord(d, { id: odd, name: 'mev-yok-1' }).requests.total], ['id', 6]);
+  // Adla aramada ilk satır sandbox adı taşımıyorsa (eski biçimli bir istek sonu satırı) adı taşıyan ilk satıra bakılır.
+  const e = tmp();
+  fs.writeFileSync(path.join(e, 'x-1.jsonl'), '{"t":"2026-12-27T00:00:00.000Z","kind":"request_end","request_id":"r0","reason":"downstream_disconnect"}\n' + sample());
+  const r = readRecord(e, { id: 'id-yok', name: 'mev-aa-1' });
+  assert.deepStrictEqual([r.found, r.locatedBy, r.requestEnds], [true, 'name', 2]);
+});
+
+test('kayıt: birden çok adı olan dosya okunmaz', { skip: !POSIX }, () => {
+  const d = tmp();
+  const outside = path.join(tmp(), 'disarda.jsonl');
+  fs.writeFileSync(outside, sample());
+  fs.linkSync(outside, path.join(d, 'id-1.jsonl'));
+  assert.strictEqual(readRecord(d, { id: 'id-1', name: 'mev-aa-1' }).found, false);
 });
 
 test('kayıt: bağlantı izlenmez', { skip: !POSIX }, () => {
