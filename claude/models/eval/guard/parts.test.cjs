@@ -47,6 +47,27 @@ test('OpenAI Responses akışı: model, efor, katman, erişim programı, kullan�
     tool_usage: { web_search: 0 }, tool_types: ['namespace'], format: 'sse' });
 });
 
+test('içerik türü başlığı olmayan yanıt: biçim gövdenin başından anlaşılır (canlıda görülen Codex yanıtı böyledir)', () => {
+  const text = sse([['response.created', { type: 'response.created', response: { model: 'model-x', status: 'in_progress' } }],
+    ['response.completed', { type: 'response.completed', response: { model: 'model-x', status: 'completed', service_tier: 'default', usage: { input_tokens: 4, output_tokens: 2 } } }]]);
+  const want = { models: ['model-x'], complete: true, events: 2, service_tier: 'default', status: 'completed', usage: { input_tokens: 4, output_tokens: 2 }, format: 'sse', format_from: 'body' };
+  // Başlık hiç yok, boş ya da yalnızca boşluk; parça boyu ne olursa olsun (tek baytlık parçalar dahil).
+  for (const ct of [undefined, '', '  ']) for (const size of [1, 5, 4096]) assert.deepStrictEqual(feed(reader('openai-responses', ct), text, size), want, JSON.stringify([ct, size]));
+  // Baştaki BOM ve boş satırlar, yorum satırı (":") ve data ile başlayan akış da olay akışıdır.
+  for (const pre of ['\uFEFF', '\r\n\n', ': ping\n\n']) assert.deepStrictEqual(feed(reader('openai-responses', ''), pre + text, 3).models, ['model-x'], JSON.stringify(pre));
+  assert.strictEqual(feed(reader('openai-responses', ''), 'data: ' + JSON.stringify({ type: 'response.completed', response: { model: 'model-y' } }) + '\n\n', 2).format, 'sse');
+  // Akışsız bir JSON gövdesi (hata yanıtı) da başından tanınır.
+  assert.deepStrictEqual(feed(reader('openai-responses', ''), ' ' + JSON.stringify({ error: { code: 'usage_limit_reached', message: 'x' } }), 4),
+    { models: [], complete: false, error_type: 'usage_limit_reached', format: 'json', format_from: 'body' });
+  // Tanınmayan bir baş, yalnızca boşluk ya da boş gövde okunmaz; olay akışına benzeyen ama öyle başlamayan metin de.
+  for (const body of ['<html>event: x', '', '   \n', 'x'.repeat(2000), 'eventually: {}', 'datum']) {
+    assert.deepStrictEqual(feed(reader('openai-responses', ''), body, 3), { models: [], complete: false, format: 'unread' }, JSON.stringify(body.slice(0, 20)));
+  }
+  // Başlık varsa o geçerlidir: başka bir tür bildiren yanıt, gövdesi olay akışına benzese de okunmaz.
+  assert.deepStrictEqual(feed(reader('openai-responses', 'text/html'), text, 64), { models: [], complete: false, format: 'unread' });
+  assert.strictEqual(feed(reader('openai-responses', 'text/event-stream'), text, 64).format_from, undefined);
+});
+
 test('yanıtta iki ayrı model görülürse ikisi de kayda girer', () => {
   const text = sse([['response.created', { type: 'response.created', response: { model: 'model-x' } }], ['response.completed', { type: 'response.completed', response: { model: 'model-y' } }]]);
   assert.deepStrictEqual(feed(reader('openai-responses', 'text/event-stream'), text, 64).models, ['model-x', 'model-y']);

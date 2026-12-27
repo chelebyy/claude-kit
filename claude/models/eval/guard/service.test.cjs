@@ -233,6 +233,26 @@ const SSE = 'event: message_start\ndata: {"type":"message_start","message":{"mod
   'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"gizli çıktı"}}\n\n' +
   'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n';
 
+test('içerik türü başlığı olmayan model yanıtının alanları da kayda girer', async t => {
+  const s = await start(t);
+  const c = session(s.hooks, 'EvaluateHttpResponseHook');
+  const pre = resPreflight();
+  pre.preflight.response.headers = pre.preflight.response.headers.filter(h => h.name !== 'content-type');
+  c.send(pre);
+  assert.ok((await c.next()).data.preflight_result.inspect.duplex);
+  c.send({ begin: {} });
+  assert.ok((await c.next()).data.output_start);
+  const bytes = Buffer.from(SSE);
+  const out = [];
+  for (let i = 0; i < bytes.length; i += 3) { c.send({ input_chunk: { data: bytes.subarray(i, i + 3) } }); out.push((await c.next()).data.output_chunk.data); }
+  assert.ok(Buffer.concat(out).equals(bytes), 'yanıt bayt bayt aynı');
+  c.send({ input_end: {} });
+  assert.ok((await c.next()).data.finish);
+  const [line] = s.records('sb-1');
+  assert.strictEqual(line.content_type, undefined);
+  assert.deepStrictEqual(line.fields, { models: ['model-a'], complete: true, events: 4, usage: { input_tokens: 3, output_tokens: 9 }, service_tier: 'standard', stop_reason: 'end_turn', format: 'sse', format_from: 'body' });
+});
+
 test('model yanıtı parça parça ve değişmeden iletilir; kayda çıkarılmış alanlar girer', async t => {
   const s = await start(t);
   const c = session(s.hooks, 'EvaluateHttpResponseHook');

@@ -150,27 +150,52 @@ const EVENT = { anthropic: anthropicEvent, 'openai-responses': openaiEvent };
 
 // Bir model yanıtının alan okuyucusu. kind: kuraldaki response değeri. contentType: yanıt başlığı.
 // push(parça) / end() çağrılır; fields() kayda girecek nesneyi verir.
+// İçerik türü başlığı hiç yoksa biçim gövdenin başından anlaşılır (fields().format_from: 'body'): canlıda görüldü
+// (2026-12-27), Codex'in model uç noktası olay akışını bu başlık olmadan gönderiyor. Başlık varsa o geçerlidir;
+// başka bir tür bildiren yanıt, gövdesi neye benzerse benzesin okunmaz.
+const SNIFF_BYTES = 512;
+const SSE_START = /^(?:event|data|id|retry):|^:/;
 function reader(kind, contentType) {
   const f = { models: [], complete: false };
-  const ct = String(contentType || '').toLowerCase();
+  const ct = String(contentType || '').trim().toLowerCase();
   const onEvent = EVENT[kind];
   let sse = null;
   let json = null;
   let jsonBytes = 0;
   let failed = false;
   let oversized = false;
-  if (onEvent && ct.startsWith('text/event-stream')) sse = new SseReader((event, data) => { f.events = (f.events || 0) + 1; onEvent(f, event, data); });
+  let fromBody = false;
+  // Başlıksız yanıtın henüz karar verilmemiş ilk baytları (en çok SNIFF_BYTES); null: karar verildi ya da gerekmiyor.
+  let head = onEvent && !ct ? [] : null;
+  const startSse = () => { sse = new SseReader((event, data) => { f.events = (f.events || 0) + 1; onEvent(f, event, data); }); };
+  const takeJson = buf => { jsonBytes += buf.length; if (jsonBytes <= MAX_JSON_BYTES) json.push(buf); else { json = null; oversized = true; } };
+  if (onEvent && ct.startsWith('text/event-stream')) startSse();
   else if (onEvent && ct.startsWith('application/json')) json = [];
+  // Gövdenin başındaki BOM ve boşluklar atlanır; ilk anlamlı baytlar bir olay akışı alanıyla ("event:", "data:",
+  // "id:", "retry:" ya da yorum satırı ":") başlıyorsa olay akışı, "{" ile başlıyorsa JSON'dur; başka her şey okunmaz.
+  // final değilken karar için yeterli bayt yoksa beklenir.
+  const decide = final => {
+    const all = Buffer.concat(head);
+    let i = all.length >= 3 && all[0] === 0xef && all[1] === 0xbb && all[2] === 0xbf ? 3 : 0;
+    while (i < all.length && (all[i] === 0x20 || all[i] === 0x09 || all[i] === 0x0a || all[i] === 0x0d)) i++;
+    if (!final && all.length - i < 7 && all.length < SNIFF_BYTES) return;
+    head = null;
+    const start = all.subarray(i, i + 7).toString('latin1');
+    if (SSE_START.test(start)) { fromBody = true; startSse(); sse.push(all); }
+    else if (start[0] === '{') { fromBody = true; json = []; takeJson(all); }
+  };
   const guard = fn => { if (failed) return; try { fn(); } catch { failed = true; } };
   return {
     push(buf) {
       guard(() => {
-        if (sse) sse.push(buf);
-        else if (json) { jsonBytes += buf.length; if (jsonBytes <= MAX_JSON_BYTES) json.push(buf); else { json = null; oversized = true; } }
+        if (head) { head.push(Buffer.from(buf)); decide(false); }
+        else if (sse) sse.push(buf);
+        else if (json) takeJson(buf);
       });
     },
     end() {
       guard(() => {
+        if (head) decide(true);
         if (sse) sse.end();
         else if (json) {
           let d = null;
@@ -189,6 +214,7 @@ function reader(kind, contentType) {
     fields() {
       // Sınırı aşan akışsız gövde okunmaz; kayıt bunu söyler.
       const out = { ...f, format: sse ? 'sse' : oversized ? 'unread' : jsonBytes ? 'json' : 'unread' };
+      if (fromBody) out.format_from = 'body';
       if (oversized) out.json_oversized = true;
       if (sse && sse.oversized) out.oversized_events = sse.oversized;
       if (failed) out.reader_failed = true;
