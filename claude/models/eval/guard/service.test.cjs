@@ -577,3 +577,15 @@ test('yanıt satırı kendi sınırını aşarsa önce ayrıntı, sonra okunan a
   st.emit('data', { input_end: {} });
   assert.deepStrictEqual(lines.map(l => [l.kind, l.route, l.end, l.line_truncated, 'fields' in l, 'headers' in l]), [['response', 'messages', 'complete', true, false, false]]);
 });
+
+test('istek sonu satırı yazılamazsa işaret bırakılır', () => {
+  const dropped = [];
+  const rec = { write() { throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' }); }, noteDropped(id, what) { dropped.push([id, what]); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight());
+  st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
+  assert.deepStrictEqual(dropped, [['sb-1', 'request_end']]);
+  assert.ok(st.closed);
+});

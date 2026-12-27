@@ -473,4 +473,7 @@ test('kısaltılan ya da karakteri değiştirilen yol ve değer kayıtta işaret
   assert.deepStrictEqual([paths.paths.filter(p => p.startsWith('kkk')).length, paths.pathsTruncated], [1, true]);
   assert.strictEqual(run({ ['k'.repeat(120)]: 1 }).pathsTruncated, false);
   assert.strictEqual(run({ 'alan\u00e9': 1 }).pathsTruncated, true);
+  // Yol ayırıcı taşıyan anahtar listeye hiç girmez: liste eksiktir ve bunu söyler (başka bir ret nedeni önce gelse de).
+  const odd = run({ aaa: 1, 'b.c': 2 });
+  assert.deepStrictEqual([odd.detail, odd.paths.some(p => p.startsWith('b')), odd.pathsTruncated], ['aaa', false, true]);
 });

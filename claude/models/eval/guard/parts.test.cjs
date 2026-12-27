@@ -314,6 +314,24 @@ test('kayıt: kabul edilen her istek için yanıt satırına yer ayrılır; dosy
   assert.throws(() => openRecord(dir, { maxFileBytes: 100, responseLineBytes: 100 }), /response line limit/);
 });
 
+test('kayıt: bir yanıt satırı yalnızca bir yer geri verir; araya giren reddedilen istekler kalan yanıtların yerini alamaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { maxFileBytes: 6000, responseLineBytes: 300 });
+  const file = path.join(dir, 'sb-1.jsonl');
+  for (let i = 0; i < 5; i++) rec.write('sb-1', { kind: 'request', decision: 'allow', i });
+  // Bir yanıt gelir; dört istek hâlâ yanıt bekliyor.
+  rec.write('sb-1', { kind: 'response', pad: 'x'.repeat(200) });
+  // Aday araya ucuz, reddedilen isteklerle dosyayı doldurur.
+  let denied = 0;
+  assert.throws(() => { for (let i = 0; i < 500; i++) { rec.write('sb-1', { kind: 'request', decision: 'deny', i }); denied++; } }, e => e.code === 'RECORD_FULL');
+  assert.ok(denied > 5, 'reddedilen satır ' + denied);
+  assert.ok(fs.statSync(file).size <= 6000 - 4 * 300, 'bekleyen dört yanıtın yeri boş kalmalı');
+  // Kalan dört yanıtın hepsi (sınırına kadar büyük olsa da) yazılır.
+  for (let i = 0; i < 4; i++) rec.write('sb-1', { kind: 'response', pad: 'x'.repeat(220) });
+  assert.ok(fs.statSync(file).size <= 6000);
+  assert.strictEqual(fs.readFileSync(file, 'utf8').trim().split('\n').filter(l => JSON.parse(l).kind === 'response').length, 5);
+});
+
 test('kayıt: yazılamayan satır için kalıcı bir işaret dosyası bırakılır', () => {
   const dir = path.join(tmp(), 'rec');
   const rec = openRecord(dir);

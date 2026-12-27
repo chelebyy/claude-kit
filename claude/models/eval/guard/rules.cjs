@@ -342,7 +342,8 @@ function requestBody(rules, route, buf) {
     }
     for (const [k, x] of Object.entries(node)) {
       // Yol ayırıcı taşıyan ya da boş bir anahtar başka bir yolun yerine geçebilirdi.
-      if (k === '' || BAD_KEY.test(k)) { fail('field_not_allowed', (p ? p + '.' : '') + k.slice(0, LIMITS.pathText)); continue; }
+      // Böyle bir anahtar görülen yollar listesine de girmez: liste eksiktir ve bunu söyler.
+      if (k === '' || BAD_KEY.test(k)) { fail('field_not_allowed', (p ? p + '.' : '') + k.slice(0, LIMITS.pathText)); if (seen) out.pathsTruncated = true; continue; }
       visit(p ? p + '.' + k : k, x);
     }
   }
