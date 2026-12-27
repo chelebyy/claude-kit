@@ -535,3 +535,17 @@ test('headers.observe: değerler tek satır, yazdırılabilir ve sınırlıdır;
   assert.deepStrictEqual(Object.keys(p.observed), ['__proto__']);
   assert.deepStrictEqual(JSON.parse(JSON.stringify(p.observed))['__proto__'], ['v']);
 });
+
+test('headers.observe: bayt sınırına dayanan baş da işaretlenir (satır sayısı sınırın altında olsa da)', () => {
+  const r = compile({ version: 1, mode: 'record', routes: [{ id: 'm', host: 'h.test', method: 'POST', path: '/m', kind: 'model', response: 'anthropic',
+    headers: { allow: ['x-feature', 'x-pad'], observe: ['x-feature'] }, body: { paths: ['model'], pins: { model: ['a'] }, require: ['model'] } }] });
+  const route = r.byTarget.get('h.test POST /m');
+  // OpenShell başı kodlanmış 64 KiB'ta keser: gözlenmeyen büyük bir başlığın ardındaki gözlenen başlık servise hiç
+  // ulaşmamış olabilir. Görülen baş sınıra dayandıysa gözlenen değerlerin eksik olabileceği işaretlenir.
+  const big = [{ name: 'x-pad', value: 'a'.repeat(LIMITS.headerBytes) }, { name: 'x-feature', value: 'on' }];
+  assert.deepStrictEqual(headerObserved(route, big), { observed: { 'x-feature': ['on'] }, truncated: true });
+  assert.deepStrictEqual(headerObserved(route, [{ name: 'x-pad', value: 'a'.repeat(LIMITS.headerBytes) }]), { observed: {}, truncated: true });
+  // Sınırın altındaki baş işaretlenmez; çok baytlı karakterler kodlanmış uzunluklarıyla sayılır.
+  assert.deepStrictEqual(headerObserved(route, [{ name: 'x-pad', value: 'a'.repeat(1000) }, { name: 'x-feature', value: 'on' }]), { observed: { 'x-feature': ['on'] }, truncated: false });
+  assert.strictEqual(headerObserved(route, [{ name: 'x-pad', value: 'ş'.repeat(LIMITS.headerBytes / 2) }]).truncated, true);
+});

@@ -18,7 +18,7 @@
       },
       "body": {
         "paths": ["model", "stream", "store", "tool_choice", "parallel_tool_calls", "prompt_cache_key", "service_tier",
-          "reasoning.effort", "reasoning.context", "text.verbosity", "include[]", "access_programs.cyber",
+          "reasoning.effort", "reasoning.context", "reasoning.summary", "text.verbosity", "include[]", "access_programs.cyber",
           "client_metadata.guardian_credits_requested", "client_metadata.mcp_attribution", "client_metadata.root_turn_id", "client_metadata.session_id",
           "client_metadata.thread_id", "client_metadata.turn_id", "client_metadata.x-codex-installation-id", "client_metadata.x-codex-turn-metadata",
           "client_metadata.x-codex-window-id",
@@ -27,7 +27,7 @@
         "pins": { "model": ["${model}"], "reasoning.effort": ["${effort}"] },
         "require": ["model", "reasoning.effort"],
         "observe": ["model", "stream", "store", "tool_choice", "parallel_tool_calls", "service_tier",
-          "reasoning.effort", "reasoning.context", "text.verbosity", "include[]", "access_programs.cyber",
+          "reasoning.effort", "reasoning.context", "reasoning.summary", "text.verbosity", "include[]", "access_programs.cyber",
           "client_metadata.guardian_credits_requested", "client_metadata.mcp_attribution",
           "input[].type", "input[].role", "input[].tools[].type", "input[].tools[].name", "input[].tools[].tools[].type", "input[].tools[].tools[].name",
           "tools[].type", "tools[].name"]

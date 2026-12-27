@@ -214,15 +214,21 @@ function ows(s) {
   return s.slice(a, b);
 }
 
+// İsteğin başı OpenShell'in sınırına dayanmış mı (kesilmiş olabilir: görülmeyen satır sınanamaz ve gözlenemez). Dönen:
+// null ya da hangi sınır ('lines' | 'bytes'). Bayt sınırı kodlanmış bayt cinsindendir: UTF-8 uzunluğu ve satır başına
+// kodlama payı sayılır.
+function headFull(headers) {
+  if (headers.length >= LIMITS.headerLines) return 'lines';
+  let bytes = 0;
+  for (const x of headers) bytes += Buffer.byteLength(String((x && x.name) || ''), 'utf8') + Buffer.byteLength(String((x && x.value) || ''), 'utf8') + 16;
+  return bytes >= LIMITS.headerBytes ? 'bytes' : null;
+}
+
 function headerVerdict(route, headers) {
   const h = route.headers;
   if (!h) return null;
-  // Sınıra dayanan bir baş kesilmiş olabilir: görülmeyen satır sınanamaz.
-  if (headers.length >= LIMITS.headerLines) return { reason: 'too_many_headers', detail: String(headers.length) };
-  // Sınır kodlanmış bayt cinsindendir: UTF-8 uzunluğu ve satır başına kodlama payı sayılır.
-  let bytes = 0;
-  for (const x of headers) bytes += Buffer.byteLength(String((x && x.name) || ''), 'utf8') + Buffer.byteLength(String((x && x.value) || ''), 'utf8') + 16;
-  if (bytes >= LIMITS.headerBytes) return { reason: 'too_many_headers', detail: 'bytes' };
+  const full = headFull(headers);
+  if (full) return { reason: 'too_many_headers', detail: full === 'lines' ? String(headers.length) : 'bytes' };
   const seen = new Set();
   const pinned = new Set();
   for (const { name, value } of headers.map(x => x || {})) {
@@ -250,13 +256,14 @@ function headerVerdict(route, headers) {
 // Kuralın headers.observe listesindeki başlıkların istekteki değerleri (kayıt için). Karardan bağımsızdır: kuralın
 // reddedeceği istekte de döner. Değerler safeText'ten geçer; başlık başına ayrı değer sayısı ve toplam metin
 // sınırlıdır. Sığmayan, kısaltılan ya da karakteri değiştirilen değer `truncated` ile işaretlenir; başı OpenShell'in
-// sınırına dayanan istekte de işaretlenir (görülmeyen satır olabilir).
+// sınırına (satır ya da bayt) dayanan istekte de işaretlenir (görülmeyen satır olabilir). Bu, kuralın kararından
+// bağımsızdır: sorgu şartına takılan istekte başlık kuralı hiç sınanmaz, işaret yine konur.
 function headerObserved(route, headers) {
   const h = route && route.headers;
   const out = { observed: {}, truncated: false };
   if (!h || !h.observe.size) return out;
   const list = headers || [];
-  if (list.length >= LIMITS.headerLines) out.truncated = true;
+  if (headFull(list)) out.truncated = true;
   const seen = new Map();
   let bytes = 0;
   for (const x of list.slice(0, LIMITS.headerLines)) {
