@@ -44,8 +44,11 @@ test('kural açıkken model yolu zorunlu alan ve sabit değer olmadan kabul edil
 });
 
 test('sabitlenen ya da zorunlu yol izinli yollarda olmalı; opak alt ağacın içine kural yazılamaz', () => {
-  const a = spec(); a.routes[0].body.pins['reasoning.effort'] = ['x'];
-  assert.match(specProblem(a), /not in body\.paths/);
+  const a = spec(); a.routes[0].body.require.push('reasoning.effort');
+  assert.match(specProblem(a), /required but not in body\.paths/);
+  // Sabitlenen yol izinli sayılır; üst kapları ayrıca yazmak gerekmez.
+  const c = spec(); c.routes[0].body.pins['reasoning.effort'] = ['x'];
+  assert.strictEqual(specProblem(c), null);
   const b = spec(); b.routes[0].body.paths.push('messages[].role');
   assert.match(specProblem(b), /inside the opaque subtree/);
 });
@@ -69,7 +72,7 @@ test('sorgu yalnızca listedeki metinle geçer; liste yoksa yalnızca boş sorgu
   assert.strictEqual(requestHead(r, head({ query: 'beta=true&x=1' })).reason, 'query_not_allowed');
   assert.strictEqual(requestHead(r, head({ query: '' })).reason, 'query_not_allowed');
   assert.strictEqual(requestHead(r, head({ method: 'GET', path: '/api/claude_code/settings', query: 'a=1' })).reason, 'query_not_allowed');
-  assert.strictEqual(requestHead(r, head({ method: 'GET', path: '/api/claude_code/settings', query: '', headers: [], modes: [] })).next, 'continue');
+  assert.strictEqual(requestHead(r, head({ method: 'GET', path: '/api/claude_code/settings', query: '', headers: [], modes: [], unavailable: ['bodyless'] })).next, 'continue');
 });
 
 test('başlık kuralı: listede olmayan ad, sabit değerden farklı değer ve listede olmayan parça reddedilir', () => {
@@ -104,7 +107,13 @@ test('gövdesiz yan yol: bildirilen gövde reddedilir, biçim sunulmuşsa boşlu
   assert.strictEqual(get({ declared: 12 }).reason, 'body_not_allowed');
   assert.strictEqual(get({ modes: ['whole'] }).next, 'empty');
   assert.strictEqual(get({ modes: [], unavailable: ['encoded'] }).reason, 'body_not_allowed');
-  assert.strictEqual(get({ modes: [], unavailable: [] }).next, 'continue');
+  // Gövde biçimi sunulmadıysa istek ancak gövdesiz olduğu bildirilirse geçer; başka her neden ret demektir.
+  assert.strictEqual(get({ modes: [], unavailable: ['bodyless', 'bodyless'] }).next, 'continue');
+  assert.strictEqual(get({ modes: [], unavailable: [], declared: 0 }).next, 'continue');
+  assert.strictEqual(get({ modes: [], unavailable: [], declared: '0' }).next, 'continue');
+  for (const un of [[], ['no_transform'], ['partial'], ['open_ended'], ['truncation_undetectable'], ['bodyless', 'over_limit'], ['something_new']]) {
+    assert.strictEqual(get({ modes: [], unavailable: un }).reason, 'body_not_allowed', JSON.stringify(un));
+  }
 });
 
 test('gövdesi serbest yan yol gövdeye bakılmadan geçer', () => {
@@ -199,12 +208,15 @@ test('opak alt ağacın içine bakılmaz: mesaj içeriği serbesttir', () => {
   assert.strictEqual(out.reason, null);
 });
 
-test('çok derin gövde yığını taşırmadan reddedilir', () => {
+test('çok derin gövde servisi düşürmez: ya JSON sayılmaz ya da olduğu gibi yeniden yazılır', () => {
   const r = rules();
-  let deep = '1';
-  for (let i = 0; i < 200; i++) deep = '{"thinking":' + deep + '}';
-  const out = requestBody(r, modelRoute(r), buf('{"model":"model-a","thinking":' + deep + '}'));
-  assert.ok(out.reason === 'body_too_deep' || out.reason === 'field_not_allowed', out.reason);
+  for (const depth of [500, 3000, 200000]) {
+    const text = '{"model":"model-a","stream":true,"output_config":{"effort":"medium"},"messages":' + '['.repeat(depth) + ']'.repeat(depth) + '}';
+    let out;
+    try { out = requestBody(r, modelRoute(r), buf(text)); } catch (e) { out = { threw: e.constructor.name }; }
+    // Yeniden yazma yığını taşırırsa hata fırlar; servis bunu "guard_error" ile reddeder (service.test.cjs).
+    assert.ok(out.threw === 'RangeError' || out.reason === 'body_not_json' || (out.reason === null && out.replacement.toString() === text), 'derinlik ' + depth);
+  }
 });
 
 test('record kipi: karar hesaplanır ama gövde yeniden yazılmaz; görülen yollar ve değerler döner', () => {
@@ -213,6 +225,9 @@ test('record kipi: karar hesaplanır ama gövde yeniden yazılmaz; görülen yol
   const out = requestBody(r, modelRoute(r), buf(body({ service_tier: 'priority', tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }] })));
   assert.strictEqual(out.replacement, null);
   assert.ok(out.reason, 'neden hesaplanmalı');
+  // Kurala uyan gövde de record kipinde yeniden yazılmaz.
+  const ok = requestBody(r, modelRoute(r), buf(body()));
+  assert.deepStrictEqual([ok.reason, ok.replacement], [null, null]);
   assert.ok(out.paths.includes('service_tier') && out.paths.includes('tools[].type') && out.paths.includes('tools[].max_uses'));
   assert.ok(!out.paths.some(p => p.startsWith('messages.') || p.startsWith('messages[]')), 'opak alt ağacın içi kayda girmez');
   assert.deepStrictEqual(out.observed['tools[].name'], ['web_search']);
@@ -251,10 +266,11 @@ test('dizi elemanları: skaler eleman ancak yolu listedeyse geçer; sabitlenen e
   // Sabit değer, elemanı bir dizinin ya da nesnenin içine koyarak atlatılamaz.
   assert.deepStrictEqual(why(body({ betas: [['b2']] })), ['value_not_allowed', 'betas[]']);
   assert.deepStrictEqual(why(body({ betas: [{ id: 'b2' }] })), ['value_not_allowed', 'betas[]']);
-  // 'metadata' izinli ama 'metadata[]' değil: skaler elemanlar reddedilir.
-  assert.deepStrictEqual(why(body({ metadata: ['x'] })), ['field_not_allowed', 'metadata[]']);
-  assert.deepStrictEqual(why(body({ stop: [['x']] })), ['field_not_allowed', 'stop[][]']);
-  assert.deepStrictEqual(why(body({ tools: ['web_search'] })), ['field_not_allowed', 'tools[]']);
+  // 'metadata' bir nesnedir ('metadata.user_id' yazılı): dizi olamaz. 'stop[]' skalerdir: iç içe dizi olamaz.
+  assert.deepStrictEqual(why(body({ metadata: ['x'] })), ['value_not_allowed', 'metadata']);
+  assert.deepStrictEqual(why(body({ stop: [['x']] })), ['value_not_allowed', 'stop[]']);
+  // 'tools[]' bir nesnedir ('tools[].name' yazılı): skaler eleman olamaz.
+  assert.deepStrictEqual(why(body({ tools: ['web_search'] })), ['value_not_allowed', 'tools[]']);
 });
 
 test('record kipinde skaler dizi elemanlarının yolu da kayda girer', () => {
@@ -272,4 +288,123 @@ test('zorunlu başlık eksikse istek reddedilir; zorunlu başlık izinli sayıl�
   assert.strictEqual(requestHead(r, head({ headers: [{ name: 'anthropic-version', value: '2023-06-01' }] })).next, 'whole');
   s.routes[0].headers.require = 'anthropic-version';
   assert.match(specProblem(s), /headers\.require/);
+});
+
+test('kap ile skaler karışmaz: dizi ya da nesne beklenen yere skaler, skaler beklenen yere kap yazılamaz', () => {
+  const r = rules();
+  const why = o => { const x = requestBody(r, modelRoute(r), buf(o)); return [x.reason, x.detail]; };
+  // 'betas[]' sabitlenmiştir; değeri 'betas' alanına skaler olarak yazmak sabiti atlatamaz.
+  assert.deepStrictEqual(why(body({ betas: 'b2' })), ['value_not_allowed', 'betas']);
+  assert.deepStrictEqual(why(body({ betas: 'b1' })), ['value_not_allowed', 'betas']);
+  assert.deepStrictEqual(why(body({ tools: 'web_search' })), ['value_not_allowed', 'tools']);
+  assert.deepStrictEqual(why(body({ thinking: 'enabled' })), ['value_not_allowed', 'thinking']);
+  assert.deepStrictEqual(why(body({ output_config: ['medium'] })), ['value_not_allowed', 'output_config']);
+  // Skaler yola boş kap da yazılamaz; nesne elemanı beklenen diziye iç içe dizi konamaz.
+  assert.deepStrictEqual(why(body({ max_tokens: {} })), ['value_not_allowed', 'max_tokens']);
+  assert.deepStrictEqual(why(body({ max_tokens: [] })), ['value_not_allowed', 'max_tokens']);
+  assert.deepStrictEqual(why(body({ tools: [[], {}] })), ['value_not_allowed', 'tools[]']);
+  assert.deepStrictEqual(why(body({ stop: [{}] })), ['value_not_allowed', 'stop[]']);
+  // Kap beklenen yerde null "gönderilmemiş" sayılır: geçer, ama zorunlu alanı karşılamaz.
+  assert.deepStrictEqual(why(body({ thinking: null, tools: null })), [null, '']);
+  assert.deepStrictEqual(why(body({ output_config: null })), ['field_missing', 'output_config.effort']);
+  // Sabit karşılaştırması türe duyarlıdır.
+  assert.deepStrictEqual(why(body({ stream: 1 })), ['value_not_allowed', 'stream']);
+  assert.deepStrictEqual(why(body({ model: null })), ['value_not_allowed', 'model']);
+});
+
+test('belirsiz kural reddedilir: opak yol sabitlenemez, gözlenemez, listelenemez; bir yol hem nesne hem dizi olamaz', () => {
+  const bad = (change, re) => { const s = spec(); change(s.routes[0].body, s); assert.match(specProblem(s) || 'geçerli sayıldı', re); };
+  bad(b => { b.opaque.push('model'); }, /opaque and cannot also be listed, pinned or observed/);
+  bad(b => { b.opaque.push('tool_choice'); b.pins.tool_choice = ['auto']; }, /opaque and cannot also/);
+  bad(b => { b.opaque.push('metadata.user_id'); b.observe.push('metadata.user_id'); }, /opaque and cannot also|not a listed scalar/);
+  bad(b => { b.opaque.push('input[]'); }, /cannot be opaque/);
+  bad(b => { b.paths.push('tools.name'); }, /both as an object and as an array/);
+  bad(b => { b.pins.tools = ['x']; }, /pinned but has child paths/);
+  bad(b => { b.observe.push('tools'); }, /not a listed scalar path/);
+  bad(b => { b.observe.push('nowhere'); }, /not a listed scalar path/);
+  bad(b => { b.paths.push('a..b'); }, /not a valid body path/);
+  bad(b => { b.paths.push('a[0]'); }, /not a valid body path/);
+  bad(b => { b.typo = []; }, /needs a body rule/);
+  bad((b, s) => { s.routes[0].headers.typo = []; }, /headers has an unknown key/);
+  const big = spec(); big.routes[0].body.paths.push(...Array.from({ length: 400 }, (_, i) => 'p' + i + 'x'.repeat(200)));
+  assert.match(specProblem(big), /too large/);
+});
+
+test('zorunlu dizi elemanı yolu nesne elemanlarıyla da karşılanır', () => {
+  const s = spec(); s.routes[0].body.require.push('tools[]');
+  const r = compile(s);
+  assert.strictEqual(requestBody(r, modelRoute(r), buf(body())).reason, null);
+  const x = requestBody(r, modelRoute(r), buf(body({ tools: [] })));
+  assert.deepStrictEqual([x.reason, x.detail], ['field_missing', 'tools[]']);
+});
+
+test('başlık kuralı: boş değer zorunlu başlığı karşılamaz; yalnızca boşluk ve sekme kırpılır; sabitlenen başlık bir kez gelir', () => {
+  const s = spec();
+  s.routes[0].headers.require = ['anthropic-beta'];
+  const r = compile(s);
+  const verdict = headers => { const d = requestHead(r, head({ headers })); return d.next === 'deny' ? d.reason : d.next; };
+  assert.strictEqual(verdict([{ name: 'anthropic-beta', value: 'feature-a' }]), 'whole');
+  assert.strictEqual(verdict([{ name: 'anthropic-beta', value: ' \tfeature-a\t, feature-b ' }]), 'whole');
+  for (const v of ['', ',', ' , ,', '\t']) assert.strictEqual(verdict([{ name: 'anthropic-beta', value: v }]), 'header_missing', JSON.stringify(v));
+  // Bölünemez boşluk HTTP'de boşluk değildir: parça listedeki adla aynı sayılmaz.
+  assert.strictEqual(verdict([{ name: 'anthropic-beta', value: '\u00a0feature-a' }]), 'header_value_not_allowed');
+  const ct = { name: 'content-type', value: 'application/json' };
+  const beta = { name: 'anthropic-beta', value: 'feature-a' };
+  assert.strictEqual(verdict([beta, ct]), 'whole');
+  assert.strictEqual(verdict([beta, ct, ct]), 'header_value_not_allowed');
+});
+
+test('başlık sayısı OpenShell\'in sınırına dayanırsa istek reddedilir (görülmeyen satır sınanamaz)', () => {
+  const r = rules();
+  const many = n => Array.from({ length: n }, () => ({ name: 'accept', value: '*/*' }));
+  assert.strictEqual(requestHead(r, head({ headers: many(127) })).next, 'whole');
+  assert.strictEqual(requestHead(r, head({ headers: many(128) })).reason, 'too_many_headers');
+  // Bayt sınırı (kodlanmış 64 KiB) için de aynısı: sınıra yaklaşan baş reddedilir.
+  const fat = n => [{ name: 'accept', value: 'x'.repeat(n) }];
+  assert.strictEqual(requestHead(r, head({ headers: fat(40 * 1024) })).next, 'whole');
+  assert.strictEqual(requestHead(r, head({ headers: fat(48 * 1024) })).reason, 'too_many_headers');
+});
+
+test('record kipi: çok uzun anahtarın altına inilmez ve servis oyalanmaz', () => {
+  const r = compile(spec({ mode: 'record' }));
+  const inner = {};
+  for (let i = 0; i < 20000; i++) inner['k' + i] = [1, 2, 3];
+  const started = Date.now();
+  const out = requestBody(r, modelRoute(r), buf(body({ ['a'.repeat(1000000)]: inner })));
+  // Düzeltmeden önce bu gövde dakikalar sürüyordu; sınır bol tutuldu.
+  assert.ok(Date.now() - started < 5000, 'süre ' + (Date.now() - started) + ' ms');
+  assert.strictEqual(out.pathsTruncated, true);
+  assert.ok(!out.paths.some(p => p.includes('k1')), 'uzun anahtarın altındaki yollar toplanmaz');
+});
+
+test('kayda giden metin JSON\'da uzamaz: tırnak ve ters bölü taşıyan yollar ve değerler bütçeyi aşamaz', () => {
+  assert.strictEqual(safeText('a"b\\c'), 'a?b?c');
+  const s = spec({ mode: 'record' });
+  s.routes[0].body.observe.push('stop[]');
+  const r = compile(s);
+  const wide = {};
+  for (let i = 0; i < 3000; i++) wide[String(i).padStart(5, '0') + '"'.repeat(200)] = 1;
+  const out = requestBody(r, modelRoute(r), buf(body({ ...wide, stop: Array.from({ length: 64 }, (_, i) => i + '\\'.repeat(200)) })));
+  assert.strictEqual(out.pathsTruncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify({ paths: out.paths, observed: out.observed })) < 160 * 1024);
+});
+
+test('gözlenen değerler sığmazsa kayıt bunu söyler', () => {
+  const s = spec();
+  s.routes[0].body.observe.push('stop[]');
+  const r = compile(s);
+  const few = requestBody(r, modelRoute(r), buf(body({ stop: ['a', 'b'] })));
+  assert.strictEqual(few.observedTruncated, undefined);
+  const many = requestBody(r, modelRoute(r), buf(body({ stop: Array.from({ length: 65 }, (_, i) => 'v' + i) })));
+  assert.deepStrictEqual([many.observed['stop[]'].length, many.observedTruncated], [64, true]);
+  // Toplam bütçe: çok sayıda gözlenen yol birlikte satır sınırını aşamaz.
+  const wide = spec();
+  const names = Array.from({ length: 300 }, (_, i) => 'f' + i);
+  wide.routes[0].body.paths.push(...names.map(n => n + '[]'));
+  wide.routes[0].body.observe.push(...names.map(n => n + '[]'));
+  const rw = compile(wide);
+  const fill = Object.fromEntries(names.map(n => [n, Array.from({ length: 64 }, (_, i) => i + 'x'.repeat(157))]));
+  const out = requestBody(rw, modelRoute(rw), buf(body(fill)));
+  assert.strictEqual(out.observedTruncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(out.observed)) < 64 * 1024);
 });

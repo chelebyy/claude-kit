@@ -195,3 +195,94 @@ test('kayıt: başkalarına açık klasör ve göreli yol reddedilir; bağlantı
   assert.throws(() => rec.write('sb-9', { kind: 'request' }));
   assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'dokunma');
 });
+
+test('kayıt: kısa yazma başarı sayılmaz; satır tamamlanana kadar yazılır', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  const real = rec.io.writeSync;
+  let calls = 0;
+  // Her çağrıda istenenin en çok yarısı yazılır.
+  rec.io.writeSync = (fd, buf, off, len) => { calls++; return real(fd, buf, off, Math.max(1, Math.floor(len / 2))); };
+  rec.write('sb-1', { kind: 'request', note: 'x'.repeat(300) });
+  rec.write('sb-1', { kind: 'response' });
+  assert.ok(calls > 4);
+  const lines = fs.readFileSync(path.join(dir, 'sb-1.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepStrictEqual(lines.map(l => l.kind), ['request', 'response']);
+});
+
+test('kayıt: yazma yarıda kalırsa hata verir ve yarım satır dosyada kalmaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  rec.write('sb-1', { kind: 'request' });
+  const file = path.join(dir, 'sb-1.jsonl');
+  const before = fs.readFileSync(file, 'utf8');
+  const real = rec.io.writeSync;
+  let first = true;
+  // Disk dolarken: ilk çağrı birkaç bayt yazar, sonraki hiç yazamaz.
+  rec.io.writeSync = (fd, buf, off) => { if (first) { first = false; return real(fd, buf, off, 5); } return 0; };
+  assert.throws(() => rec.write('sb-1', { kind: 'response' }), /short write/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  rec.io.writeSync = () => { const e = new Error('ENOSPC'); e.code = 'ENOSPC'; throw e; };
+  assert.throws(() => rec.write('sb-1', { kind: 'response' }), /ENOSPC/);
+  rec.io.writeSync = real;
+  rec.write('sb-1', { kind: 'response' });
+  assert.deepStrictEqual(fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l).kind), ['request', 'response']);
+});
+
+test('kayıt: satır diske eşitlenmeden yazma başarı sayılmaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  let synced = 0;
+  const real = rec.io.fdatasyncSync;
+  rec.io.fdatasyncSync = fd => { synced++; return real(fd); };
+  rec.write('sb-1', { kind: 'request' });
+  assert.strictEqual(synced, 1);
+  rec.io.fdatasyncSync = () => { throw new Error('EIO'); };
+  assert.throws(() => rec.write('sb-1', { kind: 'response' }), /EIO/);
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'sb-1.jsonl'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('kayıt: sandbox dosyasının üst sınırı vardır; dolunca yazma hata verir, öteki sandbox etkilenmez', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { maxFileBytes: 600 });
+  let written = 0;
+  assert.throws(() => { for (let i = 0; i < 100; i++) { rec.write('sb-1', { kind: 'request', i }); written++; } }, e => e.code === 'RECORD_FULL');
+  assert.ok(written > 2 && written < 100);
+  const text = fs.readFileSync(path.join(dir, 'sb-1.jsonl'), 'utf8');
+  assert.ok(text.length <= 600);
+  assert.strictEqual(text.trim().split('\n').map(l => JSON.parse(l)).length, written);
+  rec.write('sb-2', { kind: 'request' });
+});
+
+test('kayıt: sınırı aşan satır tanınabilir bir hatayla reddedilir', () => {
+  const rec = openRecord(path.join(tmp(), 'rec'));
+  assert.throws(() => rec.write('sb-1', { kind: 'request', big: 'x'.repeat(300 * 1024) }), e => e.code === 'LINE_TOO_LARGE');
+  assert.ok(!fs.existsSync(rec.fileFor('sb-1')));
+});
+
+test('akışsız başarılı yanıt (stream: false) da okunur', () => {
+  const a = feed(reader('anthropic', 'application/json'), JSON.stringify({ type: 'message', model: 'model-b', stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 7 }, content: [{ type: 'text', text: 'kayda girmez' }] }), 50);
+  assert.deepStrictEqual(a, { models: ['model-b'], complete: true, usage: { input_tokens: 5, output_tokens: 7 }, stop_reason: 'end_turn', format: 'json' });
+  const o = feed(reader('openai-responses', 'application/json'), JSON.stringify({ object: 'response', status: 'completed', model: 'model-y', error: null, reasoning: { effort: 'high' }, service_tier: 'priority', usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 } }), 50);
+  assert.deepStrictEqual(o, { models: ['model-y'], complete: true, effort: 'high', service_tier: 'priority', usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 }, status: 'completed', format: 'json' });
+  const inc = feed(reader('openai-responses', 'application/json'), JSON.stringify({ object: 'response', status: 'incomplete', model: 'model-y', incomplete_details: { reason: 'max_output_tokens' } }), 50);
+  assert.deepStrictEqual([inc.complete, inc.error_type, inc.status], [false, 'error', 'incomplete']);
+});
+
+test('sınırı aşan akışsız gövde okunmadı diye işaretlenir', () => {
+  const f = feed(reader('anthropic', 'application/json'), JSON.stringify({ type: 'message', model: 'model-b', pad: 'x'.repeat(300 * 1024) }), 8192);
+  assert.deepStrictEqual(f, { models: [], complete: false, format: 'unread', json_oversized: true });
+});
+
+test('SSE: yalnızca CR ile biten satırlar ve olay adı yalnızca "event:" satırında olan olaylar okunur', () => {
+  const text = 'event: message_start\rdata: {"message":{"model":"model-a"}}\r\revent: message_stop\rdata: {}\r\r';
+  for (const size of [1, 3, 1000]) {
+    const f = feed(reader('anthropic', 'text/event-stream'), text, size);
+    assert.deepStrictEqual([f.models, f.complete, f.events], [['model-a'], true, 2], 'parça ' + size);
+  }
+  const failed = sse([['response.failed', { response: { model: 'model-x', status: 'failed', error: { code: 'server_error' } } }]]);
+  const g = feed(reader('openai-responses', 'text/event-stream'), failed, 20);
+  assert.deepStrictEqual([g.complete, g.error_type, g.status], [false, 'server_error', 'failed']);
+  const err = feed(reader('anthropic', 'text/event-stream'), sse([['error', { type: 'error', error: { type: 'overloaded_error' } }]]), 20);
+  assert.deepStrictEqual([err.complete, err.error_type], [false, 'overloaded_error']);
+});

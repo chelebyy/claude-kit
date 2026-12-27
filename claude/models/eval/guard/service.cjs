@@ -28,13 +28,28 @@ const CAP_HOOKS = 'openshell.supervisor-middleware.http-hooks';
 const PROTO_DIR = path.join(__dirname, 'proto');
 const MODE = { HTTP_BODY_MODE_WHOLE_BODY: 'whole', HTTP_BODY_MODE_DUPLEX: 'duplex' };
 
-// google.protobuf.Struct -> düz JSON değeri.
-const unval = v => (!v ? null : 'stringValue' in v ? v.stringValue : 'numberValue' in v ? v.numberValue : 'boolValue' in v ? v.boolValue :
-  v.listValue ? (v.listValue.values || []).map(unval) : v.structValue ? unstruct(v.structValue) : null);
-const unstruct = st => Object.fromEntries(Object.entries((st && st.fields) || {}).map(([k, v]) => [k, unval(v)]));
+// google.protobuf.Struct -> düz JSON değeri. Derinlik sınırlıdır; aşılırsa hata fırlatır (çağıran yakalar).
+const STRUCT_DEPTH = 32;
+function unval(v, depth) {
+  if (depth > STRUCT_DEPTH) throw new Error('config is nested too deeply');
+  if (!v) return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('numberValue' in v) return v.numberValue;
+  if ('boolValue' in v) return v.boolValue;
+  if (v.listValue) return (v.listValue.values || []).map(x => unval(x, depth + 1));
+  if (v.structValue) return unstruct(v.structValue, depth + 1);
+  return null;
+}
+function unstruct(st, depth = 0) {
+  return Object.fromEntries(Object.entries((st && st.fields) || {}).map(([k, v]) => [k, unval(v, depth + 1)]));
+}
 
 const lower = s => String(s || '').replace(/^HTTP_BODY_UNAVAILABLE_REASON_/, '').replace(/^MIDDLEWARE_SESSION_END_REASON_/, '').toLowerCase();
 const headerOf = (headers, name) => { const h = (headers || []).find(x => x && x.name === name); return h ? String(h.value || '') : ''; };
+// Kuralda adı yazılmamış başlıkların değeri kayda girmez; bu iki başlığın yalnızca sınıfı yazılır.
+const ENCODINGS = ['identity', 'gzip', 'deflate', 'br', 'zstd'];
+const encodingClass = v => { const t = v.trim().toLowerCase(); return !t ? undefined : ENCODINGS.includes(t) ? t : 'other'; };
+const typeClass = v => { const t = v.trim().toLowerCase(); return !t ? undefined : t.startsWith('text/event-stream') ? 'sse' : t.startsWith('application/json') ? 'json' : 'other'; };
 
 // grpc: @grpc/grpc-js modülü. record: openRecord sonucu. verify: jwt.verifier sonucu ya da null (kimlik doğrulamasız).
 // log: tek satırlık tanı iletisi alan işlev (stderr). Dönen: gRPC'ye verilecek işleyiciler.
@@ -55,9 +70,27 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
     catch (e) { log('rejected call: ' + safeText(e.message, 80)); return null; }
   };
   const unauthenticated = () => ({ code: grpc.status.UNAUTHENTICATED, details: 'unauthenticated' });
+  // Satır sınırı aşılırsa ayrıntı alanları atılır ve satır yine yazılır: sığmayan ayrıntı isteği kayıtsız bırakmaz.
+  const put = (id, out) => {
+    try { record.write(id, out); } catch (e) {
+      if (!e || e.code !== 'LINE_TOO_LARGE') throw e;
+      const { paths, observed, header_names, trailer_names, ancestors, headers, fields, detail, ...rest } = out;
+      record.write(id, { ...rest, line_truncated: true });
+    }
+  };
 
   function describe(call, cb) {
     if (!authorize(call, ['gateway', 'supervisor'])) return cb(unauthenticated());
+    // Karşı taraf bir protokol sürümü ya da zorunlu yetenek bildirdiyse ve bu servis onu karşılamıyorsa trafik kabul
+    // edilmez (protokol: "Middleware must reject unmet requirements before accepting traffic").
+    const peer = call.request && call.request.gateway;
+    if (peer) {
+      const unmet = (peer.required_capabilities || []).filter(c => c !== CAP_CONTRACT && c !== CAP_HOOKS);
+      if ((peer.protocol_version && Number(peer.protocol_version.major) !== 1) || unmet.length) {
+        log('describe refused: unsupported protocol version or capability');
+        return cb({ code: grpc.status.FAILED_PRECONDITION, details: 'unsupported protocol version or required capability' });
+      }
+    }
     cb(null, {
       name: NAME, service_version: VERSION,
       bindings: [
@@ -72,7 +105,8 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
 
   function validateConfig(call, cb) {
     if (!authorize(call, ['gateway', 'supervisor'])) return cb(unauthenticated());
-    const problem = specProblem(unstruct(call.request && call.request.config));
+    let problem;
+    try { problem = specProblem(unstruct(call.request && call.request.config)); } catch (e) { problem = safeText(e && e.message, 120) || 'config could not be read'; }
     cb(null, { valid: !problem, reason: problem || '' });
   }
 
@@ -96,15 +130,17 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
     let pending = null;    // gövde beklenen karar (requestHead sonucu)
     let line = null;       // kayda yazılacak istek satırı
     let ended = false;
+    let decided = false;   // istek satırı yazıldı
     const finish = () => { if (!ended) { ended = true; stream.end(); } };
-    // Karar: reason null ise geçer. record kipinde reddedilmez; neden "would_deny" olarak kayda girer.
-    // Kayıt yazılamazsa istek geçmez (kip ne olursa olsun): kayıtsız geçen istek olmaz.
-    const decide = (reason, detail, pass) => {
-      const recordOnly = s.rules && s.rules.mode === 'record';
+    // Karar: reason null ise geçer. record kipinde reddedilmez; neden "would_deny" olarak kayda girer (force: kipten
+    // bağımsız ret). Kayıt yazılamazsa istek geçmez (kip ne olursa olsun): kayıtsız geçen istek olmaz.
+    const decide = (reason, detail, pass, force) => {
+      decided = true;
+      const recordOnly = !force && s.rules && s.rules.mode === 'record';
       const code = reason && REASON.test(reason) ? reason : reason ? 'denied' : null;
       const out = { kind: 'request', ...s.base, ...line, decision: code && !recordOnly ? 'deny' : 'allow' };
       if (code) { out[recordOnly ? 'would_deny' : 'reason'] = code; if (detail) out.detail = safeText(detail, 160); }
-      try { record.write(s.sandboxId, out); } catch (e) {
+      try { put(s.sandboxId, out); } catch (e) {
         log('record write failed: ' + safeText(e.message, 120));
         stream.write({ deny: { diagnostics: { reason_code: 'record_failed' } } }); finish(); return;
       }
@@ -112,6 +148,8 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
     };
     const onEvent = ev => {
       if (ev.preflight) {
+        // Bir akışta tek bir preflight olur; ikincisi kuralı, sandbox'ı ya da kayıt satırını değiştiremez.
+        if (s) { if (!decided) decide('protocol_error', 'second preflight', () => {}, true); return; }
         const p = ev.preflight;
         s = open(claims, p);
         const head = p.request || {};
@@ -121,9 +159,9 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         const unavailable = (p.unavailable_body_modes || []).map(u => lower(u.reason));
         line = { host: safeText(target.host || '', 120), port: Number(target.port) || undefined, method: safeText(target.method || '', 16), path: safeText(target.path || '', 200),
           query: safeText(target.query || '', 80), header_names: [...new Set(headers.slice(0, 128).map(h => safeText(h.name || '', 60)))].sort(),
-          content_encoding: safeText(headerOf(headers, 'content-encoding'), 40) || undefined,
+          content_encoding: encodingClass(headerOf(headers, 'content-encoding')),
           declared_bytes: p.declared_body_bytes === undefined || p.declared_body_bytes === null ? undefined : Number(p.declared_body_bytes) };
-        if (s.deny) { s.base = s.base || {}; decide(s.deny, s.detail, () => {}); return; }
+        if (s.deny) { s.base = s.base || {}; decide(s.deny, s.detail, () => {}, true); return; }
         const h = requestHead(s.rules, { host: target.host, method: target.method, path: target.path, query: target.query, headers,
           declared: p.declared_body_bytes, modes, unavailable });
         line.route = h.route ? h.route.id : undefined;
@@ -148,6 +186,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         if (h.next === 'empty') { decide(data.length ? 'body_not_allowed' : trailers.length ? 'trailers_not_allowed' : null, '', unchanged); return; }
         const r = requestBody(s.rules, h.route, data);
         if (Object.keys(r.observed).length) line.observed = r.observed;
+        if (r.observedTruncated) line.observed_truncated = true;
         if (r.paths) { line.paths = r.paths; if (r.pathsTruncated) line.paths_truncated = true; }
         // Yeniden yazılan gövde özgün gövdeden uzun olabilir (ör. 1e15 -> 1000000000000000); sınırı aşarsa reddedilir.
         if (!r.reason && r.replacement && r.replacement.length > h.limit) { r.reason = 'body_too_large'; r.replacement = null; }
@@ -158,17 +197,26 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         });
         return;
       }
-      if (ev.session_end && s && s.sandboxId !== undefined) {
-        try { record.write(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, reason: lower(ev.session_end.reason) }); }
-        catch (e) { log('record write failed: ' + safeText(e.message, 120)); }
+      // Karar verilmeden gelen oturum sonu (aday bağlantıyı kesti, politika reddetti...): nedeni kayda girer. Karardan
+      // sonra akış kapalıdır ve bu olay işlenmez.
+      if (ev.session_end) {
+        if (s && !decided && s.sandboxId !== undefined) {
+          try { put(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, reason: lower(ev.session_end.reason) }); }
+          catch (e) { log('record write failed: ' + safeText(e.message, 120)); }
+        }
         finish();
       }
     };
     stream.on('data', ev => {
-      if (ended && !ev.session_end) return;
+      if (ended) return;
       try { onEvent(ev); } catch (e) {
-        // Beklenmeyen bir hata isteği geçirmez.
+        // Beklenmeyen bir hata isteği geçirmez; ret kayda da yazılır.
         log('request hook failed: ' + safeText(e && e.message, 160));
+        if (!decided && s && line) {
+          decided = true;
+          try { put(s.sandboxId, { kind: 'request', ...(s.base || {}), ...line, decision: 'deny', reason: 'guard_error' }); }
+          catch (e2) { log('record write failed: ' + safeText(e2 && e2.message, 120)); }
+        }
         if (!ended) { try { stream.write({ deny: { diagnostics: { reason_code: 'guard_error' } } }); } catch { /* akış kapanmış */ } finish(); }
       }
     });
@@ -187,17 +235,26 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
     let bytes = 0;
     let ended = false;
     let written = false;
+    let waiting = false;
     const finish = () => { if (!ended) { ended = true; stream.end(); } };
+    // Çıkış kuyruğu dolduysa (yanıtı okuyan taraf yavaşsa) boşalana kadar yeni girdi alınmaz: kuyruk sınırsız büyümez.
+    const relay = msg => {
+      if (stream.write(msg) || waiting) return;
+      waiting = true;
+      stream.pause();
+      stream.once('drain', () => { waiting = false; stream.resume(); });
+    };
     // Yanıt satırı akış kapanırken bir kez yazılır; nasıl bittiği (end) alanındadır.
     const close = how => {
       if (written || !s || !line) return;
       written = true;
       const out = { kind: 'response', ...s.base, ...line, body: mode, bytes, end: how };
       if (rd) { try { rd.end(); } catch { /* okuyucu hatası kayda reader_failed olarak girer */ } out.fields = rd.fields(); }
-      try { record.write(s.sandboxId, out); } catch (e) { log('record write failed: ' + safeText(e.message, 120)); }
+      try { put(s.sandboxId, out); } catch (e) { log('record write failed: ' + safeText(e.message, 120)); }
     };
     const onEvent = ev => {
       if (ev.preflight) {
+        if (s) return;   // bir akışta tek bir preflight olur
         const p = ev.preflight;
         s = open(claims, p);
         const head = p.response || {};
@@ -205,9 +262,9 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         const headers = head.headers || [];
         const modes = (p.permitted_body_modes || []).map(m => MODE[m]).filter(Boolean);
         line = { host: safeText(target.host || '', 120), method: safeText(target.method || '', 16), path: safeText(target.path || '', 200),
-          status: Number(head.status_code) || 0, content_type: safeText(headerOf(headers, 'content-type'), 80) || undefined };
+          status: Number(head.status_code) || 0, content_type: typeClass(headerOf(headers, 'content-type')) };
         const unavailable = (p.unavailable_body_modes || []).map(u => lower(u.reason));
-        if (unavailable.length) line.unavailable = [...new Set(unavailable)];
+        if (unavailable.length) line.unavailable = [...new Set(unavailable)].slice(0, 8).map(u => safeText(u, 40));
         const route = s.rules ? responseRoute(s.rules, target) : null;
         if (s.deny) line.problem = s.deny;
         if (route) {
@@ -231,7 +288,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         const data = ev.input_chunk.data || Buffer.alloc(0);
         bytes += data.length;
         rd.push(data);
-        stream.write({ output_chunk: { data } });
+        relay({ output_chunk: { data } });
         return;
       }
       if (ev.input_end && mode === 'duplex') { stream.write({ finish: {} }); line.complete_body = true; close('complete'); finish(); return; }

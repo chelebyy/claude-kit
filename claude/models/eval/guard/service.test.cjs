@@ -12,7 +12,8 @@ const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const grpc = require('@grpc/grpc-js');
 const loader = require('@grpc/proto-loader');
-const { buildServer, parseArgs, MAX_PAYLOAD } = require('./service.cjs');
+const { buildServer, handlers, parseArgs, MAX_PAYLOAD } = require('./service.cjs');
+const { EventEmitter } = require('node:events');
 const { openRecord } = require('./record.cjs');
 const { verifier, TYP } = require('./jwt.cjs');
 
@@ -30,6 +31,7 @@ const spec = (mode = 'enforce') => ({ version: 1, mode, routes: [
   { id: 'ping', host: 'api.example.test', method: 'GET', path: '/ping', kind: 'side' }] });
 
 const WHOLE = 'HTTP_BODY_MODE_WHOLE_BODY';
+const BODYLESS = [{ mode: 'HTTP_BODY_MODE_WHOLE_BODY', reason: 'HTTP_BODY_UNAVAILABLE_REASON_BODYLESS' }, { mode: 'HTTP_BODY_MODE_DUPLEX', reason: 'HTTP_BODY_UNAVAILABLE_REASON_BODYLESS' }];
 const DUPLEX = 'HTTP_BODY_MODE_DUPLEX';
 const context = (over = {}) => ({ request_id: 'req-1', sandbox_id: 'sb-1', sandbox: 'box', originating_process: { binary: '/usr/bin/tool', pid: 7, ancestors: ['/bin/sh'] }, ...over });
 const reqPreflight = (over = {}, cfg = spec()) => ({ preflight: { request: { target: { scheme: 'https', host: 'api.example.test', port: 443, method: 'POST', path: '/v1/messages', query: '' },
@@ -139,7 +141,7 @@ test('gövdesiz yan yol gövdeye bakılmadan geçer; gövdeyle gelirse reddedili
   const s = await start(t);
   const pre = over => reqPreflight({ request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: '' }, headers: [] }, permitted_body_modes: [], limits: {}, ...over });
   const a = session(s.hooks, 'EvaluateHttpRequestHook');
-  a.send(pre());
+  a.send(pre({ unavailable_body_modes: BODYLESS }));
   assert.ok((await a.next()).data.preflight_result.continue_without_body);
   assert.ok((await a.next()).end);
   const b = session(s.hooks, 'EvaluateHttpRequestHook');
@@ -147,7 +149,11 @@ test('gövdesiz yan yol gövdeye bakılmadan geçer; gövdeyle gelirse reddedili
   assert.strictEqual((await b.next()).data.preflight_result.inspect.whole_body.max_body_bytes, '1024');
   b.send({ whole_body: { data: Buffer.from('x') } });
   assert.strictEqual((await b.next()).data.deny.diagnostics.reason_code, 'body_not_allowed');
-  assert.deepStrictEqual(s.records('sb-1').map(l => l.decision), ['allow', 'deny']);
+  // Gövde biçimi sunulmadı ve gövdesiz olduğu da bildirilmedi: istek geçmez.
+  const c = session(s.hooks, 'EvaluateHttpRequestHook');
+  c.send(pre({ unavailable_body_modes: [{ mode: WHOLE, reason: 'HTTP_BODY_UNAVAILABLE_REASON_NO_TRANSFORM' }] }));
+  assert.strictEqual((await c.next()).data.deny.diagnostics.reason_code, 'body_not_allowed');
+  assert.deepStrictEqual(s.records('sb-1').map(l => l.decision), ['allow', 'deny', 'deny']);
 });
 
 test('record kipi hiçbir isteği reddetmez; kuralın kararı ve görülen yollar kayda girer', async t => {
@@ -171,7 +177,8 @@ test('kayıt yazılamazsa istek geçmez', async t => {
   const s = await start(t, { record: { write() { throw new Error('disk dolu'); } } });
   for (const cfg of [spec(), spec('record')]) {
     const c = session(s.hooks, 'EvaluateHttpRequestHook');
-    c.send(reqPreflight({ request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: '' }, headers: [] }, permitted_body_modes: [] }, cfg));
+    // Kurala uyan (geçecek) bir istek: kayıt yazılamadığı için reddedilir.
+    c.send(reqPreflight({ request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: '' }, headers: [] }, permitted_body_modes: [], unavailable_body_modes: BODYLESS }, cfg));
     assert.strictEqual((await c.next()).data.deny.diagnostics.reason_code, 'record_failed');
   }
 });
@@ -315,9 +322,14 @@ test('kimlik doğrulama açıkken belirteçsiz, yanlış türde ya da başka ana
   assert.strictEqual((await hook(bearerMd(k.token({ caller_kind: 'gateway' })))).error.code, grpc.status.UNAUTHENTICATED);
   assert.strictEqual((await hook(bearerMd(other.token({ caller_kind: 'supervisor', sandbox_id: 'sb-1' })))).error.code, grpc.status.UNAUTHENTICATED);
   assert.strictEqual((await unary(s.base, 'Describe', {})).error.code, grpc.status.UNAUTHENTICATED);
-  const res = session(s.hooks, 'EvaluateHttpResponseHook');
-  res.send(resPreflight());
-  assert.strictEqual((await res.next()).error.code, grpc.status.UNAUTHENTICATED);
+  assert.strictEqual((await unary(s.base, 'ValidateConfig', { config: struct(spec()) })).error.code, grpc.status.UNAUTHENTICATED);
+  assert.strictEqual((await unary(s.base, 'ValidateConfig', { config: struct(spec()) }, bearerMd(k.token({ caller_kind: 'gateway' })))).data.valid, true);
+  // Yanıt kancası da yalnızca supervisor belirtecini kabul eder.
+  for (const md of [undefined, bearerMd(k.token({ caller_kind: 'gateway' }))]) {
+    const res = session(s.hooks, 'EvaluateHttpResponseHook', md);
+    res.send(resPreflight());
+    assert.strictEqual((await res.next()).error.code, grpc.status.UNAUTHENTICATED);
+  }
   assert.ok(!fs.existsSync(path.join(s.dir, 'sb-1.jsonl')), 'reddedilen çağrı kayda yazamaz');
   const d = await unary(s.base, 'Describe', {}, bearerMd(k.token({ caller_kind: 'gateway' })));
   assert.strictEqual(d.data.expected_audience, 'urn:guard');
@@ -360,4 +372,137 @@ test('komut satırı: yalnızca yerel adres; TLS ve belirteç seçenekleri eksik
   assert.throws(() => parseArgs([...full, '--insecure-local']), /cannot be combined/);
   assert.throws(() => parseArgs(['--listen', '127.0.0.1:5000', '--insecure-local']), /record-dir/);
   assert.throws(() => parseArgs([...full, '--verbose']), /unknown/);
+});
+
+// --- İşleyicilerin doğrudan sınanması: gRPC akışının yerine geçen sahte bir akış ---
+function fakeStream({ writeOk = () => true } = {}) {
+  const st = new EventEmitter();
+  Object.assign(st, { metadata: new grpc.Metadata(), out: [], paused: 0, resumed: 0, closed: false,
+    write(m) { st.out.push(m); return writeOk(m); }, end() { st.closed = true; }, pause() { st.paused++; }, resume() { st.resumed++; } });
+  return st;
+}
+function direct(record) {
+  const lines = [];
+  const rec = record || { write(id, ev) { lines.push({ id, ...ev }); } };
+  return { h: handlers({ grpc, record: rec, verify: null, log: () => {} }), lines };
+}
+const pingPreflight = (cfg, over = {}) => reqPreflight({ request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: '' }, headers: [] },
+  permitted_body_modes: [], unavailable_body_modes: BODYLESS, ...over }, cfg);
+
+test('kuralda adı yazılmamış başlık değeri kayda girmez: içerik kodlaması ve türü yalnızca sınıf olarak yazılır', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight({ request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '' },
+    headers: [{ name: 'content-encoding', value: 'GIZLI-kodlama' }] } }));
+  const rs = fakeStream();
+  h.responseHook(rs);
+  rs.emit('data', resPreflight({ response: { target: { host: 'api.example.test', method: 'GET', path: '/ping' }, status_code: 200, headers: [{ name: 'content-type', value: 'text/event-stream; x=GIZLI-tur' }] } }));
+  const zs = fakeStream();
+  h.requestHook(zs);
+  zs.emit('data', pingPreflight(spec(), { request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: '' }, headers: [{ name: 'content-encoding', value: ' ZSTD ' }] } }));
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.content_encoding, l.content_type]), [['request', 'other', undefined], ['response', undefined, 'sse'], ['request', 'zstd', undefined]]);
+  assert.ok(!JSON.stringify(lines).includes('GIZLI'));
+});
+
+test('ikinci preflight kuralı ya da sandbox\'ı değiştiremez: istek reddedilir (record kipinde de)', () => {
+  for (const mode of ['enforce', 'record']) {
+    const { h, lines } = direct();
+    const st = fakeStream();
+    h.requestHook(st);
+    st.emit('data', reqPreflight({}, spec(mode)));
+    assert.ok(st.out[0].preflight_result.inspect);
+    st.emit('data', reqPreflight({ context: context({ sandbox_id: 'sb-other' }) }, { version: 1, mode: 'record', routes: spec().routes }));
+    assert.strictEqual(st.out[1].deny.diagnostics.reason_code, 'protocol_error', mode);
+    st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+    assert.strictEqual(st.out.length, 2, 'karardan sonra gövde işlenmez');
+    assert.deepStrictEqual(lines.map(l => [l.id, l.decision, l.reason]), [['sb-1', 'deny', 'protocol_error']]);
+  }
+});
+
+test('karardan sonra gelen oturum sonu kayda satır eklemez; karardan önce gelen bir kez yazılır', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', pingPreflight(spec()));
+  for (let i = 0; i < 5; i++) st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_NORMAL' } });
+  assert.deepStrictEqual(lines.map(l => l.kind), ['request']);
+  const w = fakeStream();
+  h.requestHook(w);
+  w.emit('data', reqPreflight());
+  for (let i = 0; i < 5; i++) w.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_DOWNSTREAM_DISCONNECT' } });
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.reason]), [['request', undefined], ['request_end', 'downstream_disconnect']]);
+});
+
+test('işleyicide beklenmeyen hata: istek reddedilir ve ret kayda yazılır', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight());
+  const original = JSON.stringify;
+  // Gövdenin yeniden yazılması sırasında hata (ör. yığın taşması) taklit edilir.
+  JSON.stringify = function (v, ...rest) { if (v && v.model === 'model-a' && Array.isArray(v.messages)) throw new RangeError('taklit'); return original.call(JSON, v, ...rest); };
+  try { st.emit('data', { whole_body: { data: Buffer.from(original(GOOD_BODY)) } }); } finally { JSON.stringify = original; }
+  assert.strictEqual(st.out[1].deny.diagnostics.reason_code, 'guard_error');
+  assert.ok(st.closed);
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.decision, l.reason, l.route]), [['request', 'deny', 'guard_error', 'messages']]);
+});
+
+test('yanıt aktarımı geri basınca uyar: çıkış kuyruğu dolunca girdi durur, boşalınca sürer', () => {
+  const { h } = direct();
+  let full = true;
+  const st = fakeStream({ writeOk: m => !(m.output_chunk && full) });
+  h.responseHook(st);
+  st.emit('data', resPreflight());
+  st.emit('data', { begin: {} });
+  st.emit('data', { input_chunk: { data: Buffer.from('a') } });
+  st.emit('data', { input_chunk: { data: Buffer.from('b') } });
+  assert.deepStrictEqual([st.paused, st.resumed, st.listenerCount('drain')], [1, 0, 1]);
+  full = false;
+  st.emit('drain');
+  assert.deepStrictEqual([st.paused, st.resumed, st.listenerCount('drain')], [1, 1, 0]);
+  st.emit('data', { input_chunk: { data: Buffer.from('c') } });
+  assert.strictEqual(st.paused, 1);
+  assert.strictEqual(Buffer.concat(st.out.filter(m => m.output_chunk).map(m => m.output_chunk.data)).toString(), 'abc');
+});
+
+test('satır sınırını aşan kayıt ayrıntısı atılır ama istek kayıtsız kalmaz', () => {
+  const lines = [];
+  const rec = { write(id, ev) { if (ev.header_names) throw Object.assign(new Error('record line too large'), { code: 'LINE_TOO_LARGE' }); lines.push(ev); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', pingPreflight(spec()));
+  assert.ok(st.out[0].preflight_result.continue_without_body, 'istek geçer');
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.decision, l.route, l.line_truncated]), [['request', 'allow', 'ping', true]]);
+});
+
+test('yanıtta ikinci preflight yok sayılır; yanıt satırı bir kez yazılır', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.responseHook(st);
+  st.emit('data', resPreflight());
+  st.emit('data', resPreflight({ context: context({ sandbox_id: 'sb-other' }) }));
+  st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_UPSTREAM_DISCONNECT' } });
+  st.emit('end');
+  assert.deepStrictEqual(lines.map(l => [l.id, l.kind, l.end]), [['sb-1', 'response', 'upstream_disconnect']]);
+});
+
+test('Describe: karşılanmayan protokol sürümü ya da zorunlu yetenek bildiren ağ geçidi reddedilir', async t => {
+  const s = await start(t);
+  const HOOKS = 'openshell.supervisor-middleware.http-hooks';
+  assert.ifError((await unary(s.base, 'Describe', { gateway: { protocol_version: { major: 1, minor: 3 }, required_capabilities: [HOOKS] } })).error);
+  assert.strictEqual((await unary(s.base, 'Describe', { gateway: { protocol_version: { major: 2 } } })).error.code, grpc.status.FAILED_PRECONDITION);
+  assert.strictEqual((await unary(s.base, 'Describe', { gateway: { protocol_version: { major: 1 }, required_capabilities: [HOOKS, 'example.unknown'] } })).error.code, grpc.status.FAILED_PRECONDITION);
+});
+
+test('ValidateConfig: iç içe geçme sınırını aşan kural geçersiz sayılır ve servis çalışmayı sürdürür', async t => {
+  const s = await start(t);
+  let v = { stringValue: 'x' };
+  // protobuf kitaplığı kendi sınırını (yaklaşık 100 iç içe ileti) aşan iletiyi zaten taşımaz; 40 düzey ona takılmaz.
+  for (let i = 0; i < 40; i++) v = { listValue: { values: [v] } };
+  const r = await unary(s.base, 'ValidateConfig', { config: { fields: { version: { numberValue: 1 }, deep: v } } });
+  assert.ifError(r.error);
+  assert.deepStrictEqual([r.data.valid, /too deeply/.test(r.data.reason)], [false, true]);
+  assert.strictEqual((await unary(s.base, 'ValidateConfig', { config: struct(spec()) })).data.valid, true, 'servis çalışmayı sürdürür');
 });

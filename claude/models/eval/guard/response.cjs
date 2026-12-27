@@ -108,6 +108,8 @@ function anthropicEvent(f, event, d) {
   else if (type === 'message_delta') { takeUsage(f, d.usage); if (isObj(d.delta)) f.stop_reason = label(d.delta.stop_reason) || f.stop_reason; }
   else if (type === 'message_stop') f.complete = true;
   else if (type === 'error') takeError(f, d.error);
+  // Akışsız yanıt (stream: false): ileti nesnesinin kendisi.
+  else if (type === 'message') { addModel(f, d.model); takeUsage(f, d.usage); f.stop_reason = label(d.stop_reason) || f.stop_reason; f.complete = true; }
 }
 
 // OpenAI Responses akışı: response.created / response.completed / response.failed / response.incomplete olaylarındaki
@@ -116,8 +118,15 @@ function openaiEvent(f, event, d) {
   if (!isObj(d)) return;
   const type = d.type || event;
   if (type === 'error') { takeError(f, isObj(d.error) ? d.error : d); return; }
+  // Akışsız yanıt (stream: false): response nesnesinin kendisi.
+  if (!event && d.object === 'response') { takeResponse(f, d); if (d.status === 'completed') f.complete = true; else if (d.status === 'failed' || d.status === 'incomplete') takeError(f, d.error || d.incomplete_details || {}); return; }
   if (!/^response\.(created|in_progress|completed|failed|incomplete)$/.test(type) || !isObj(d.response)) return;
-  const r = d.response;
+  takeResponse(f, d.response);
+  if (type === 'response.completed') f.complete = true;
+  if (type === 'response.failed' || type === 'response.incomplete') takeError(f, d.response.error || d.response.incomplete_details || {});
+}
+
+function takeResponse(f, r) {
   addModel(f, r.model);
   if (isObj(r.reasoning)) f.effort = label(r.reasoning.effort) || f.effort;
   f.service_tier = label(r.service_tier) || f.service_tier;
@@ -135,8 +144,6 @@ function openaiEvent(f, event, d) {
   }
   if (Array.isArray(r.tools)) f.tool_types = [...new Set(r.tools.slice(0, 64).map(t => (isObj(t) ? label(t.type) : undefined)).filter(Boolean))].sort();
   f.status = label(r.status) || f.status;
-  if (type === 'response.completed') f.complete = true;
-  if (type === 'response.failed' || type === 'response.incomplete') takeError(f, r.error || r.incomplete_details || {});
 }
 
 const EVENT = { anthropic: anthropicEvent, 'openai-responses': openaiEvent };
@@ -151,6 +158,7 @@ function reader(kind, contentType) {
   let json = null;
   let jsonBytes = 0;
   let failed = false;
+  let oversized = false;
   if (onEvent && ct.startsWith('text/event-stream')) sse = new SseReader((event, data) => { f.events = (f.events || 0) + 1; onEvent(f, event, data); });
   else if (onEvent && ct.startsWith('application/json')) json = [];
   const guard = fn => { if (failed) return; try { fn(); } catch { failed = true; } };
@@ -158,7 +166,7 @@ function reader(kind, contentType) {
     push(buf) {
       guard(() => {
         if (sse) sse.push(buf);
-        else if (json) { jsonBytes += buf.length; if (jsonBytes <= MAX_JSON_BYTES) json.push(buf); else json = null; }
+        else if (json) { jsonBytes += buf.length; if (jsonBytes <= MAX_JSON_BYTES) json.push(buf); else { json = null; oversized = true; } }
       });
     },
     end() {
@@ -173,7 +181,9 @@ function reader(kind, contentType) {
       });
     },
     fields() {
-      const out = { ...f, format: sse ? 'sse' : jsonBytes ? 'json' : 'unread' };
+      // Sınırı aşan akışsız gövde okunmaz; kayıt bunu söyler.
+      const out = { ...f, format: sse ? 'sse' : oversized ? 'unread' : jsonBytes ? 'json' : 'unread' };
+      if (oversized) out.json_oversized = true;
       if (sse && sse.oversized) out.oversized_events = sse.oversized;
       if (failed) out.reader_failed = true;
       return out;

@@ -7,8 +7,11 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const MAX_LINE_BYTES = 256 * 1024;
+// Bir sandbox'ın kayıt dosyasının üst sınırı. Aşılırsa yazma hata verir ve servis o sandbox'ın isteklerini reddeder:
+// bir aday istek yağdırarak diski dolduramaz, öteki sandbox'ların kaydı etkilenmez.
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
-function openRecord(dir) {
+function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES } = {}) {
   if (!path.isAbsolute(dir)) throw new Error('the record directory must be an absolute path');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = fs.lstatSync(dir);
@@ -24,18 +27,38 @@ function openRecord(dir) {
     return path.join(dir, name + '.jsonl');
   };
   let seq = 0;
+  // Testler yazma ve eşitleme çağrılarını değiştirebilsin diye ayrı tutulur.
+  const io = { writeSync: fs.writeSync, fdatasyncSync: fs.fdatasyncSync };
   return {
     dir,
     fileFor,
+    io,
     write(sandboxId, event) {
-      const line = JSON.stringify({ t: new Date().toISOString(), n: ++seq, ...event }) + '\n';
-      if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error('record line too large');
+      const buf = Buffer.from(JSON.stringify({ t: new Date().toISOString(), n: ++seq, ...event }) + '\n', 'utf8');
+      if (buf.length > MAX_LINE_BYTES) throw Object.assign(new Error('record line too large'), { code: 'LINE_TOO_LARGE' });
       const file = fileFor(sandboxId);
       // O_NOFOLLOW: kayıt klasörüne konmuş bir bağlantının hedefine yazılmaz.
       const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), 0o600);
-      try { fs.writeSync(fd, line); } finally { fs.closeSync(fd); }
+      try {
+        const before = fs.fstatSync(fd).size;
+        if (before + buf.length > maxFileBytes) throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' });
+        // writeSync istenenden az bayt yazabilir (disk dolarken): satırın tamamı yazılmadıkça başarı sayılmaz. Yarım
+        // kalan satır geri alınır ki sonraki satır ona yapışmasın.
+        try {
+          for (let off = 0; off < buf.length;) {
+            const n = io.writeSync(fd, buf, off, buf.length - off);
+            if (!(n > 0)) throw new Error('short write');
+            off += n;
+          }
+          // Satır diske inmeden istek geçmez.
+          io.fdatasyncSync(fd);
+        } catch (e) {
+          try { fs.ftruncateSync(fd, before); } catch { /* geri alınamadı: hata yine çağırana gider */ }
+          throw e;
+        }
+      } finally { fs.closeSync(fd); }
     },
   };
 }
 
-module.exports = { openRecord, MAX_LINE_BYTES };
+module.exports = { openRecord, MAX_LINE_BYTES, MAX_FILE_BYTES };

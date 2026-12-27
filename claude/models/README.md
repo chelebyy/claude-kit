@@ -414,7 +414,7 @@ Claude adayı (`--model claude-…`) bu arka uçta Codex adayıyla aynı düzend
 
 ### Kurulum ve testler
 
-Servis iki pakete dayanır (`@grpc/grpc-js`, `@grpc/proto-loader`; sürümler `eval/guard/package-lock.json` ile sabittir, geçişli bağımlılıklarla birlikte 24 paket). Depodaki başka hiçbir parça paket kurmaz.
+Servis iki pakete dayanır (`@grpc/grpc-js`, `@grpc/proto-loader`; sürümler `eval/guard/package-lock.json` ile sabittir, kilit dosyasında geçişli bağımlılıklarla birlikte 33 paket). Depodaki başka hiçbir parça paket kurmaz.
 
 ```
 npm ci --ignore-scripts --prefix claude/models/eval/guard
@@ -433,24 +433,42 @@ Servis yalnızca yerel adreste dinler. `--jwt-public-key` ağ geçidinin imzalam
 
 ### Kural
 
-Kural veridir: sandbox politikasındaki denetim girdisinin `config` alanından gelir ve servis onu politika oluşturulurken (`ValidateConfig`) ve her istekte sınar; biçimi `eval/guard/rules.cjs` dosyasının başında yazılıdır. Bir izin listesidir: yol (makine, yöntem, tam yol, sorgu), isteğe bağlı başlık kuralı (izinli adlar, sabit değerler, virgülle ayrılmış parçalar, zorunlu başlıklar) ve model yollarında gövde kuralı (izinli alan yolları, sabit değerler, zorunlu alanlar; bir dizinin skaler elemanları ancak `yol[]` listedeyse geçer). Listede olmayan yol, sorgu, başlık adı (başlık kuralı yazılmışsa) ya da gövde alanı ve gövdeden sonra başlık (trailer) taşıyan istek reddedilir; aday `403 middleware_denied` görür. `mode: "record"` hiçbir isteği reddetmez ve kuralın ne karar vereceğini, görülen alan yollarını kayda yazar: izin listesi böyle bir gözlem koşusundan çıkarılır.
+Kural veridir: sandbox politikasındaki denetim girdisinin `config` alanından gelir ve servis onu politika oluşturulurken (`ValidateConfig`) ve her istekte sınar; biçimi `eval/guard/rules.cjs` dosyasının başında yazılıdır. Bir izin listesidir:
+
+- **Yol:** makine, yöntem, tam yol ve sorgu. Listede olmayan hedef reddedilir.
+- **Başlık kuralı (isteğe bağlı):** izinli adlar, sabit değerler, virgülle ayrılmış parçalar, zorunlu başlıklar. Kural yazılmışsa servisin gördüğü ve listede olmayan her başlık adı reddedilir; boş değerli başlık zorunlu başlığı karşılamaz; sabitlenen başlık iki kez gelemez; başlıkları OpenShell'in sınırına (128 satır, kodlanmış 64 KiB) dayanan istek reddedilir, çünkü servis kesilmiş bir başı göremez (sınırda OpenShell'in ne yaptığı denenmedi).
+- **Gövde kuralı (model yolları):** izinli alan yolları, sabit değerler, zorunlu alanlar, içine bakılmayan (`opaque`) alt ağaçlar. Yolun yazılışı değerin biçimini de belirler: `tools[].name` yazılıysa `tools` dizi, `tools[]` nesne, `tools[].name` skaler olmalıdır. Dizi ya da nesne beklenen yere skaler, skaler beklenen yere dizi ya da nesne yazılamaz (kap beklenen yerde `null` gönderilmemiş sayılır). Gövdeden sonra başlık (trailer) taşıyan istek reddedilir.
+- **Belirsiz kural kabul edilmez:** bilinmeyen anahtar, hem nesne hem dizi gibi kullanılan yol, sabitlenen ya da gözlenen `opaque` yol, alt yolları olan sabit.
+
+Reddedilen istekte aday `403 middleware_denied` görür. `mode: "record"` kuralın reddedeceği isteği reddetmez, kuralın ne karar vereceğini ve görülen alan yollarını kayda yazar: izin listesi böyle bir gözlem koşusundan çıkarılır. Bu kipte de reddedilen beş durum vardır: kayıt yazılamıyorsa, kural geçersizse, belirteçteki sandbox kimliği istektekiyle uyuşmuyorsa, akışta ikinci bir başlangıç olayı gelirse, servisin içinde beklenmeyen bir hata olursa. Bu kipte de model isteğinin gövdesinin tamamı istenir; OpenShell 4 MiB'ı aşan gövdeyi servise veremez (protokol metnine göre; denenmedi).
 
 Model isteğinin gövdesi sınandıktan sonra yeniden yazılarak iletilir (`JSON.stringify`): yinelenen anahtar gibi, sağlayıcının ayrıştırıcısının bizimkinden farklı okuyabileceği bir metin sağlayıcıya ulaşmaz. Yeniden yazmada değeri değişecek sayı (güvenli aralık dışındaki tamsayı) taşıyan gövde reddedilir.
 
 ### Kayıt
 
-Sandbox başına bir JSONL dosyası (`<kayıt klasörü>/<sandbox kimliği>.jsonl`; klasör 0700, dosyalar 0600). Satır türleri: `request` (yol, karar, ret nedeni, isteği yapan ikili, başlık adları, kuralın `observe` listesindeki alanların değerleri, gövde boyutu), `request_end` (istek karar verilmeden bittiyse nedeni), `response` (durum kodu, kuralda adı yazılı yanıt başlıkları, gövdenin nasıl bittiği ve akıştan okunan alanlar: model, efor, katman, erişim programı, kullanım sayıları, araç sayıları, bitiş nedeni, hata türü). İstek ve yanıt gövdeleri, mesaj içeriği, model çıktısı ve kuralda adı yazılmamış başlık değerleri kayda girmez. Kayıt yazılamazsa istek geçmez.
+Sandbox başına bir JSONL dosyası (`<kayıt klasörü>/<sandbox kimliği>.jsonl`; klasör 0700, dosyalar 0600). Satır türleri:
+
+- `request`: yol, karar, ret nedeni, isteği yapan ikili, başlık adları, içerik kodlamasının sınıfı, kuralın `observe` listesindeki alanların değerleri, gövde boyutu.
+- `request_end`: istek karar verilmeden bittiyse nedeni.
+- `response`: durum kodu, içerik türünün sınıfı, kuralda adı yazılı yanıt başlıkları, gövdenin nasıl bittiği ve yanıttan okunan alanlar (model, efor, katman, erişim programı, kullanım sayıları, araç sayıları, bitiş nedeni, hata türü). Akışlı ve akışsız yanıtlar okunur.
+
+İstek ve yanıt gövdeleri, mesaj içeriği, model çıktısı ve kuralda adı yazılmamış başlık değerleri kayda girmez. Kayda giren her metin kısaltılır ve yazdırılabilir ASCII'ye indirilir. Sığmayan ayrıntı işaretlenir (`paths_truncated`, `observed_truncated`, `line_truncated`), istek kayıtsız kalmaz.
+
+Satır dosyaya tamamen yazılıp diske eşitlenmeden istek geçmez; yazılamazsa istek reddedilir (`record_failed`). Bir sandbox'ın dosyası 64 MiB'ı aşamaz: dolduğunda o sandbox'ın istekleri reddedilir. Bütün sandbox'ların toplamı için bir sınır yoktur.
 
 ### Bilinen sınırlar (denetim servisi)
 
 - Servis yalnızca politikanın ona bağladığı makinelere giden istekleri görür. Bağlanmayan bir uç nokta, `tls: skip` ile geçen trafik, WebSocket ve ham TCP denetlenmez (servis WebSocket bağlamasını ilan etmez).
-- Kural yalnızca yazılanı ve servisin gördüğünü sınar. OpenShell kimlik, yönlendirme, çerçeveleme ve bağlantıya özgü başlıkları servise göstermez: bunlar başlık kuralıyla sınanamaz. Gövdesine bakılmayan isteklerde (gövdesi serbest yan yollar, gövde biçimi sunulmayan gövdesiz yollar) gövdeden sonra gelen başlıklar da görülmez. Başlık kuralı yazılmamış bir yolda başlıklar sınanmaz; `opaque` alt ağaçların (mesajlar, sistem metni, araç şemaları) içine bakılmaz; izinli bir alanın değeri, sabitlenmediyse sınanmaz. İzin listesinin doğruluğu onu yazanın işidir; servis bunu denetlemez.
+- **Başlık kuralı atlatılabilir.** OpenShell kimlik, yönlendirme, çerçeveleme ve bağlantıya özgü başlıkları servise göstermez; ayrıca değerlerinden birinde OpenShell'in kimlik yer tutucusu geçen bir başlığın bütün satırlarını da göstermez (protokol dosyasındaki açıklama; denenmedi). Yer tutucu adayın ortamındadır: aday, kuralın reddedeceği bir başlığın yanına aynı adla yer tutucu taşıyan ikinci bir satır eklerse servis o başlığı hiç görmez. Zorunlu yazılan (`require`) bir başlık bu yolla gizlenirse istek reddedilir; isteğe bağlı bir başlık için böyle bir koruma yoktur. Sağlayıcının böyle bir isteği kabul edip etmediği denenmedi. Bu yüzden başlıkla açılan bir özelliğin kapalı olduğu yalnızca başlık kuralına dayanarak söylenemez.
+- Gövdesine bakılmayan isteklerde (gövdesi serbest yan yollar; gövdesiz olduğu bildirilen istekler) gövdeden sonra gelen başlıklar görülmez.
+- Kural yalnızca yazılanı sınar. Başlık kuralı yazılmamış bir yolda başlıklar sınanmaz; `opaque` alt ağaçların (mesajlar, sistem metni, araç şemaları) içine bakılmaz; izinli bir alanın değeri, sabitlenmediyse sınanmaz. Bir alan hem skaler hem dizi ya da nesne olarak gönderilebiliyorsa kural yalnızca bir biçimini kabul eder; iki biçimi de geçirmek için alan `opaque` yazılır ve o zaman içine bakılmaz. İzin listesinin doğruluğu onu yazanın işidir; servis bunu denetlemez. Akışsız yanıt da okunur, ama kayıtların karşılaştırılabilir kalması için `stream` alanını sabitlemek gerekir.
 - Gövdesi okunamayan model isteği reddedilir: sıkıştırılmış gövde (Codex varsayılan olarak `zstd` ile sıkıştırır; çalıştırıcıya bunu kapatan bayrak henüz eklenmedi) ve 4 MiB'ı aşan gövde. Uzun bir oturumun isteği bu sınırı aşarsa deneme ret ile biter.
-- Yeniden yazılan gövdeyi iki sağlayıcının da kabul ettiği ve bunun önbellek kullanımına etkisi denenmedi. Yeniden yazma anahtar sırasını korur, boşlukları ve sayı yazımını (ör. `1.0` → `1`) değiştirir.
-- Yanıt hiçbir zaman engellenmez; kayıt içindir. Alanlar 2026-12-27'de görülen olay adlarıyla okunur (Claude Code 2.1.356, Codex 0.172.0); sağlayıcı biçimi değiştirirse alanlar boş kalır. Sıkıştırılmış ya da okunamayan bir yanıtın alanları okunmaz (`format: "unread"`).
+- Yeniden yazılan gövdeyi iki sağlayıcının da kabul ettiği ve bunun önbellek kullanımına etkisi denenmedi. Yeniden yazma boşlukları ve sayı yazımını (ör. `1.0` → `1`) değiştirir; tamsayı görünümlü anahtarlar nesnenin başına geçer, öteki anahtarların sırası korunur.
+- Yanıt hiçbir zaman engellenmez; kayıt içindir. Alanlar 2026-12-27'de görülen olay adlarıyla okunur (Claude Code 2.1.356, Codex 0.172.0); sağlayıcı biçimi değiştirirse alanlar boş kalır. Sıkıştırılmış, okunamayan ya da 256 KiB'ı aşan akışsız bir yanıtın alanları okunmaz (`format: "unread"`).
 - Yanıttaki model, efor ve katman sağlayıcının beyanıdır; istekteki değerler adayın araç sürecinin gönderdiğidir. Kayıt bunları yan yana koyar, hangisinin "gerçekten çalışan" ayar olduğunu kanıtlamaz.
 - Reddedilen isteğin yanıt satırı olmaz. Yarıda kalan isteğin neden bittiği (aday bağlantıyı kesti, sağlayıcı koptu) OpenShell'in en iyi çabayla gönderdiği oturum sonu olayından okunur; gelmezse kayıtta yalnızca eksik satır görünür. Eksik kaydın ölçümde nasıl sayılacağı bu servisin değil, ölçüm kurallarının konusudur.
 - Kayıttaki sandbox kimliği belirteçten, isteği yapan ikili ve hedef OpenShell'in bildirdiğinden gelir. Belirteç süresi dolana kadar (varsayılan 15 dakika) yeniden kullanılabilir; servis yinelenen belirteci reddetmez (OpenShell belirteci yeniden kullanır).
+- Servis tek iş parçacığıdır ve bütün sandbox'lara birlikte hizmet eder. Bir aday büyük gövdelerle ya da çok sayıda istekle öteki sandbox'ların isteklerini geciktirebilir; geciken istek OpenShell'in süre sınırına takılır ve geçmez. Eşzamanlı istek sayısı için bir sınır yoktur. Kayıt satırı her istekte diske eşitlendiği için yavaş bir diskte gecikme artar.
 - Kayıt ve servis ölçümü yöneten hesapla aynı işletim sistemi kullanıcısındadır: o hesap kaydı değiştirebilir, servisi durdurabilir ya da politikadan çıkarabilir. Kayıt adaya karşı bir kanıttır, ölçümü yöneten oturuma karşı değil.
 - Servis çalışmıyorsa ne olacağını politikadaki `on_error` ayarı ve OpenShell belirler (HTTP hooks kullanan servisler belgeye göre kapalı düşer); koşu sırasında servisin durdurulması denenmedi. Ağ geçidi, kayıtlı bir servise başlangıçta ulaşamazsa başlamaz.
 
