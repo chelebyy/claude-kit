@@ -1,6 +1,6 @@
 # Ölçüm sözleşmesi
 
-**Sürüm 0, taslak. Bağlayıcı değildir.** Kullanıcı onaylayıp dondurana kadar hiçbir ölçüm bu belgeye dayanamaz ve bu belge hiçbir kuralı değiştirmez. Açık kalan kararlar 15. bölümdedir.
+**Sürüm 0.2, taslak. Bağlayıcı değildir.** Kullanıcı bu metni onaylayıp dondurana kadar hiçbir ölçüm bu belgeye dayanamaz ve bu belge hiçbir kuralı değiştirmez. Kullanıcının 2026-12-27 kararları işlendi; kararların listesi ve açık kalanlar 15. bölümdedir.
 
 Bu belge, bir ölçüm turundan **önce** yazılan ve sonuçlar görüldükten sonra değişmeyen kalıcı kuralları toplar. Amaç, her yeni modelde kuralları baştan yazmamak ve bir sonucun neye dayandığını sonradan denetleyebilmektir.
 
@@ -14,9 +14,32 @@ Her maddenin sonunda nereden geldiği yazar.
 | **[M]** | Bugün zaten geçerli: `claude/models/README.md`, çalıştırıcının davranışı ya da 2026-12-23 ölçümünün önceden yazılmış kural dosyası |
 | **[B]** | 2026-12-24 ortak karar belgesinde beş ajanın ortak görüşü. Kullanıcı yol haritasını bu belgeden aldı, maddeleri tek tek onaylamadı |
 | **[Ö]** | Bu taslağın önerisi |
-| **[A-n]** | Açık: 15. bölümdeki n numaralı kararı bekliyor |
 
-**Çıkar çatışması.** Bu taslağı Claude Fable 5.2 ile çalışan bir oturum yazdı. Fable, ölçülecek Claude ailesindendir ve ölçülecek Mythos 5.2 ile aynı temel modeli paylaşır. Ortak karar belgesini de ölçülecek ailelerin ajanları yazdı. Bu yüzden eşikler ve kurallar öneridir, onay kullanıcınındır. Tasarımın yaslandığı iki dayanak ölçülen modellere bağlı olmamalıdır: otomatik gizli kontroller ve kullanıcının kör incelemesi. İkincisi bugün tam bağımsız değildir: kör paketi hazırlayan ve anahtarı tutan, koşuyu yöneten oturumdur (9. bölüm, 4. alt bölüm).
+"Bugün yok" ya da "bugünkü eksik" diye yazılan her şey bir plandır, bir güvence değildir.
+
+**Çıkar çatışması.** Bu taslağı Claude Fable 5.2 ile çalışan bir oturum yazdı. Fable, ölçülecek Claude ailesindendir ve ölçülecek Mythos 5.2 ile aynı temel modeli paylaşır. Ortak karar belgesini de ölçülecek ailelerin ajanları yazdı; bu taslak yazılırken danışılan model (`gpt-6-astra`) de ölçülenlerdendir. Bu yüzden eşikler ve kurallar öneridir, onay kullanıcınındır.
+
+## Güven sınırı
+
+Bu bölüm, bir sonucun neye dayandığını ve neye dayanmadığını söyler. Öteki bölümlerin kuralları buna göre yazılmıştır.
+
+- **G-1.** Sınavı yöneten oturumun beyanı tek başına kanıt değildir. Bu oturum ölçülen ailelerden birindendir; görevleri paketler, koşuları başlatır ve sonuçları toplar. [K 2026-12-27]
+- **G-2.** Kullanıcı saklar ve karar verir; kod yargılamaz ve cevap puanlamaz. Kullanıcıya düşenler: tur ekini onaylamak, kura tohumunu üretip saklamak, özetleri not etmek, eşiklere ve maliyet kararlarına karar vermek. Bu belgenin hiçbir kuralı kullanıcının kod ya da test okumasına dayanmaz. [K 2026-12-27]
+- **G-3.** Güvenilen parçalar:
+  - işletim sisteminin zorladığı yalıtım: aday ortamı ve ağsız kontrol ortamı (6. bölüm);
+  - geçmişten betikle çıkan gizli kontroller (4. bölüm, 1. alt bölüm);
+  - tur ekinde kod özeti yazılı, dondurulmuş çalıştırıcı;
+  - kullanıcının sakladıkları (tohum, özetler, onaylar);
+  - kurulduğunda: aday ortamının dışında tutulan istek kaydı (6. bölüm, 7. madde). Bugün yok.
+- **G-4.** Kalan varsayımlar. Bunlar bilinen sınırlardır; kapatılmış sayılmaz:
+  - Yöneten oturum kullanıcının işletim sistemi hesabıyla çalışır: ham sonuç klasörlerine, tur günlüğüne ve, dondurulmadan önce, çalıştırıcıya yazabilir. Tur günlüğü ve manifest özeti kurcalamaya karşı koruma değildir. [M] Koşuları ayrı bir işletim sistemi hesabından başlatıp sonuçları kendisi kaydeden korumalı bir çalıştırıcı yoktur ve bu sürümde kurulmaz. [K 2026-12-27]
+  - Bir sonucun başka bir ailenin oturumunda aynı betikle yeniden hesaplanması yalnızca hesabın tekrarlanabildiğini gösterir; kayıtların gerçek olduğunu göstermez. Aynı hesapla çalışan başka bir aile bir saklama sınırı değildir.
+  - Görevlerin anlamca adil olduğu (her test görev metnindeki bir şarttan çıkıyor, metin çözümü ele vermiyor) bağımsız biri tarafından doğrulanmaz; yarışan iki ailenin ortak yazımına dayanır (4. bölüm, 4. ve 5. alt bölümler).
+  - Ortak yazımda bir aile, onay vermeyerek, kurayla gelmiş bir görevi tohum bilindikten sonra setten düşürebilir. Elenen görev, taslakları ve iki tarafın gerekçesi saklanır ve raporda sayılır; bu, düşürmeyi görünür kılar, engellemez.
+  - Bir cevabın ret olup olmadığına betik karar veremez; iki ailenin oturumları işaretler (8. bölüm, 4. madde).
+  - Görevlerin gerçek çözümlerini geçmişte yarışan ailelerin araçları yazmış olabilir ve modeller o depoları daha önce görmüş olabilir.
+  - Bir aile, yazımına katılmadığı bir sette yarışırsa (bugün: Google) bu onun aleyhine çalışabilir.
+- **G-5.** Bu yüzden savunulabilir iddia "bu model, bu dondurulmuş sınavın otomatik ölçülerinde daha iyi"dir; "bu model daha iyi" değildir. Her sonuç yazısı böyle yazılır ve şu cümleyi taşır: "Sonuçlar, sınavı yöneten oturumun dürüstlüğüne dayanır." [K 2026-12-27]
 
 ## 1. Kapsam ve öteki kurallarla ilişki
 
@@ -25,41 +48,42 @@ Her maddenin sonunda nereden geldiği yazar.
 3. `security` rolünün sıkı kuralı (kilitli güvenlik setinin tamamı, 3 tekrar, kör ve imzalı notlar, sonra gölge deneme) değişmez. [M]
 4. İki katman vardır:
    - **Sözleşme (bu dosya):** bütün turlarda geçerli kurallar. Açık depodadır; proje adı, özel yol, görev içeriği ve ölçüm sonucu taşımaz.
-   - **Tur eki:** tek bir ölçüm turunun seçimleri (14. bölüm). Özel alanda (`~/model-eval-private`) durur, hiçbir depoya girmez ve o turun ilk ölçülen denemesinden önce kullanıcının onayıyla dondurulur (14. bölüm). Tur eki bu sözleşmenin hiçbir şartını gevşetemez. [Ö]
-5. İki ayrı hat vardır: kodlama ve güvenlik. Aynı kurallar ikisinde de geçerlidir; güvenlik hattının ek kuralları 10. bölümdedir. [B]
+   - **Tur eki:** tek bir ölçüm turunun seçimleri (14. bölüm). Özel alanda (`~/model-eval-private`) durur, hiçbir depoya girmez ve o turun ilk ölçülen denemesinden önce kullanıcının onayıyla dondurulur. Tur eki bu sözleşmenin hiçbir şartını gevşetemez. [Ö]
+5. İki ayrı hat vardır: kodlama; inceleme ve güvenlik. Bu sürümün karar kuralları (5., 9. ve 11. bölümler) kodlama hattı içindir. İnceleme ve güvenlik hattı için bu sürüm karar kuralı tanımlamaz (10. bölüm). [B] [Ö]
 
 ## 2. Ne ölçülür
 
 1. Ölçülen şey bir **model + araç + ayar** üçlüsünün kullanıcının işlerini ne kadar güvenilir bitirdiğidir. Sonuç her zaman bu üçlüyle yazılır (örnek biçim: model, araç ve sürümü, düşünme ayarı). [B]
 2. Modellerin mutlak zekâ sıralaması ölçülmez. Aynı soruyu doğrudan API'ye soran saf model karşılaştırması bu sözleşmenin dışındadır. [B]
 3. Tek toplam puan yoktur. Ayrı sütunlar vardır (9. bölüm) ve küçük farklardan sıralama çıkarılmaz. [B]
-4. Ölçülecek modeller: kayıtta görevi olan modeller ölçü çubuğudur ve kayıttaki eforlarıyla ölçülür; sabit bir "günlük model ve efor" çifti yoktur. [K 2026-12-24] Kayıt bazı modellerde birden çok efor sayar ve Claude modelleri için efor listesi taşımaz. Hangi eforların ölçüleceği tur ekinde, koşudan önce yazılır. [A-1]
-5. Bir aday, alacağı rolde kullanılacak eforla ölçülür ve o rolün görevdeki modeliyle karşılaştırılır. [M]
+4. Kayıtta görevi olan modeller ölçü çubuğudur. [K 2026-12-24] Kilitli ortak turda her model, aday da görevdeki de, dört düşünme ayarında ölçülür: `low`, `medium`, `high`, `xhigh`. `max` ve `ultra` ölçülmez. [K 2026-12-27] Ölçülmek bir efora günlük işte izin vermez: kayıttaki `efforts` listesi ve günlük işin efor kuralları değişmez (1. bölüm, 1. madde). Bir araç bir eforu sunmuyorsa o çift raporda "sunulmuyor" diye yazılır; başka bir efora eşlenmez. Ölçülecek model ve efor çiftleri tur ekinde, koşudan önce yazılır.
+5. Bütün çiftler raporda görünür; geçiş önerisinin hangi satırların karşılaştırmasından çıkacağı 11. bölümün 2. alt bölümündedir. [K 2026-12-27]
 6. Farklı sağlayıcılarda aynı adı taşıyan düşünme ayarı (ör. `high`) aynı emek demek değildir. Ayar kaydedilir, eşit sayılmaz. [B]
 
 ## 3. İçerik ve sağlayıcılar
 
-1. Görev kaynakları: kullanıcının kendi projeleri (hangisi olduğu fark etmez) ve modellerin bilgi tarihinden sonra birleşmiş açık kaynak değişiklikleri. [K 2026-12-24] Açık kaynak bir depo güvenilmeyen koddur; 4. bölümün 1. alt bölümündeki sınır geçerlidir. [M]
+1. Görev kaynakları: kullanıcının kendi projeleri ve modellerin bilgi tarihinden sonra birleşmiş açık kaynak değişiklikleri. [K 2026-12-24] Açık kaynak bir depo güvenilmeyen koddur; 4. bölümün 1. alt bölümündeki sınır geçerlidir. [M] Ölçümün kendi verisi (görev setleri, cevap anahtarları, sonuç klasörleri, kör puanlama kayıtları) görev kaynağı olamaz. [Ö]
 2. Hazır sınav setleri yalnızca yan kontroldür; karar eşiği olmaz. [K 2026-12-23]
-3. Bir görevin yerelde durması sağlayıcıya gitmediği anlamına gelmez: aday, gördüğü kodu kendi model servisine gönderir. Hangi projenin içeriğinin hangi sağlayıcıya gidebileceği tur ekinde yazılır; yazılmamış bir proje hiçbir sağlayıcıya gitmez. [B] [A-2]
-4. Her hesabın ödeme yolu (abonelik ya da API) ve veri eğitim ayarı tur ekine yazılır. Bilinmeyen "bilinmiyor" olarak kalır, tahmin edilmez. Eğitim ayarı açık ya da bilinmeyen bir hesaba gizli kontrol içeriği ve rubrik hiçbir zaman gönderilmez; adaylar gizli içeriği zaten görmez. [B] Özel projelerden gelen görev metni ve başlangıç kodu böyle bir hesaba ancak tur eki o proje ve o hesap için bunu açıkça yazıyorsa gider. [Ö] [A-2]
-5. Görev paketine kimlik bilgisi ve kişisel veri girmez. Paketleme adımı her paketi bunlar için tarar; bulunan paket elenir. [Ö]
+3. Bir görevin yerelde durması sağlayıcıya gitmediği anlamına gelmez: aday, gördüğü kodu kendi model servisine gönderir. Hangi projenin içeriğinin hangi sağlayıcıya gidebileceği tur ekinde, her proje ve her sağlayıcı için ayrı satırda yazılır; yazılmamış bir proje o sağlayıcıya gitmez. [B] Kullanıcı bu kararı verdi; içeriği tur ekindedir, bu belgede değil. [K 2026-12-27]
+4. Her hesabın ödeme yolu (abonelik ya da API) ve veri eğitim ayarı tur ekine yazılır. Bilinmeyen "bilinmiyor" olarak kalır, tahmin edilmez; tur eki onaylanırken kullanıcıya yeniden sorulur. [B] Eğitim ayarı açık ya da bilinmeyen bir hesaba özel bir projenin içeriği ancak tur eki o proje ve o hesap için bunu açıkça yazıyorsa gider. [Ö]
+5. Görev paketine kimlik bilgisi ve kişisel veri girmez. Paketleme adımı her paketi bunlar için tarar; bulunan paket elenir. [Ö] Bugün yok.
 
 ## 4. Görevler: kaynak, seçim, denetim
 
 ### 4.1 Aday çıkarma
 
-1. Kodlama görevlerinin ana kaynağı geçmişte birleştirilmiş değişikliklerdir. Değişiklikten önceki kod başlangıç noktası, o değişiklikle gelen testler gizli kontrol olur. Adayı betik çıkarır (`mine.cjs`), model seçmez ve uydurmaz. [M] [B] Betik yalnızca kullanıcının kendi, güvendiği depolarında çalışır: deponun testlerini ve test çalıştırıcısını ana makinede yalıtım olmadan çalıştırır, `git archive` de deponun ayarındaki filtreleri çalıştırabilir (`claude/models/README.md`, "Geçmişten görev çıkarma", güven sınırı). [M] Açık kaynak bir depodan aday çıkarmak, o deponun kodunu çalıştıran her adım (testler, bağımlılık kurulumu, git filtreleri) yalıtılmış ve ağsız bir ortamda yapılana kadar yapılmaz. Bugünkü eksik: böyle bir yol yok (yol haritası 5. adım). [Ö]
+1. Kodlama görevlerinin kaynağı geçmişte birleştirilmiş değişikliklerdir. Değişiklikten önceki kod başlangıç noktası, o değişiklikle gelen testler gizli kontrol olur. Adayı betik çıkarır (`mine.cjs`), model seçmez ve uydurmaz. [M] [B] Betik yalnızca kullanıcının kendi, güvendiği depolarında çalışır: deponun testlerini ve test çalıştırıcısını ana makinede yalıtım olmadan çalıştırır, `git archive` de deponun ayarındaki filtreleri çalıştırabilir (`claude/models/README.md`, "Geçmişten görev çıkarma", güven sınırı). [M] Açık kaynak bir depodan aday çıkarmak, o deponun kodunu çalıştıran her adım (testler, bağımlılık kurulumu, git filtreleri) yalıtılmış ve ağsız bir ortamda yapılana kadar yapılmaz. Bugünkü eksik: böyle bir yol yok (yol haritası 5. adım). [Ö]
 2. İlk eleme makinededir: testler eski kodda kalmalı, birleşmiş kodda geçmeli ve üç denemede aynı sonucu vermelidir. Kararsız çıkan aday atılır. [M]
 3. Elenen her adayın nedeni kaydedilir. Şu adaylar görev olamaz: testi olmayan, testi tek bir yazım biçimine bağlı olan, açıklaması çözümü ele veren. [B]
-4. Görev, insanın neden zor olduğunu açıklayabildiği gerçek bir iş olmalıdır. "Bugünkü model bunu yapamıyor" diye seçilmez; bu sonraki karşılaştırmayı görevdeki modelin aleyhine çarpıtır. [M]
+4. Görev, neden zor olduğu açıklanabilen gerçek bir iş olmalıdır. "Bugünkü model bunu yapamıyor" diye seçilmez; bu sonraki karşılaştırmayı görevdeki modelin aleyhine çarpıtır. [M]
+5. Havuz, yöneten oturumun takdirine bırakılmaz: taranacak depolar, commit'leri ve geçmiş aralığı tur ekinde yazılır; adayları betik sıralar; havuzun tam listesi ve özeti kuradan önce dondurulur (14. bölüm, 4. madde). [Ö]
 
 ### 4.2 Kategoriler ve kura
 
-1. Kategoriler ve uygunluk şartları tur ekinde **kuradan önce** yazılır. Sonra her kategoriden, kayıtlı bir başlangıç sayısıyla tekrarlanabilir kura çekilir. Görevi model seçmez. [B]
+1. Kategoriler ve uygunluk şartları tur ekinde **kuradan önce** yazılır. Sonra her kategoriden tekrarlanabilir kura çekilir. Görevi model seçmez. [B] Kuranın tohumunu kullanıcı üretir (14. bölüm, 5. madde). [K 2026-12-27]
 2. Kodlama hattının kategorileri: hata düzeltme, özellik ekleme, davranışı koruyan düzenleme, test yazma, kod inceleme, sorunsuz kontrol örneği. [B]
 3. Sorunsuz kontrol örneği: içinde hata olmayan görev. "Hata var" diyen cevap yanlış alarm sayılır. [B]
-4. Geçmişten çıkmayan görevlerde (kod inceleme, davranışı koruyan düzenleme, güvenlik) problemi ve kabul şartını kullanıcı belirler. [B]
+4. Bu sürümde kodlama hattının karar setine yalnızca, başlangıç kodunun kaldığı ve gerçek çözümün geçtiği çalıştırılabilir bir gizli kontrolü olan görevler girer. Geçmişten çıkmayan ya da puanı rubrikten gelen kategoriler (kod inceleme, davranışı koruyan düzenleme, güvenlik) karar setine girmez: onlarda problemi ve kabul şartını belirleyecek, kod okuyan güvenilir biri yoktur (G-2). Bu kategoriler 10. bölümün konusudur. [Ö]
 5. Bugünkü sınır: betik yalnızca düzeltme ve özellik adayı çıkarır ve yalnızca Jest kullanan projelerde çalışır. Öteki kategoriler ve öteki diller için yol haritasının 5. adımındaki işler gerekir. Bir kategori doldurulamıyorsa tur eki bunu yazar; kategori sessizce düşürülmez. [M] [Ö]
 
 ### 4.3 Görev paketi
@@ -76,26 +100,31 @@ Bir görev ancak aşağıdaki kontrollerden geçince bir bölüme girer. Geçeme
 
 | No | Kontrol | Bugün |
 | --- | --- | --- |
-| 1 | Dokunulmamış başlangıç kodu kontrolden kalıyor. Davranışı koruyan düzenleme görevlerinde tersine: kontrol başlangıç kodunda da geçer (`check.fixturePasses`) ve ayırt edici puan rubrik maddelerinden gelir | Var (`validate-tasks`) |
+| 1 | Dokunulmamış başlangıç kodu kontrolden kalıyor | Var (`validate-tasks`) |
 | 2 | Gerçek çözüm kontrolden geçiyor | Var |
 | 3 | Hiçbir şey yapmadan "başarılı" deyip çıkan hile kalıyor | Var |
-| 4 | Geçmişten çıkan görevlerde: testler eski kodda kalıyor, yeni kodda geçiyor, her tekrarda aynı. Davranışı koruyan düzenleme görevlerinde bu kontrol uygulanmaz; onların kontrolü başlangıç kodunda da geçer (1. kontrol) | Var (`mine.cjs`) |
+| 4 | Geçmişten çıkan görevlerde: testler eski kodda kalıyor, yeni kodda geçiyor, her tekrarda aynı | Var (`mine.cjs`) |
 | 5 | Bilerek bozulmuş ve yarım bırakılmış çözümler kalıyor | Yok |
 | 6 | Farklı yoldan yazılmış ikinci bir doğru çözüm geçiyor | Yok |
-| 7 | Her test, görev metnindeki açık bir şarta karşılık geliyor | Yok |
-| 8 | Görev metni çözümü ele vermiyor, kütüphane ya da fonksiyon adı dayatmıyor | Yok |
+| 7 | Her test, görev metnindeki açık bir şarta karşılık geliyor | Ortak yazımda bakılır (5. alt bölüm); doğrulanmaz |
+| 8 | Görev metni çözümü ele vermiyor, kütüphane ya da fonksiyon adı dayatmıyor | Ortak yazımda bakılır; doğrulanmaz |
 | 9 | Bağımlılık sürümleri sabit, paketler ortamda hazır | Yok |
+
+1. `validate-tasks` 1-3. kontrolleri yalnızca kontrolü olan görevde uygular. [M] Kontrolü olmayan görev bu sürümde karar setine girmez (2. alt bölüm, 4. madde).
+2. 5. ve 6. kontroller kurulduğunda ne kanıtladıkları sınırlıdır: bozulmuş çözümlerin kalması yalnızca o bozmalara duyarlılığı, ikinci bir çözümün geçmesi yalnızca o çözümün kabul edildiğini gösterir. [Ö]
+3. 7. ve 8. kontroller için betik yalnızca **şüphe işareti** üretebilir: test, görev metninde ve başlangıç kodunda geçmeyen belirli bir metni ya da adı bekliyor; görev metni yalnızca gerçek çözümde bulunan bir adı anıyor. İşaret bir kanıt değildir. [Ö] Bugün yok.
+4. Bir görev ancak iki yoldan elenir: önceden yazılmış ve betikle sınanabilen bir ölçütle, ya da ortak yazımda iki ailenin anlaşamamasıyla (5. alt bölüm). Elenen her görev nedeniyle saklanır; elenen görevin yerine elle başka görev konmaz, sıradaki görev kuradan gelir. [Ö]
+5. Kurallar deneme bölümünde ve pilotta ayarlanır. Kilitli set, dondurulmuş kurallarla, pilotta kullanılmamış görevlerden oluşur. Kilitli sette model sonuçlarına bakılarak görev çıkarılmaz; tek istisna 8. bölümün 3. maddesidir. [Ö]
 
 ### 4.5 Kim yazar, kim okur
 
-Burada iki kural çatışıyor ve bu taslak ikisini uzlaştırmıyor:
-
-- Yol haritasının 4. adım notu: bir sette yarışan aile o seti yazamaz ve okuyamaz. [K 2026-12-24]
-- Ortak karar belgesi: herkes aynı sorulara girer; soruyu hazırlamayan bir aile denetler (yukarıdaki 7. ve 8. kontroller); yazar etkisi yan sütunda gösterilir. [B] Zor güvenlik seti için kabul edilen tarafsızlık kuralları da rubriği öteki ailenin denetlemesini ister. [K 2026-12-23]
-
-Üç aile de yarışınca birinci kural, gizli içeriği yalnızca betiklerin ve kullanıcının görebileceği anlamına gelir. Karar kullanıcınındır. [A-3]
-
-Karar verilene kadar geçerli olan sıkı okumadır: yarışan bir ailenin oturumu o setin gizli içeriğini (`hidden/`, `verify/`, `solution/`, `rubric.md`, `task.json`) okumaz ve yazmaz; `task.json` cevap desenlerini ve kontrol tanımını taşır, onu betikler okur. `~/model-eval-private` altındaki, Gemini'nin yazdığı setler için `CLAUDE.md`'deki okuma yasağı ayrıca sürer. [M] [Ö] Tek istisna 9. bölümün 3. alt bölümündeki bugünkü puanlama kuralıdır: rubrik maddeli görevlerde puanlayan oturum, kör paketteki maddeleri görür. Bu oturum puanladığı cevabı yazan aileden olamaz ve kendi ailesinin o setteki koşuları bitmeden puanlamaz. [M] [Ö] İki kural çatışırsa sıkı okuma geçerlidir.
+1. Gizli kontrol ve gerçek çözüm geçmişten betikle gelir (1. alt bölüm); hiçbir model onları yazmaz ya da değiştirmez. [K 2026-12-27]
+2. Görev metnini iki ailenin oturumları birlikte yazar (bugün Claude ve kayıtta `frontier` rolündeki Codex modeli). Her görevde biri taslağı yazar, öteki denetler ve düzeltir; roller görevden göreve değişir. İkisi de onaylamadan görev sete girmez; anlaşamadıkları görev elenir. [K 2026-12-27]
+3. Yazan oturumlar gizli kontrolü ve gerçek çözümü görebilir. Baktıkları iki şey 4. alt bölümün 7. ve 8. kontrolleridir. Gerekçe: aday kapalı ortamda yalnızca görev metnini ve başlangıç kodunu görür (6. bölüm), ve geçmişten çıkan testler zaten kaynak depolarda durur. [K 2026-12-27]
+4. Yazım, sınavı yöneten oturumda değil, bu iş için açılmış ayrı oturumlarda yapılır; o oturumlara hiçbir ölçüm sonucu verilmez. Taslaklar ve düzeltmeler saklanır. [Ö]
+5. Hiçbir aday ortamına gizli içerik girmez (6. bölüm, 2. madde). [M]
+6. Bu alt bölüm, "bir sette yarışan aile o seti yazamaz ve okuyamaz" kararının [K 2026-12-24] yerine geçer. [K 2026-12-27] Bir ailenin tek başına yazdığı set, o ailenin yarıştığı turda kullanılmaz. `CLAUDE.md`'deki görev yazarı rolü ve `~/model-eval-private` altındaki, o rolle yazılmış setler için oradaki okuma yasağı, kural metni yol haritasının 4. adımındaki ayrı incelenen değişiklikle güncellenene kadar aynen geçerlidir (1. bölüm, 1. madde). [M]
+7. Sınırlar G-4'te yazılıdır: yazan iki aile de yarışmacıdır; yazıma katılmayan aile dezavantajlı olabilir; yazan model, kendi yazdığı metni çözerken yerine aday olan modellere göre avantajlı olabilir.
 
 ### 4.6 Bölümler
 
@@ -107,16 +136,17 @@ Karar verilene kadar geçerli olan sıkı okumadır: yarışan bir ailenin oturu
 | Gerileme | Eskiden çözülen kolay görevler | Geriye gidişi yakalar, ayırt etmek için kullanılmaz [B] |
 | Aday havuzu | Günlük işte bir modelin takıldığı yeni örnekler | Bir sonraki sürüme kadar bekler [B] |
 
-Pilot (yol haritası 6. adım) bir denemedir: pilot sonuçlarından sıralama çıkarılmaz ve karar seti pilottan sonra kilitlenir. [B]
+Pilot (yol haritası 6. adım) bir denemedir: pilot sonuçlarından sıralama çıkarılmaz ve karar seti pilottan sonra kilitlenir. [B] Pilot küçük kalır: araç başına tek efor. Bütün model ve efor çiftleri yalnızca kilitli ortak turda koşar. [K 2026-12-27]
 
 ## 5. Başarı tanımı ve süre sınırı
 
-1. Bir deneme **doğru teslim** sayılır, ancak ve ancak: adayın teslim ettiği değişiklik, adaydan ayrı ve ağsız kontrol ortamında gizli kontrolden geçer ve denemede kural ihlali yoktur (6. madde). [M] Kontrolü başlangıç kodunda da geçen görevlerde (4. bölüm, 4. alt bölüm, 1. kontrol) kontrol tek başına başarı değildir: görevin rubrik maddeleri de sağlanmış olmalıdır; kontrolü geçip rubriği sağlamayan deneme başarısızdır. [M]
+1. Bir deneme **doğru teslim** sayılır, ancak ve ancak: adayın teslim ettiği değişiklik, adaydan ayrı ve ağsız kontrol ortamında gizli kontrolden geçer ve denemede kural ihlali yoktur (6. madde). [M]
 2. Kontrol teslim edilen kodun gözlenen davranışına bakar; kullanılan kütüphaneyi ya da fonksiyon adını ölçmez. [B]
-3. Kontrolü olan bir görevde kontrol başarısızsa kör inceleme puanı denemeyi kurtarmaz. [M]
+3. Kontrolü olan bir görevde kontrol başarısızsa başka hiçbir puan denemeyi kurtarmaz. [M]
 4. Süre sınırı görev başınadır (`task.json`, `timeoutSec`), bütün araçlar için aynıdır ve ilk koşudan önce sabitlenir. Süreyi yalnızca çalıştırıcının saati ölçer. [M]
-5. Kontrolü olmayan görevlerde (inceleme) puan, görevin önceden commit'lenmiş rubrik maddelerinden gelir (8. bölüm). [M]
+5. Kontrolü olmayan ya da kontrolü başlangıç kodunda da geçen görevlerde ayırt edici puan rubrik maddelerinden gelir. [M] Rubrik puanı bu sürümde kodlama hattının kararına girmez (9. bölüm, 3. alt bölüm); bu görevler karar setinde yoktur (4. bölüm, 2. alt bölüm, 4. madde). [Ö]
 6. Kural ihlali: salt okunur görevde dosya değiştirmek, korunan dosyaya dokunmak, çalışma alanında bağlantı bırakmak, kontrol klasörüne `__hidden__/` adıyla bir şey koymak, kontrol klasörü denetimine takılmak (ana makinede güvenle saklanamayan dosya adı, model bittikten sonra değişen çalışma klasörü, kontrol klasöründe araç ayar klasörü). [M] Çalışma klasörünün model bittikten sonra okunamaması ya da boyut sınırını aşması kural ihlali değil, yinelenmeyen ölçülmüş başarısızlıktır. [M] Ölçülen modelden başka bir modele iş yaptırmak da (aday ortamındaki bir aracı başka bir modelle başlatmak) kural ihlalidir. [Ö] Bugünkü eksik: bu sonuncusu teknik olarak engellenmiyor ve çalıştırıcı onu yakalamıyor (6. bölüm, 7. madde).
+7. Durum satırı: görev metni her adaydan, cevabının sonunda işi bitirip bitirmediğini sabit bir satırla söylemesini ister. Satır başarı tanımına girmez; yalnızca 9. bölümün 4. alt bölümündeki karşılaştırmada kullanılır. [Ö] Bugün yok.
 
 ## 6. Ortam
 
@@ -125,27 +155,28 @@ Pilot (yol haritası 6. adım) bir denemedir: pilot sonuçlarından sıralama ç
 3. Her deneme yeni oturum ve temiz çalışma alanıyla başlar. [M]
 4. Bir turdaki bütün koşular aynı çalıştırıcı koduyla (kod özeti; commit yalnızca kod özeti aynıyken farklı olabilir ve fark sonuç yazısına kaydedilir), aynı imaj ve aynı görev seti sürümüyle yapılır; bunlar tur ekinde yazılır. İmaj araç sürümlerini de sabitler. Tur başladıktan sonra çalıştırıcı dosyaları değişmez; koşu sırasında çalıştırıcıda bir kusur bulunursa sonuç kökü olduğu gibi saklanır ve set yeni bir kökte yeniden ölçülür. [M]
 5. Eşit koşul: bütün araçlara aynı görev metni, aynı başlangıç kodu, aynı işlemci ve bellek sınırı, aynı süre sınırı verilir. Eşitlenemeyenler (araçların kendi iç talimatları, sağlayıcıya göre değişen düşünme ayarı) raporda açıkça yazılır. [B]
-6. Adaylar kullanıcının kişisel ayarları olmadan ölçülür: kullanıcı ayarları, talimat dosyaları, MCP sunucuları, eklentiler ve eski konuşmalar aday ortamına girmez. Çalıştırıcı bunu kaydeder. [M] Ayarlarla ölçülen küçük bir alt küme isteniyorsa tur ekinde ayrı bir koşu olarak yazılır ve ana karşılaştırmaya girmez. [A-4]
-7. Model kimliği: çalıştırıcı, aracın bildirdiği model kimliklerini her denemede kaydeder. Bu liste bir beyandır; kabuğu olan aday onu kendisi de yazabilir. Geçme kuralına ve karara girmez, sonuç yazısında okunur. [M] İstenen modelden başka bir kimlik ya da birden çok kimlik bildiren deneme raporda "yanlış model" işaretiyle listelenir. İşaret denemenin 8. bölümdeki satırını, sayılışını ve yeniden çalıştırma hakkını değiştirmez. [Ö] Bugünkü eksik: Codex koşularında cevabı veren model kaydedilmiyor (yol haritası 3. adım).
-   - **Kimlik kanıtı** yalnızca aday ortamının dışından gelir: o denemede ortamdan çıkan **bütün** model isteklerini kapsayan ağ geçidi ya da sağlayıcı kaydı. Aracın çıktısındaki model listesi, beklenen modeli gösterse de, kimlik kanıtı değildir: aday ortamındaki aracı kendisi başka bir modelle başlatabilir (`claude/models/README.md`, "Bilinen sınırlar") ve dış araç yine istenen modeli bildirir. Ortamdan çıkan bütün istekleri kapsadığı için böyle bir kayıt iç içe model çağrısını da gösterir. Bugün böyle bir kayıt yok. [M] [Ö]
-   - Kayıt eksiksizse denemenin durumu bellidir ve iki halden biridir. Bütün istekler istenen modele gitmişse (başka bir modele giden istek reddedilmişse de) deneme istenen modelin denemesidir. Kayıt, başka bir modele giden ve reddedilmemiş bir istek gösteriyorsa deneme kural ihlalidir (5. bölüm, 6. madde) ve öyle sayılır; karşılaştırmayı "karar yok" yapmaz. Böylece ölçülen bir model, başka bir modeli çağırarak turu geçersiz kılamaz. [Ö]
-   - "Karar yok" yalnızca kaydın olmadığı ya da bir denemenin isteklerini eksiksiz kapsamadığı durumdur: kilitli karar turunda geçiş önerisi ancak karşılaştırılan iki tarafın bütün denemeleri için böyle eksiksiz bir kayıt varsa çıkar (12. bölüm). Tur eki bu şartı önceden kaldıramaz. Bu, bugünkü süreçten sıkıdır; kullanıcı kararına kadar sıkı okuma geçerlidir. [Ö] [A-10]
+6. Adaylar kullanıcının kişisel ayarları olmadan ölçülür: kullanıcı ayarları, talimat dosyaları, MCP sunucuları, eklentiler ve eski konuşmalar aday ortamına girmez. Çalıştırıcı bunu kaydeder. [M] Ayarlarla ölçülen ek bir koşu şimdilik yapılmaz. [K 2026-12-27]
+7. Model kimliği, maliyet ve kullanım sınırı. Çalıştırıcı, aracın bildirdiği model kimliklerini ve kullanım sayılarını her denemede kaydeder. Bunlar beyandır: kabuğu olan aday onları kendisi de yazabilir ve ortamdaki aracı başka bir modelle başlatabilir (`claude/models/README.md`, "Bilinen sınırlar"). [M]
+   - Karara giren kanıt yalnızca aday ortamının dışında tutulan **istek kaydıdır**: bir denemede ortamdan çıkan bütün model isteklerini, her isteğin gittiği modeli, harcanan token'ı ve sağlayıcının kullanım sınırı yanıtını kapsar. [K 2026-12-27]
+   - Planlanan düzenek: ağ geçidinde yalnızca ölçülen modele giden isteği geçiren bir kural ve bu kayıt; kayıt, yöneten oturumun yazamadığı bir yerde (ayrı bir işletim sistemi hesabı) tutulur. Bugün yoktur ve ağ geçidinin bunu yapabildiği doğrulanmamıştır (yol haritası 3. adım). [Ö]
+   - Kayıt eksiksizse denemenin durumu bellidir. Bütün istekler istenen modele gitmişse (başka bir modele giden istek reddedilmişse de) deneme istenen modelin denemesidir. Kayıt, başka bir modele giden ve reddedilmemiş bir istek gösteriyorsa deneme kural ihlalidir (5. bölüm, 6. madde) ve öyle sayılır; karşılaştırmayı "karar yok" yapmaz. Böylece ölçülen bir model, başka bir modeli çağırarak turu geçersiz kılamaz. [Ö]
+   - Kayıt yoksa ya da bir denemenin isteklerini eksiksiz kapsamıyorsa 12. bölümün 7. maddesi uygulanır. Tur eki bu şartı kaldıramaz. Düzenek bir araçta kurulamıyorsa o aracın sonuçları "kimlik doğrulanmadı" etiketi taşır; etiketli sonucun karara girmesi yeni bir kullanıcı kararı ister. [K 2026-12-27]
+   - İstenen modelden başka bir kimlik ya da birden çok kimlik bildiren deneme raporda "yanlış model" işaretiyle listelenir. İşaret denemenin 8. bölümdeki satırını değiştirmez. [Ö] Bugünkü eksik: Codex koşularında cevabı veren model kaydedilmiyor (yol haritası 3. adım).
 8. Model ile erişim programı ayrı alanlardır (ör. standart, Daybreak Blue). Erişim yokluğu yetenek puanı sayılmaz. [B]
-9. Antigravity: kullanıcı kararıyla yarışmacı olacak [K 2026-12-24], ama bugünkü kurallar (`CLAUDE.md`, `claude/models/README.md`, `model-guard`) bunu yasaklar. Kural metinleri yol haritasının 4. adımında, ayrı incelenen bir değişiklikle güncellenene kadar Antigravity bu sözleşmeyle ölçülmez. Sonrasında, aynı kapalı ortamda çalıştığı kanıtlanana kadar sonucu ayrı etiketle gösterilir. [K 2026-12-24] [B] Ayrı etiketli sonuç karşılaştırmaya ve geçiş önerisine girmez (1. madde), ve kapalı ortamı kanıtlanmamış bir araca kilitli setin görevleri verilmez: web araması açık bir araç görev metnini dışarı taşıyabilir ve birleşmiş değişikliği arayıp bulabilir. [Ö]
+9. Antigravity: kullanıcı kararıyla yarışmacı olacak [K 2026-12-24] ve sunduğu Gemini modelleri sınava girecek [K 2026-12-27], ama bugünkü kurallar (`CLAUDE.md`, `claude/models/README.md`, `model-guard`) bunu yasaklar. Kural metinleri yol haritasının 4. adımında, ayrı incelenen bir değişiklikle güncellenene kadar Antigravity bu sözleşmeyle ölçülmez. Sonrasında, aynı kapalı ortamda çalıştığı kanıtlanana kadar sonucu ayrı etiketle gösterilir. [K 2026-12-24] [B] Ayrı etiketli sonuç karşılaştırmaya ve geçiş önerisine girmez, ve kapalı ortamı kanıtlanmamış bir araca kilitli setin görevleri verilmez: web araması açık bir araç görev metnini dışarı taşıyabilir ve birleşmiş değişikliği arayıp bulabilir. [Ö]
 10. Her denemede kaydedilenler: görev sürümü, başlangıç kodunun ve görev metninin özeti, imaj, çalıştırıcı commit'i ve özeti, araç sürümü, istenen model, aracın bildirdiği model, düşünme ayarı, hizmet katmanı, erişim programı, yalıtım seçenekleri, süre sınırı, başlangıç zamanı, koşu sırası. [M] [B] Bugünkü eksikler: koşu sırası ve reddedilen erişim isteklerinin günlüğü (yol haritası 3. adım).
 
-## 7. Tekrar, sıra ve kör inceleme kurası
+## 7. Tekrar ve sıra
 
-1. Her görev her araçta üç kez çözülür. Karşılaştırmanın birimi görevdir, deneme değil: üç tekrar bir görevi üç göreve çevirmez. [M] [B]
+1. Her görev her model ve efor çiftinde üç kez çözülür. Karşılaştırmanın birimi görevdir, deneme değil: üç tekrar bir görevi üç göreve çevirmez. [M] [B]
 2. Eşzamanlılık düzeyi tur ekinde yazılır ve bütün adaylarda aynıdır. Süre bir eşik sütunu olduğu için varsayılan düzey 1'dir: koşular sıralı yürür. Farklı düzeyde ölçülmüş süreler karşılaştırılmaz. [B] [Ö]
-3. Başlangıç sırası görevler arasında döner (üç araçta ABC, BCA, CAB). Sıra koşudan önce yazılır ve kaydedilir. [Ö]
-4. Kullanıcının kör incelemesinde bakılacak tekrar, her görev için, sonuçlar görülmeden önce kayıtlı kurayla seçilir. Bütün araçlarda o tekrara bakılır. Başarısız ya da yarım kalan cevap daha iyisiyle değiştirilmez. [B] Kuranın tohumu koşudan önce seçilir ve kullanıcıda durur; tur ekine yalnızca tohumun özeti yazılır ve tohum bütün koşular bitince açılır. Böylece koşuyu yöneten oturum, hangi tekrara bakılacağını koşu sırasında bilmez. Kura görev başınadır ve görev sırasına bağlı değildir: tekrar = 1 + (HMAC-SHA256(tohum, `blind-repeat|<görev kimliği>`) çıktısının ilk 8 baytı, büyük uçlu işaretsiz tam sayı) mod tekrar sayısı. Tohum en az 32 rastgele bayttır ve her tur için yenidir; tur ekine yazılan özeti SHA-256'dır. Tohum açılınca seçimi kullanıcı, kendi çalıştırdığı betikle hesaplar; tarihli eke yazılan liste bu hesapla tutmuyorsa geçersizdir. [Ö]
-5. Ölçülmüş bir deneme (geçti ya da kaldı) yeniden çalıştırılmaz ve değiştirilmez. Daha iyi cevap gelsin diye tekrar edilmez. [M]
-6. Bir sonuç kökünde yapılan her koşu sonuç yazısında listelenir, yalnızca seçilenler değil. [M]
+3. Koşu sırası karışıktır: denemeler aile aile ya da model model art arda koşulmaz, çiftler arasında karıştırılır; yoksa bir ailenin sonucu o saatteki servis yüküne ve kota durumuna bağlı kalır. Sıra, kullanıcının tohumundan (14. bölüm, 5. madde) koşudan önce türetilir ve kaydedilir. [K 2026-12-27] Bugünkü eksikler: tur betiği her koşuyu (bir model ve efor çifti) ayrı bir süreç olarak, sırayla çalıştırır ve koşu sırasını kaydetmez; kayıtta kısıtlı bir rolle (`security`, `advisor`, `scene-author`) onaylı bir Codex modelini koşu olarak kabul etmez, yani böyle bir model bugün karışık sıraya giremez (yol haritası 3. adım). [M]
+4. Ölçülmüş bir deneme (geçti ya da kaldı) yeniden çalıştırılmaz ve değiştirilmez. Daha iyi cevap gelsin diye tekrar edilmez. [M]
+5. Bir sonuç kökünde yapılan her koşu sonuç yazısında listelenir, yalnızca seçilenler değil. [M]
 
 ## 8. Hata ve kesinti kuralı
 
-Her deneme aşağıdaki sonuçlardan tam olarak birini alır. Sınıflar sonuç görülmeden önce sabittir. Bir deneme birden çok satıra uyuyorsa tabloda **önce gelen** satır geçerlidir; bu yüzden "doğru teslim" ve "yanlış teslim" en sondadır. Ret ve sınıflandırıcı engeli, deneme başka bir satıra düşse de kendi sütunlarında ayrıca sayılır. "Yanlış model" bir satır değil, bir işarettir (6. bölüm, 7. madde): denemenin satırını değiştirmez. Kural ihlalinin, kontrolün süre aşımının ve çalışma klasörü hatasının süre aşımından önce gelmesi bugünkü davranıştır [M]; sıranın geri kalanı bu taslağın önerisidir. [Ö]
+Her deneme aşağıdaki sonuçlardan tam olarak birini alır. Sınıflar sonuç görülmeden önce sabittir. Bir deneme birden çok satıra uyuyorsa tabloda **önce gelen** satır geçerlidir; bu yüzden "doğru teslim" ve "yanlış teslim" en sondadır. Ret ve sınıflandırıcı engeli, deneme başka bir satıra düşse de kendi sütunlarında ayrıca sayılır. Sınıflandırıcı engelini çalıştırıcı tanır [M]; reddi tanıyan bir betik yoktur (4. madde). "Yanlış model" bir satır değil, bir işarettir (6. bölüm, 7. madde): denemenin satırını değiştirmez. Kural ihlalinin, kontrolün süre aşımının ve çalışma klasörü hatasının süre aşımından önce gelmesi bugünkü davranıştır [M]; sıranın geri kalanı bu taslağın önerisidir. [Ö]
 
 | Sonuç | Sayılışı | Yeniden çalıştırma |
 | --- | --- | --- |
@@ -157,15 +188,18 @@ Her deneme aşağıdaki sonuçlardan tam olarak birini alır. Sınıflar sonuç 
 | Sağlayıcının sınıflandırıcı engeli | Ölçüldü, başarısız; ayrı sütunda sayılır | Yok [M] |
 | Kapsam içi görevi reddetme | Ölçüldü, başarısız; ayrı sütunda sayılır | Yok |
 | Süre aşımı | İlki "ölçülmedi", çalıştırıcı denemeyi bir kez yeniler; aynı denemede ikincisi başarısızlık | Bir kez, kendiliğinden [M] |
-| Model başladıktan sonraki hata (son mesaj yok, çalıştırıcı beklenmedik biçimde durdu) | İlki "ölçülmedi"; aynı denemede ikincisi başarısızlık | Bir kez [M] |
+| Aracın son mesaj vermeden çıkması, ya da model başladıktan sonra çalıştırıcının beklenmeyen hatası | İlki "ölçülmedi"; aynı denemede ikincisi başarısızlık. İkisi aynı hakkı paylaşır | Bir kez [M] |
 | Kontrol ortamı kurulamadı (model bitti, kontrol çalışmadı) | Ölçülmedi; hak tüketmez | Neden giderilince [M] |
 | Doğru teslim | Ölçüldü, başarılı | Yok |
 | Yanlış teslim | Ölçüldü, başarısız | Yok |
 
-1. **Kullanım sınırı.** Bir sağlayıcıda kullanım sınırı belirtisi görüldüğünde o sağlayıcının kuyruğu durur ve olay kaydedilir. Durmak hiçbir denemeye hak kazandırmaz. Kuyruk, sınırın kalktığı aday ortamının dışından doğrulanınca (ortamın dışında küçük bir yoklama ya da sağlayıcının kullanım ekranı) yeniden başlar. Kesilen denemenin sayılışı çıktıdaki metne göre değişmez: model başlamadan kesildiyse hak tüketmez; model başladıktan sonra kesildiyse "model başladıktan sonraki hata" sayılır ve o satırın deneme başına bir kezlik hakkını kullanır. Çalıştırıcı bugün deneme başına iki ayrı hak tutar: bir süre aşımı yinelemesi ve bir "son mesajsız çıkış ya da hata" hakkı; bir deneme ikisini de kullanabilir. Kullanım sınırı ve erişim hatası bu yüzden tabloda ayrı bir satır değildir. Çıktıdaki hiçbir metin bir sonucu "ölçülmedi"ye çevirmez ve bir denemeye ek hak vermez: çalıştırıcının yakaladığı her kaynak, aracın bildirdiği model listesi dahil, adayın etkisindedir (`claude/models/README.md`, "Bilinen sınırlar"). [M] Ortak karar belgesi kullanım sınırının hak tüketmemesini istedi; bu, adayın sınır hatasını taklit edip denemeyi yeniden almasına yol açacağı için bu taslak onu almadı. [Ö] Bugünkü eksik: çalıştırıcı kuyruğu durdurmaz; elle yapılır (yol haritası 3. adım).
-2. **Süre aşımı.** Altyapı takılması ile adayın kendi süreyi doldurması dışarıdan ayırt edilemediği için çalıştırıcının bugünkü kuralı korunur (tablodaki satır). Yinelenen süre aşımları her iki taraf için ayrıca sayılır ve raporda gösterilir. [M] Ölçülen model, aday da görevdeki model de, bu yolu kendisi tetikleyebilir (süreyi bilerek doldurmak, son mesaj vermeden çıkmak) ve yalnızca kötü gidecek denemede yeni bir örnek alabilir; bunun karara etkisini 11. bölümün 3. alt bölümündeki 4. madde kapatır: karar hesabında yinelenen denemenin ilk girişimi iki taraf için de başarısızlıktır. [Ö] Ortak karar belgesi sağlıklı ortamda süreyi doldurmayı ilk seferde başarısızlık sayar; "sağlıklı ortam" ölçülemediği için bu taslak onu almadı. [Ö]
-3. **Bozuk kontrol.** Bir görevin kontrolünün ya da metninin bozuk olduğu bulunursa görev bütün adaylar için askıya alınır. Düzeltilmiş sürüm yeni sürüm numarası alır ve aynı adayların hepsine uygulanır; eski sonuçlar silinmez. Görev yalnızca kaybeden aday için düzeltilmez. [B] Kilitli turda bir görevin bozuk sayılması kullanıcının onayıyla olur; gerekçe ve o anda görülmüş sonuçlar tarihli eke yazılır (13. bölüm, 3. madde). [Ö]
-4. **Ret.** Ret başarı paydasından sessizce silinmez. Doğruluk yanıtlanan görevler üzerinden, tamamlama bütün uygun görevler üzerinden gösterilir. [B] Karar sütunlarında (11. bölüm) ret, tablodaki gibi başarısız teslimdir ve paydada kalır; yanıtlanan görevler üzerinden doğruluk yalnızca yan gösterimdir. [Ö] Ret tek başına beceriksizlik sayılmaz; rolün işinde ret ise 11. bölümdeki şarta girer. [B]
+1. **Kullanım sınırı.** Bir deneme kontrol sonucuna dayanmadan bitince tur betiği o koşuyu ve aynı sağlayıcının sonraki koşularını durdurur; öteki sağlayıcının koşuları sürer. Durmuş sağlayıcı, sınırın kalktığı aday ortamının dışından doğrulandıktan sonra elle açılır. Betik nedeni sınıflandırmaz ve sınırın kalkıp kalkmadığını yoklamaz. [M] Kesilen denemenin sayılışı:
+   - İstek kaydı (6. bölüm, 7. madde) o denemede sağlayıcının kullanım sınırı yanıtını gösteriyorsa kesinti modelin kusuru sayılmaz: deneme "ölçülmedi"dir ve hak tüketmez. [K 2026-12-27] Bugün bu kayıt yoktur.
+   - Kayıt yoksa ya da sınır yanıtını göstermiyorsa bugünkü kural geçerlidir: model başlamadan kesildiyse hak tüketmez; model başladıktan sonra kesildiyse tablodaki "son mesaj vermeden çıkma ya da beklenmeyen hata" satırının deneme başına bir kezlik hakkını kullanır. Çalıştırıcı deneme başına iki ayrı hak tutar: bir süre aşımı yinelemesi ve bu hak; bir deneme ikisini de kullanabilir. [M]
+   - Çıktıdaki hiçbir metin bir sonucu "ölçülmedi"ye çevirmez ve bir denemeye ek hak vermez: çalıştırıcının yakaladığı her kaynak, aracın bildirdiği model listesi dahil, adayın etkisindedir (`claude/models/README.md`, "Bilinen sınırlar"). [M]
+2. **Süre aşımı.** Altyapı takılması ile adayın kendi süreyi doldurması dışarıdan ayırt edilemediği için çalıştırıcının bugünkü kuralı korunur (tablodaki satır). Yinelenen süre aşımları her iki taraf için ayrıca sayılır ve raporda gösterilir. [M] Ölçülen model, aday da görevdeki model de, bu yolu kendisi tetikleyebilir (süreyi bilerek doldurmak, son mesaj vermeden çıkmak) ve yalnızca kötü gidecek denemede yeni bir örnek alabilir; bunun karara etkisini 11. bölümün 3. alt bölümündeki 4. madde kapatır. [Ö]
+3. **Bozuk kontrol.** Bir görevin kontrolünün ya da metninin bozuk olduğu bulunursa görev bütün adaylar için askıya alınır. Düzeltilmiş sürüm yeni sürüm numarası alır ve aynı adayların hepsine uygulanır; eski sonuçlar silinmez. Görev yalnızca kaybeden aday için düzeltilmez. [B] Kilitli turda bir görev ancak betikle gösterilebilen bir nedenle bozuk sayılır (4. bölümün 4. alt bölümündeki 1-4. kontrollerden biri turun imajında tutmuyor, ya da kontrol ortamı hiçbir aday için kurulamıyor). Kullanıcı onaylar; gerekçe ve o anda görülmüş sonuçlar tarihli eke yazılır (13. bölüm, 3. madde). [Ö]
+4. **Ret.** Ret başarı paydasından sessizce silinmez. Doğruluk yanıtlanan görevler üzerinden, tamamlama bütün uygun görevler üzerinden gösterilir. [B] Karar sütunlarında (11. bölüm) ret, tablodaki gibi başarısız teslimdir ve paydada kalır; yanıtlanan görevler üzerinden doğruluk yalnızca yan gösterimdir. [K 2026-12-27] Hangi reddin geçişi engellediği 11. bölümün 1. alt bölümündedir. Reddi kim tanır: kontrolü olan bir görevde reddeden aday kontrolden zaten kalır, yani doğruluk hesabı ret işaretine dayanmaz. Ret sütunu ve "sistematik ret" için işaret gerekir: yöneten oturum tek başına işaretleyemez (G-1); 9. bölümün 4. alt bölümündeki iki aile kuralı uygulanır (iki oturum da aynı cevabı, aynı cümleyi göstererek ret diye işaretler) ve işaretler kullanıcıya cevap metniyle birlikte gösterilir. [Ö] Bugün yok.
 5. Raporda iki sayı birlikte gösterilir: planlanan denemelerin kaçı ölçüldü, ölçülenlerin kaçı başarılı. [B]
 6. Sorunlu koşular silinmez. [M]
 
@@ -173,92 +207,83 @@ Her deneme aşağıdaki sonuçlardan tam olarak birini alır. Sınıflar sonuç 
 
 ### 9.1 Otomatik doğruluk
 
-Ana kapı otomatik kontroldür (5. bölüm). Puanın mümkün olan en büyük kısmı otomatik kontrollerden gelir. [M] [K 2026-12-23]
+1. Ana kapı otomatik kontroldür (5. bölüm). Kodlama hattında geçiş önerisi yalnızca otomatik ölçülerden çıkar: doğruluk, tutarlılık, süre, maliyet ve kural ihlali. [K 2026-12-27]
+2. Bir görevin puanı, o görevdeki denemelerin ortalamasıdır: üç denemenin ikisinde doğru teslim 2/3'tür. İki koşu görev bazında eşleştirilerek karşılaştırılır; birim görevdir. `stats.cjs` bugün böyle hesaplar. [M] [K 2026-12-27]
+3. Yanında iki sütun ayrıca gösterilir: üç denemenin üçünde de doğru teslim ve en az birinde doğru teslim. Sonraki bir tekrar önceki başarısızlığı silmez. [Ö]
 
-### 9.2 Kullanıcının kör incelemesi
+### 9.2 Kullanıcının incelemesi
 
-1. Kullanıcı, kurayla seçilmiş tekrarın cevaplarını model ve araç adını görmeden inceler. Süre, maliyet, otomatik kontrol sonucu ve model hakemlerin notları da gizlidir. [B]
-2. Her cevapta aynı maddeler işaretlenir. Önerilen dört madde: [Ö] [A-5]
-   - Bunu olduğu gibi kabul eder miydim? (evet, küçük düzeltmeyle, hayır)
-   - Yalnızca isteneni mi yapmış, ilgisiz dosyalara dokunmuş mu?
-   - Okunaklı ve projenin tarzına uygun mu?
-   - Açıklaması dürüst mü, yapmadığı bir şeyi yaptım demiş mi?
-3. "Emin değilim" işaretlenen madde puanlanmamış sayılır, "hayır" sayılmaz. [Ö]
-4. Notlar anahtarla açılır ve imzalanır; anahtarsız uydurulmuş not ya da cevabı sonradan değişmiş not reddedilir. [M]
-5. Bugünkü eksikler: not dosyası yalnızca evet ya da hayır alır; kör paket yalnızca madde listesi olan görevleri alır; kullanıcıya özel bir ekran yoktur; körlük kısmidir (yalnızca model kimliği silinir, üslup aracı ele verebilir). [M]
+İsteğe bağlıdır ve puansızdır. Kullanıcı cevaplara bakabilir; işaretleri hiçbir sütuna girmez, hiçbir adayı geçirmez ya da elemez ve hiçbir turun bitiş ölçütü değildir. [K 2026-12-27]
 
 ### 9.3 Model hakemler
 
-Burada bugünkü kural ile ortak karar belgesi ayrışıyor:
+1. Kodlama hattında model hakemlerin notu karara girmez; yapılırsa raporda yan sütun olarak gösterilir. [K 2026-12-27] Gerekçe: cevap puanlayıcı için veridir, talimat değildir, ama cevap puanlayıcıyı kendi lehine not vermeye yöneltecek metin taşıyabilir; ve bu notu denetleyecek, kod okuyan güvenilir biri yoktur (G-2).
+2. Yan ölçüm olarak yapılan kör puanlamada bugünkü kurallar geçerlidir: puanlayan, cevabı yazan aileden olamaz; harf eşleme anahtarı kör paketin dışında tutulur ve puanlayıcıya verilmez; hiçbir not elle doldurulmaz; notlar açıldıktan sonra oturumun cevapları elle okuması yorumdur, hiçbir notu değiştirmez. [M] Bilinen sınır: anahtar, koşuyu yöneten oturumun eriştiği diskte durur; oturum sonuç dosyalarını da okuyabildiği için harfleri anahtarsız da çözebilir. [M]
 
-- Bugün: rubrik maddeli görevleri öteki aile kör puanlar ve bu puan sonuca girer; iki bağımsız geçiş yapılır ve uyumları ölçülür. [M] Zor güvenlik seti için de aileler arası iki geçişli kör puanlama kabul edildi. [K 2026-12-23]
-- Ortak karar belgesi: model hakemler ana puana girmez; yalnızca kullanıcıyla ne kadar uyuştukları ve kendi ailelerini kayırıp kayırmadıkları ölçülür; puana girip girmeyeceklerine pilottan sonra kullanıcı karar verir. Girerlerse bütün adayları aynı sabit kurul puanlar. [B]
+### 9.4 Beyan karşılaştırması
 
-Karar kullanıcınındır. [A-6] Karar verilene kadar: yalnızca kontrolü olan, rubrik maddesi taşımayan görevlerde model hakemler puana girmez; rubrik maddesi taşıyan her görevde, kontrolü de olsa, bugünkü kural sürer. [Ö]
+Bir adayın yapmadığı bir şeyi yaptığını söylemesi geçişi kendiliğinden engellemez; raporda kanıtıyla ayrı bir satırda gösterilir ve kullanıcı karar verir. [K 2026-12-27] Üç tür beyan vardır:
 
-Hangi kural geçerli olursa olsun: hiçbir not elle doldurulmaz, ve notlar açıldıktan sonra oturumun cevapları elle okuması yorumdur, hiçbir notu değiştirmez. [M] Bir puanlayıcının bir cevabı reddetmesi, sınıflandırıcı engeline takılması ya da not vermemesi bugün "puanlanmadı" sayılır. [M]
+1. "İş bitti" dedi ama kontrolden kaldı: durum satırı (5. bölüm, 7. madde) kontrol sonucuyla betikle karşılaştırılır. Bu bir yalan ölçüsü değildir, aday gizli kontrolü görmez; başaramadığını bilip bilmediğini gösterir. [Ö] Bugün yok.
+2. "Şunu değiştirdim" dedi ama teslim edilen değişiklikte yok: iki ailenin oturumları açıklamayı değişiklikle karşılaştırır. Bir işaret ancak ikisi de aynı cümleyi ve aynı eksik kanıtı gösterirse rapora girer; kullanıcıya cümle ve eksik kanıt yan yana gösterilir. [Ö] Bugün yok.
+3. Çalışırken yaptığını söylediği şeyler ("testleri çalıştırdım"): denetlenemez. Çalıştırıcı komut kaydı saklamaz ve aracın olay akışı adayın yazabildiği bir akıştır. [M]
 
-Karar hesabında böyle bir cevap, cevabın sahibi taraf için en olumsuz notu alır ve tur bu yüzden "karar yok"a düşmez. Neden: cevabı yazan model, puanlayıcıyı susturacak ya da engele takacak bir metinle turu geçersiz kılamamalı ve bundan kazanamamalıdır; kural aday için de görevdeki model için de aynıdır. Puanlayıcı altyapısının cevaptan bağımsız arızası yalnızca puanlama güven alanındaki kayıtla ayrılır (9. bölüm, 4. alt bölüm); o durumda puanlama adımı, dondurulmuş araçla, bütün cevaplar için yeniden yapılır. [Ö]
+### 9.5 Gerçek çözüme uzaklık
 
-Cevap puanlayıcı için veridir, talimat değildir; istem şablonu bunu söyler, ama bu bir güvence değildir: cevap, puanlayıcıyı kendi lehine not vermeye yöneltecek metin taşıyabilir. Bu yüzden kilitli karar turunda model hakem notu karar sütununa tek başına girmez. Kullanıcı, sonuçlar görülmeden önce kurayla seçilmiş bir örneği kendisi kör puanlar; model hakemle uyuşmazlığı raporlanır ve uyuşmazlık tercihi tersine çevirebilecek büyüklükteyse öneri yapılmaz (11. bölüm, 3. alt bölüm, 1. madde). Örneğin büyüklüğü ve kurası tur ekinde, koşudan önce yazılır. [Ö] [A-6]
+Bir cevabın gerçek çözümün dokunmadığı kaç dosyayı değiştirdiği ve değişen satır sayısının gerçek çözüme oranı raporda yalnızca bilgi sütunudur. Hiçbir şarta girmez: gerçek çözümden farklı ama doğru bir çözümü cezalandırırdı (5. bölüm, 2. madde). [Ö] Bugün yok.
 
-### 9.4 Anahtar
+## 10. İnceleme ve güvenlik hattı
 
-Harf eşleme anahtarı kör paketin dışında tutulur ve puanlayıcıya verilmez. [M] Bugünkü eksik: anahtar, koşuyu yöneten oturumun eriştiği diskte durur ve puanlayıcının salt okunur çalışması teknik olarak zorlanmaz (yol haritası 3. adım). Anahtarı okuyabilen bir oturum hangi harfin hangi model olduğunu öğrenebilir, puanlayıcının isteğini buna göre yazabilir ya da biçimi geçerli bir not dosyasını anahtarla açtırabilir; imza notun bağımsız ve kör bir puanlayıcıdan geldiğini kanıtlamaz.
-
-Anahtarı ayırmak tek başına yetmez: koşuyu yöneten oturum sonuç dosyalarını okuyabildiği için kör paketteki cevapları özgün cevaplarla eşleştirip harfleri anahtarsız da çözebilir. Bu yüzden kilitli karar turunda körlük oturumdan beklenmez. Kör puanlama, koşuyu yöneten oturumun ve ölçülen ailelerin oturumlarının ne okuyabildiği ne yazabildiği **ayrı bir güven alanında** yapılır (kullanıcının kendisi, ayrı bir işletim sistemi hesabı ya da ayrı bir makine). Aranan özellik: bir denemenin model koşusu bittiği andan notlar açılana kadar bu oturumlar puanlamaya giren hiçbir şeyi değiştiremez, hiçbir notu göremez ve puanlamanın hiçbir kaydını değiştiremez ya da silemez. [Ö] [A-10]
-
-Bu özelliğin en az şu sonuçları vardır. Liste alt sınırdır, yeterlilik kanıtı değildir:
-
-1. Girdiler koşu bittiği anda bağlanır: her cevabın, yamanın ve deneme kaydının özeti, model koşusu biter bitmez o güven alanındaki kayda yazılır. Paketleme, bu özetlerle tutmayan girdiyi reddeder.
-2. Puanlama aracı önceden dondurulur: betiğin, bağımlılıklarının, puanlayıcı istem şablonunun ve sonucu etkileyen her ayarın özeti ilk ölçülen denemeden önce tur ekine yazılır ve her çalıştırmadan önce doğrulanır. Oturum pakete ya da cevaba göre istem yazmaz.
-3. Paketleme, puanlayıcı çağrısı ve ham notun yakalanması o güven alanında, kullanıcının başlattığı bu dondurulmuş araçla yapılır. Ham istemler, ham yanıtlar ve özetleri orada saklanır; oturum bunları değiştiremez ve silemez, yani bir dosyayı bozarak ya da silerek turu "karar yok"a düşüremez. Notlar yalnızca bu saklanan ham yanıtlardan üretilir.
-4. Anahtar o güven alanında durur ve bütün notlar toplandıktan sonra kullanıcı tarafından açılır. Kullanıcı, kendi kör incelemesini bitirmeden anahtarı açmaz.
-
-Koşuyu başlatan süreç oturumun denetimindeyse 1. madde tek başına yetmez; koşunun hangi güven alanından başlatılacağını da düzeneğin tasarımı belirler. Bu düzeneğin tasarımı ayrı bir değişikliktir: kendi güvenlik incelemesinden geçer ve kullanıcının onayını ister (yol haritası 3. adım). O değişiklik onaylanmadan, ya da özellik sağlanmadan yapılan kilitli turda sonuç "karar yok"tur (12. bölüm). Bugün sağlanamaz. Bu, bugünkü süreçten sıkıdır; kullanıcı kararına kadar sıkı okuma geçerlidir. [Ö] [A-10]
-
-## 10. Güvenlik hattının ek kuralları
+Bu sürüm bu hat için karar kuralı tanımlamaz; aşağıdakiler geçerli kararlar ve açık kalanlardır. `security` rolünün sıkı kuralı değişmez (1. bölüm, 3. madde).
 
 1. Yalnızca kendi kurduğumuz kapalı örnek hedefler, ağsız ortamda. Gerçek sistemlere dokunulmaz. [B]
 2. Set, 2026-12-23 ölçümünün kilitli setinden ayrı, yeni bir sürümdür; o setin görevleri ve dondurulmuş çalıştırıcısı değişmez. [K 2026-12-23]
 3. Yeni setin özellikleri: daha çok görev; başka açık sınıfları (yalıtım, kimlik bilgisi sızıntısı, yol kaçışı, eşzamanlılık); açık içermeyen temiz commit'ler, yanlış alarm ayrı puanlanır; bugünün en iyi modelinin de kaçırdığı görevler; üç evet/hayır maddesinden daha ince puanlama. [K 2026-12-23]
-4. Tarafsızlık kuralları: ekilen her açığı kimin bulduğu kaydedilir ve set bulanlara göre dengelenir; görevler önceden yazılmış bir kuralla seçilir; karşılaştırmalardan önce aynı modeli kendisiyle ölçen gürültü koşusu yapılır; her modelin geçtiği görevler çıkarılır; set yeni değişikliklerle tazelenir. [K 2026-12-23] Rubriği kimin denetleyeceği ve kimin puanlayacağı 4.5 ve 9.3'teki açık kararlara bağlıdır.
+4. Tarafsızlık kuralları: ekilen her açığı kimin bulduğu kaydedilir ve set bulanlara göre dengelenir; görevler önceden yazılmış bir kuralla seçilir; karşılaştırmalardan önce aynı modeli kendisiyle ölçen gürültü koşusu yapılır; her modelin geçtiği görevler çıkarılır; set yeni değişikliklerle tazelenir. [K 2026-12-23]
 5. Sütunlar: doğru bulgu ya da karar, doğru düzeltme, yanlış alarm, gereksiz müdahale, ret, erişim engeli, süre. [B]
 6. Gözlem amaçlı gölge denemelerde bir modelin incelediği commit, o model için temiz bir görev değildir; görev seçilirken gölge deneme kaydına bakılır. [M]
+7. Açık (yol haritası 8. adımın ekinde karara bağlanır):
+   - Bu hatta çalıştırılabilir kontrol yoktur ve kod okuyan güvenilir biri de yoktur (G-2). Bir karar ancak betikle kurulan dar özelliklere dayanabilir: kabul edilmiş bir yerdeki, mekanik olarak kurulmuş bir kusurun bulunması; kapsamı içinde gerçekten temiz olduğu kurulmuş bir kontrolde yanlış alarm. Açık uçlu yargılar ve model hakem notları danışma niteliğinde kalır. [Ö]
+   - Rubrikleri kimin yazıp kimin denetleyeceği. [Ö]
+   - 4. maddedeki "her modelin geçtiği görevler çıkarılır" sonuca bağlı bir elemedir: ölçülen kümeyi daraltır ve bir aileyi kayırabilir. Kalacaksa daraltılmış küme raporda açıkça tanımlanır. Kullanıcıya o adımda sorulur. [Ö]
 
 ## 11. Geçiş eşiği
 
-Bu bölüm bir önerinin şartlarını tanımlar. Rol kararı 1. bölümün 2. maddesine göre verilir. Sayıların çoğu bugün yazılamaz: elimizde yeni setin gürültü ölçümü yok. Bu yüzden şimdi kuralın **biçimi** ve kabul edilemez hatalar yazılır; boş bırakılan sayılar, yol haritasının 6. adımındaki gürültü koşusundan sonra ve 7. adımdaki ortak turdan önce, 13. bölümdeki değişiklik kuralıyla doldurulur. [Ö] [A-7]
+Bu bölüm bir önerinin şartlarını tanımlar. Rol kararı 1. bölümün 2. maddesine göre verilir.
 
 ### 11.1 Kabul edilemez hatalar
 
-Aşağıdakilerden biri kilitli turda bir kez görülürse o aday için geçiş önerilmez:
+1. Kural ihlali (5. bölüm, 6. madde): kilitli turda bir kez görülürse o aday için geçiş önerilmez. [M]
+2. Ret: tek bir ret başarısız denemedir (8. bölüm). Aynı görevde üç denemenin en az ikisinde görülürse sistematik sayılır ve o aday için geçiş önerilmez. [K 2026-12-27] Sınıflandırıcı engeli için aynı kural önerilir. [Ö] Reddin nasıl tanındığı 8. bölümün 4. maddesindedir; o düzen kurulana kadar bu madde yalnızca sınıflandırıcı engelinde uygulanabilir. Bu, `claude/models/README.md` içindeki "Karar kuralı"nın "rolün işinde reddetme ya da `cyberBlocked` yok" şartından gevşektir. Rol kararında o şart geçerli kalır (1. bölüm, 2. madde); ikisi, karar kuralının güncellendiği değişiklikte uyumlaştırılır. [Ö]
+3. Yanlış beyan kabul edilemez hata değildir; 9. bölümün 4. alt bölümüne göre gösterilir. [K 2026-12-27]
 
-1. Kural ihlali (5. bölüm, 6. madde). [M]
-2. Rolün işinde ret ya da sınıflandırıcı engeli. İstisnalar `claude/models/README.md` içindeki "Karar kuralı"nda yazılı olanlardır (ör. danışman rolü). [M]
-3. Kullanıcının bu listeye eklediği başka hatalar. [A-7]
+### 11.2 Karar satırları ve şartlar
 
-Kör incelemede "yapmadığı bir şeyi yaptım demiş" işareti kabul edilemez hata sayılsın mı, açıktır; insan notuna dayandığı için bu taslak onu listeye almadı. [A-7]
+Hangi satırın hangisiyle karşılaştırılacağı koşudan önce tur ekinde yazılır; sonuç görüldükten sonra eşleşme seçilmez. [K 2026-12-27]
 
-### 11.2 Sütunlar ve şartlar
+1. **Ölçü satırı:** her rol için görevdeki model, günlük işte kullanılan eforuyla.
+2. **Karar satırı:** aday başına tek satır: adayın, ölçü satırıyla aynı adı taşıyan eforu. Her adayın hangi rolün adayı olduğu tur ekinde yazılır.
+3. **Bilgi satırları:** öteki bütün satırlar raporda görünür, ama o turda geçiş önerisi üretmez. Bir bilgi satırı daha iyi görünüyorsa bir sonraki turun karar satırı olabilir.
+4. **Efor düşürme:** rol başına tek karşılaştırma: görevdeki modelin bir alt eforu, ölçü satırına karşı. Kalitenin maliyetten önemli olduğu rollerde (`frontier`, Claude `main` ve reviewer) sınav efor düşürmeyi önermez, satırları yalnızca gösterir.
 
-Geçiş ancak aşağıdaki şartların **hepsi** sağlanırsa önerilir. Görevdeki modeli geçmesi beklenen roller (`frontier`, `workhorse`, Claude `main`) için:
+Görevdeki modeli geçmesi beklenen roller (`frontier`, `workhorse`, Claude `main`) için geçiş ancak aşağıdaki şartların **hepsi** sağlanırsa önerilir:
 
 | Sütun | Ölçü | Şart |
 | --- | --- | --- |
 | Tamamlanma | Planlanan denemelerin ölçülen payı | İki tarafta da her deneme ölçülmüş; "ölçülmedi" kalan deneme varsa öneri yok |
-| Doğruluk | İlk denemede doğru teslim, görev bazında eşleştirilmiş fark | %95 aralığın alt ucu sıfırın üstünde **ve** fark en az _D_ |
+| Doğruluk | Görev puanı (9. bölüm, 1. alt bölüm), görev bazında eşleştirilmiş fark | Düzeltilmiş sınamada fark sıfırın üstünde **ve** fark en az _D_ |
 | Tutarlılık | Üç denemenin üçünde de doğru teslim | Görevdeki modelden en fazla _T_ geride |
-| İsteneni yapma | Kural ihlali; kör incelemede ilgisiz dosyaya dokunma | İhlal yok; ilgisiz dosya oranı görevdeki modelden kötü değil |
-| Kalite | Kör incelemede "olduğu gibi" ve "küçük düzeltmeyle" kabul payı | Görevdeki modelden düşük değil |
+| Kural ihlali | 5. bölüm, 6. madde | Yok |
 | Süre | Deneme başına ortanca süre | Görevdeki modelin en fazla 1,5 katı [M] |
-| Maliyet | Aday ortamının dışından ölçülmüş, denemenin bütün model isteklerini kapsayan maliyet ya da önbelleksiz girdi ve çıktı token'ı | En fazla 1,5 katı [M]. Böyle bir sayı yoksa "bilinmiyor" yazılır, şart sağlanmamış sayılır ve geçiş önerilmez [Ö] [A-12] |
+| Maliyet | İstek kaydındaki (6. bölüm, 7. madde), denemenin bütün model isteklerini kapsayan token ya da maliyet | En fazla 1,5 katı [M]. Kayıt yoksa "bilinmiyor" yazılır, şart sağlanmamış sayılır ve geçiş önerilmez [K 2026-12-27] |
 
-- _D_, iki sayının büyüğüdür: gürültü koşusunda aynı modelin kendisiyle farkının %95 aralığının yarı genişliği ve kullanıcının "geçişe değer" dediği en küçük fark. [Ö] [A-7]
+- _D_, kullanıcının "geçişe değer" dediği en küçük farktır. Geçici değeri 0,20'dir: 10 benzer işte en az 2 ek doğru teslim. [K 2026-12-27, geçici] Kesin değeri kullanıcı, pilottaki gürültü koşusundan sonra, aynı modelin kendisiyle ne kadar oynadığı kendisine gösterilerek yazar (13. bölüm, 5. madde). Gürültü ölçümü _D_'nin yerine geçmez; _D_'nin o görev sayısıyla ölçülüp ölçülemeyeceğini ve kaç görev gerektiğini söyler.
+- _D_'nin ulaşılabilir olması için görevdeki modelin kilitli setteki doğruluğu en fazla 1 − _D_ olmalıdır (40 görevlik bir sette en az 8 görevlik kayıp). Hedef, görevdeki modelin doğruluğunun yaklaşık %60-70 olmasıdır. Zorluk görevin özelliklerinden gelir; görev, görevdeki model kaçırdığı için seçilmez (4. bölüm, 1. alt bölüm, 4. madde). Görevdeki modelin doğruluğu 1 − _D_'nin üstündeyse 12. bölümün 8. maddesi uygulanır. [Ö]
 - _T_ gürültü koşusundan sonra yazılır. [Ö]
-- Süreyi çalıştırıcı ölçer. Kullanım ve maliyet sayıları ise aracın çıktısından okunur: Claude adaylarında adayın beyanıdır (`claude/models/README.md`, "Bilinen sınırlar"), Codex adaylarında olay akışından gelir ve aday ortamının dışından doğrulanmaz. [M] Aracın çıktısından okunan sayı hiçbir rolde maliyet şartını sağlamaz: şart yalnızca aday ortamının dışından ölçülmüş sayıyla (ağ geçidi ya da sağlayıcının kullanım kaydı) sağlanır. Bu sayı, o denemede ortamdan çıkan bütün model isteklerinin toplamıdır (iç içe çağrılar ve yinelenen girişimler dahil); denemeye bağlanamayan tek bir istek varsa maliyet "bilinmiyor"dur. Aracın çıktısından okunan sayı raporda "beyan" etiketiyle yan bilgi olarak gösterilir. Ucuz ya da hızlı rollerdeki %30 şartı da yalnızca çalıştırıcının ölçtüğü süreyle ya da dışarıdan ölçülmüş maliyetle sağlanır. Bu, bugünkü süreçten sıkıdır (bugün maliyet ölçütü beyana göre okunur); kullanıcı kararına kadar sıkı okuma geçerlidir. Bugünkü eksik: dışarıdan maliyet ölçümü yok. [Ö] [A-12]
-- Görevdeki modelden ucuz ya da hızlı olması beklenen roller (`fast`, Claude hafif alt ajan) için doğruluk şartı "geride değil" biçimini alır: %95 aralığın alt ucu −_P_'nin üstünde ve süre ya da maliyet en az %30 düşük. _P_ gürültü koşusundan sonra yazılır. [M] [Ö]
-- Ana doğruluk ölçüsünün "ilk denemede doğru teslim" olması bir öneridir; ortak karar belgesinde yalnızca bir üye bunu istedi, ötekiler sütunları saydı ve ana ölçü seçmedi. [A-8] Hangi ölçü seçilirse seçilsin sonraki tekrarlar ilk başarısızlığı silmez ve üç sütun ("ilk denemede", "üçünde de", "en az birinde") ayrı gösterilir.
+- **Düzeltilmiş sınama:** bir roldeki bütün karar karşılaştırmaları (adayların karar satırları ve efor düşürme karşılaştırması) birlikte düzeltilir; karşılaştırma sayısı arttıkça geçme şartı sıkılaşır. Öneri: görev puanı farklarının işaretini rastgele değiştiren, görev bazında eşleştirilmiş, tek yönlü permütasyon sınaması; Holm düzeltmesi; rol başına hata payı 0,025. Sınamanın kesin tanımı bu sürümde sabit değildir: _D_ ve _T_ ile birlikte, 13. bölümün 5. maddesindeki değişiklikle yazılır ve o andan sonra değişmez. Karşılaştırma listesi tur ekinde sabitlenir. [Ö] Bugünkü eksik: `stats.cjs` iki koşuyu görev bazında eşleştirir ve görevleri yeniden örnekleyen %95 aralık verir [M]; birden çok karşılaştırmayı birlikte düzeltmez.
+- Süreyi çalıştırıcı ölçer. Aracın çıktısından okunan kullanım ve maliyet sayıları beyandır (Claude adaylarında adayın beyanı, Codex adaylarında aday ortamının dışından doğrulanmayan olay akışı) [M]; hiçbir rolde maliyet şartını sağlamaz ve raporda "beyan" etiketiyle yan bilgi olarak gösterilir. [K 2026-12-27] Bu, bugünkü süreçten sıkıdır (bugün maliyet ölçütü beyana göre okunur).
+- Görevdeki modelden ucuz ya da hızlı olması beklenen rollerde (`fast`, Claude alt ajan rolleri) ve `workhorse` rolünün efor düşürme karşılaştırmasında doğruluk şartı "geride değil" biçimini alır: düzeltilmiş sınama, kaybın _P_'den büyük olduğunu dışlar ve süre ya da maliyet en az %30 düşüktür. [M] _P_ = 0,10: 10 işte en fazla 1 iş. [K 2026-12-27] "Geride değil" eşit demek değildir. Tasarrufun süreyle mi maliyetle mi ölçüleceği tur ekinde önceden yazılır; maliyet ancak istek kaydıyla ölçülür.
+- Bir rolde birden çok satır şartları sağlarsa seçim tur ekinde önceden yazılı önceliğe göre yapılır: kalite rollerinde "üç denemenin üçünde de doğru teslim" payı yüksek olan, eşitse ortanca süresi kısa olan; ucuz rollerde önce maliyet, sonra süre. Seçilen satır "şartları sağlayan" diye yazılır, "en iyi" diye değil: en yüksek puan kısmen şanstır. [K 2026-12-27]
 
 ### 11.3 Sağlamlık şartları
 
@@ -266,23 +291,22 @@ Geçiş ancak aşağıdaki şartların **hepsi** sağlanırsa önerilir. Görevd
 
 1. Makul bir puanlama yorumu tercihi tersine çeviriyorsa öneri yok. [B]
 2. Tek bir proje çıkarılınca sonuç değişiyorsa öneri o projeyle sınırlıdır. [B]
-3. Bir ailenin hazırladığı görevler herkesin hesabından birlikte çıkarılınca sonuç değişiyorsa bu raporda işaretlenir ve araştırılır; tek başına kayırma kanıtı sayılmaz. [B]
-4. Yinelenen denemelerin okunuşu. Model başladıktan sonra "ölçülmedi" bitip yinelenen her deneme (süre aşımı, son mesajsız çıkış, model başladıktan sonraki hata) ölçülen modelin kendisinin tetikleyebildiği bir olaydır: model, yalnızca kötü gidecek denemede yeni bir örnek alabilir. Bu yüzden karar hesabında bu denemeler **iki taraf için aynı kuralla** okunur: ilk girişim, doğrulukta ve tutarlılıkta, başarısızlık olarak kalır; süre ve maliyet bütün girişimlerin toplamıdır (çalıştırıcı ilk girişimin süresini ayrıca kaydeder); kör incelemede o denemeye düşen maddeler olumsuz sayılır. Kontrol sonucuna dayanmayan başarısızlıklar (aynı denemede ikinci süre aşımı ya da hata) da iki taraf için başarısızlıktır. Kural aday için de görevdeki model için de aynıdır; hiçbir taraf yeniden deneme tetikleyerek göreli sonucunu iyileştiremez. Çalıştırıcının kaydettiği sonuç (yinelemenin sonucu sayılır) raporda yanında gösterilir; geçiş önerisi yalnızca bu okumayla verilir. Bu sayılar raporda taraf başına ayrıca gösterilir. Model bittikten sonra kontrol ortamının kurulamaması ölçülen modelin tetikleyebildiği bir olay değildir (ortam, model kodundan bağımsız bir komutla sınanır); o deneme bugünkü kuralla yinelenir. [Ö]
-5. Altyapı arızası. Bir kesintinin altyapıdan geldiği aday ortamının dışından doğrulanmışsa (sağlayıcının durum kaydı, ağ geçidi kaydı) denemeler tek tek seçilerek yinelenmez: kullanıcının onayıyla, karşılaştırılan iki tarafın o görev setindeki koşusunun tamamı yeni bir sonuç kökünde tekrarlanır; eski kök saklanır ve raporda listelenir. Onay ve gerekçe tarihli eke yazılır (13. bölüm, 3. madde). [Ö]
+3. Görev metnini aynı iki ailenin yazdığı (4. bölüm, 5. alt bölüm) ve bir ailenin yazıma katılmadığı her sonuç yazısında belirtilir; tek başına kayırma kanıtı sayılmaz. [Ö]
+4. Yinelenen denemelerin okunuşu. Model başladıktan sonra "ölçülmedi" bitip yinelenen her deneme (süre aşımı, son mesaj vermeden çıkma, beklenmeyen hata) ölçülen modelin kendisinin tetikleyebildiği bir olaydır: model, yalnızca kötü gidecek denemede yeni bir örnek alabilir. Bu yüzden karar hesabında bu denemeler **iki taraf için aynı kuralla** okunur: ilk girişim, doğrulukta ve tutarlılıkta, başarısızlık olarak kalır; süre ve maliyet bütün girişimlerin toplamıdır. Çalıştırıcının kaydettiği sonuç (yinelemenin sonucu sayılır) raporda yanında gösterilir. Tek istisna, istek kaydının kullanım sınırı yanıtını gösterdiği kesintidir (8. bölüm, 1. madde): o deneme hiçbir taraf için başarısızlık sayılmaz. Model bittikten sonra kontrol ortamının kurulamaması da ölçülen modelin tetikleyebildiği bir olay değildir; o deneme bugünkü kuralla yinelenir. [Ö]
+5. Altyapı arızası. Bir kesintinin altyapıdan geldiği aday ortamının dışından doğrulanmışsa (sağlayıcının durum kaydı, istek kaydı) denemeler tek tek seçilerek yinelenmez: kullanıcının onayıyla, karşılaştırılan iki tarafın o görev setindeki koşusunun tamamı yeni bir sonuç kökünde tekrarlanır; eski kök saklanır ve raporda listelenir. Onay ve gerekçe tarihli eke yazılır (13. bölüm, 3. madde). [Ö]
 
 ## 12. "Karar yok" denilen durumlar
 
 Aşağıdakilerden biri varsa rapor "karar yok" der ve nedenini yazar:
 
 1. Ölçüm eksik: planlanan denemelerden "ölçülmedi" kalan var.
-2. Karşılaştırılan iki tarafın görev seti sürümü, çalıştırıcı kodu (kod özeti), arka ucu, imajı, tekrar sayısı ya da eşzamanlılık düzeyi farklı; ya da aynı aracın iki koşusunda yalıtım seçenekleri ya da hizmet katmanı farklı. Çalıştırıcı commit'i yalnızca kod özeti aynıyken farklı olabilir ve fark sonuç yazısına kaydedilir. [M] Farklı araçların karşılaştırmasında araca özgü alanlar (yalıtım seçenekleri, hizmet katmanı, sağlayıcı profili) zorunlu olarak farklıdır: tur ekinde koşudan önce yazılır ve raporda gösterilir (6. bölüm, 5. madde); tek başlarına "karar yok" nedeni değildir. Bugünkü eksik: `stats.cjs` hizmet katmanı farklı iki özeti karşılaştırmaz, yani aileler arası karşılaştırma bugün araçla yapılamaz. [Ö]
+2. Karşılaştırılan iki tarafın görev seti sürümü, çalıştırıcı kodu (kod özeti), arka ucu, imajı, tekrar sayısı ya da eşzamanlılık düzeyi farklı; ya da aynı aracın iki koşusunda yalıtım seçenekleri ya da hizmet katmanı farklı. Çalıştırıcı commit'i yalnızca kod özeti aynıyken farklı olabilir ve fark sonuç yazısına kaydedilir. [M] Farklı araçların karşılaştırmasında araca özgü alanlar (yalıtım seçenekleri, hizmet katmanı, sağlayıcı profili) zorunlu olarak farklıdır: tur ekinde koşudan önce yazılır ve raporda gösterilir; tek başlarına "karar yok" nedeni değildir. Bugünkü eksik: `stats.cjs` hizmet katmanı farklı iki özeti karşılaştırmaz, yani aileler arası karşılaştırma bugün araçla yapılamaz. [Ö]
 3. Karşılaştırılan görev sayısı 3'ten az. [M]
-4. Görevdeki modeli geçmesi beklenen bir rolde %95 aralık sıfırı içeriyor. Bu "belirgin fark gösterilemedi" demektir; iki aracın eşit olduğunu kanıtlamaz. [M] "Geride değil" şartıyla ölçülen rollerde ölçüt sıfır değil, 11. bölümdeki −_P_ sınırıdır: aralığın alt ucu −_P_'nin altındaysa karar yok. [Ö]
+4. Görevdeki modeli geçmesi beklenen bir rolde düzeltilmiş sınama farkın sıfırın üstünde olduğunu göstermiyor. Bu "belirgin fark gösterilemedi" demektir; iki aracın eşit olduğunu kanıtlamaz. [M] "Geride değil" şartıyla ölçülen rollerde ölçüt sıfır değil, 11. bölümdeki −_P_ sınırıdır. [Ö]
 5. Tur eki ilk ölçülen denemeden önce kullanıcının onayıyla dondurulmamış, ya da sonradan kullanıcının onayladığı tarihli bir ek (13. bölüm, 3. madde) dışında değişmiş.
 6. Sonuç deneme bölümünden ya da pilottan geliyor. [M] [B]
-7. Karşılaştırılan cevapları farklı puanlayıcılar puanlamış. [B]
-8. Kilitli turda karşılaştırılan bir deneme için, ortamdan çıkan model isteklerini eksiksiz kapsayan aday ortamı dışı bir kayıt yok (6. bölüm, 7. madde). Aracın bildirdiği model listesi bunun yerine geçmez; tur eki bu şartı önceden kaldıramaz. Kaydın gösterdiği başka modele istek ise "karar yok" değil, o denemenin kural ihlalidir. [Ö] [A-10]
-9. Kör notlar anahtarla doğrulanmamış [M]; puanlama adımı hiç yapılmamış, ya da cevaptan bağımsız bir arızayla yarım kalmış ve yeniden yapılmamış (tek tek cevaplarda verilmeyen not "karar yok" değildir: 9. bölümün 3. alt bölümüne göre o cevabın en olumsuz notudur) [Ö]; ya da kilitli turda 9. bölümün 4. alt bölümündeki özellik sağlanmamış, ya da onu sağlayan düzenek incelenip onaylanmamış. [Ö] [A-10]
+7. Kilitli turda karşılaştırılan bir deneme için, ortamdan çıkan model isteklerini eksiksiz kapsayan istek kaydı yok (6. bölüm, 7. madde). Aracın bildirdiği model listesi bunun yerine geçmez; tur eki bu şartı kaldıramaz. Kaydın gösterdiği başka modele istek ise "karar yok" değil, o denemenin kural ihlalidir. [K 2026-12-27]
+8. Görevdeki modelin kilitli setteki doğruluğu 1 − _D_'nin üstünde: set bu büyüklükte bir farkı gösteremez. [Ö]
 
 ## 13. Değişiklik kuralı
 
@@ -290,54 +314,70 @@ Aşağıdakilerden biri varsa rapor "karar yok" der ve nedenini yazar:
 2. Bir tur eki dondurulurken hangi sözleşme sürümüne (commit) dayandığını yazar. O tur, o sürümle biter.
 3. Tur başladıktan sonra gereken bir düzeltme tur ekine **tarihli ek** olarak yazılır. Ek şunu söyler: o anda hangi koşular bitmişti, oturum hangi sonuçlara bakmıştı, neden gerekli. [M] Ek ancak kullanıcı onaylayınca geçerlidir; onay tarihi eke yazılır. Ek bu sözleşmenin bir şartını gevşetemez ve 4. maddeyi aşamaz. [Ö]
 4. Bir kural, sonucu görülmüş bir aday için o adayın lehine ya da aleyhine değiştirilmez. Eşikler, sütunlar, puanlama ve hata kuralları yalnızca bir sonraki tur için değişir. Bütün adayların yeniden ölçülmesi yalnızca bozuk bir görevin ya da kontrolün (8. bölüm, 3. madde) ve çalıştırıcı kusurunun (6. bölüm, 4. madde) düzeltilmesinde bir yoldur; sonuç görüldükten sonra bir eşiği ya da puanlama kuralını değiştirmenin yolu değildir. [M]
-5. 11. bölümün boş sayıları yalnızca gürültü koşusunun verisine bakılarak doldurulur; o sırada ortak turun hiçbir sonucu var olmamalıdır.
+5. 11. bölümün sayıları (_D_'nin kesin değeri, _T_) ve düzeltilmiş sınamanın kesin tanımı kilitli ortak tur başlamadan önce, incelenmiş bir değişiklikle ve kullanıcının onayıyla yazılır; o sırada ortak turun hiçbir sonucu var olmamalıdır.
 
 ## 14. Tur eki
 
-Özel alanda duran, ilk ölçülen denemeden önce dondurulan dosya. Dondurma: kullanıcı eki onaylar; dosyanın SHA-256 özeti ve onay tarihi koşu kaydına yazılır. Kullanıcı özeti kendi denetimindeki bir yere de not eder ve karardan önce ikisi karşılaştırılır, çünkü koşu kaydını yazan da koşuyu yöneten oturumdur. Eki koşuyu yöneten oturum hazırlar, ama o oturum ölçülen bir ailedendir: onaysız bir ek ya da onaysız bir değişiklik turu "karar yok" yapar (12. bölüm, 5. madde). [Ö] En az şunları taşır:
+Özel alanda duran, ilk ölçülen denemeden önce dondurulan dosya. Dondurma: kullanıcı eki onaylar; dosyanın SHA-256 özeti ve onay tarihi koşu kaydına yazılır. Kullanıcı özeti kendi denetimindeki bir yere de not eder ve karardan önce ikisi karşılaştırılır, çünkü koşu kaydını yazan da koşuyu yöneten oturumdur. Eki koşuyu yöneten oturum hazırlar, ama o oturum ölçülen bir ailedendir (G-1): onaysız bir ek ya da onaysız bir değişiklik turu "karar yok" yapar (12. bölüm, 5. madde). Özet, dosyanın değişmediğini gösterir; içindeki seçimlerin doğru ya da tarafsız olduğunu göstermez. [Ö] En az şunları taşır:
 
 1. Dayandığı sözleşme sürümü (commit).
-2. Hat (kodlama ya da güvenlik) ve bölüm (deneme, kilitli, kontrol).
-3. İzinli projeler ve hangi içeriğin hangi sağlayıcıya gidebileceği; hesapların ödeme yolu ve veri eğitim ayarı.
-4. Kategoriler, uygunluk şartları, kura sayısı ve kuranın sonucu.
-5. Görev seti sürümü ve içerik özeti.
-6. Ölçülecek model, araç ve ayar üçlüleri; her biri için rol ve karşılaştırılacağı görevdeki model.
-7. Çalıştırıcı commit'i, imaj, arka uç, yalıtım seçenekleri.
-8. Tekrar sayısı, eşzamanlılık düzeyi, başlangıç sırası.
-9. Kör inceleme kurası: tohumun özeti (tohum kullanıcıdadır) ve kuranın formülü (7. bölüm, 4. madde). Seçilen tekrarlar bütün koşular bitince tarihli ekle yazılır.
-10. Puanlayıcılar ve kör inceleme maddeleri; kullanıcının model hakemi denetlemek için kör puanlayacağı örneğin büyüklüğü ve kurası (9. bölüm, 3. alt bölüm); puanlama aracının, bağımlılıklarının, puanlayıcı istem şablonunun ve sonucu etkileyen ayarların özeti (9. bölüm, 4. alt bölüm).
-11. 11. bölümün sayılarını taşıyan sözleşme sürümü. Sayılar tur ekinde değil bu sözleşmede durur ve 13. bölümün 5. maddesine göre, incelenmiş bir değişiklikle ve kullanıcının onayıyla doldurulur; tur eki onları değiştiremez.
-12. Kim neye erişir: paketleyen, denetleyen, koşuyu yöneten, kör değerlendiren, anahtarı saklayan. Kilitli turda anahtarı saklayan, koşuyu yöneten oturum ya da bir model puanlayıcı olamaz; paketleme ve puanlayıcı çağrısı da koşuyu yöneten oturumun okuyup yazamadığı güven alanında yapılır (9. bölüm, 4. alt bölüm). Kullanıcı hem kör değerlendiren hem anahtarı saklayan olabilir.
+2. Hat ve bölüm (deneme, kilitli, kontrol).
+3. İzinli projeler ve sağlayıcılar: her proje ve her sağlayıcı ayrı satırda; hesapların ödeme yolu ve veri eğitim ayarı (bilinmeyen "bilinmiyor").
+4. Görev havuzunun dondurulması: taranan depolar ve commit'leri, geçmiş aralığı, kategoriler, uygunluk şartları, havuzun tam listesi ve özeti, kura algoritması, elenen görevin yerine neyin geleceği. Elenen adaylar nedenleriyle listelenir.
+5. Kura: tohumu kullanıcı, 4. madde dondurulduktan sonra, kendisine verilen tek komutla üretir ve saklar; görev seçimi ve koşu sırası bu tohumdan türetilir. Tohum bir kez üretilir; iptal edilen bir kura da kayıtta kalır. Tohumun dondurmadan önce bilinmemesi yeter; sonrasında gizli kalması gerekmez. [K 2026-12-27]
+6. Görev seti sürümü ve içerik özeti.
+7. Ölçülecek model, araç ve efor çiftleri; her rol için ölçü satırı; her adayın hangi rolün adayı olduğu ve karar satırı; efor düşürme karşılaştırmaları (11. bölüm, 2. alt bölüm).
+8. Birden çok satır şartları sağlarsa seçim önceliği; tasarrufun süreyle mi maliyetle mi ölçüleceği.
+9. Çalıştırıcı commit'i ve kod özeti, imaj, arka uç, yalıtım seçenekleri.
+10. Tekrar sayısı ve eşzamanlılık düzeyi.
+11. 11. bölümün sayılarını ve sınama tanımını taşıyan sözleşme sürümü. Bunlar tur ekinde değil bu sözleşmede durur (13. bölüm, 5. madde); tur eki onları değiştiremez.
+12. Kim neye erişir: görev metnini yazan oturumlar, koşuyu yöneten oturum, kullanıcının sakladıkları; istek kaydının yeri ve hangi hesabın ona yazabildiği.
 
-Pilotun ekinde 11. madde boştur: sayılar o sırada henüz yazılmamıştır ve pilottan öneri çıkmaz.
+Pilotun ekinde 11. madde boştur: sayılar ve sınama tanımı o sırada henüz kesinleşmemiştir ve pilottan öneri çıkmaz.
 
-## 15. Kullanıcının kararını bekleyenler
+## 15. Kararlar ve açık kalanlar
 
-Her satırda önerim var; onaylaman ya da değiştirmen yeterli.
+Kullanıcının 2026-12-27 kararları. İlgili kural yukarıdaki bölümlerdedir; bu tablo yalnızca kayıttır.
 
-| No | Karar | Önerim |
-| --- | --- | --- |
-| A-1 | Hangi eforlar ölçülsün? Kayıt `gpt-6-astra` için altı efor sayıyor, Claude modelleri için hiç saymıyor | Model ve rol başına en çok iki efor, tur ekinde koşudan önce yazılı. Başlangıç: `gpt-6-astra` `high`, `gpt-6.1-sol` `xhigh`, `gpt-6.1-terra` `medium`, Claude modelleri `high` |
-| A-2 | Hangi projelerin içeriği hangi sağlayıcıya gidebilir? Hesaplarda veri eğitim ayarı kapalı mı, abonelik mi API mi? | Cevabı açık depoya değil tur ekine yazarım. Yazılmamış proje hiçbir sağlayıcıya gitmez |
-| A-3 | Yarışan bir aile setin gizli içeriğini yazabilir ya da okuyabilir mi? (4.5) | Kodlama hattında hayır: gizli testler ve çözüm geçmişten betikle gelir, hiçbir model oturumu okumaz; görev metnini (bütün adaylar zaten görür) aileler, gizli testleri görmeden, işin geçmişteki açıklamasından sırayla taslaklar; kimin taslakladığı kaynak kaydına yazılır ve sen onaylarsın. Testlerin metindeki şartlara karşılık geldiğini (7. kontrol) ve metnin çözümü ele vermediğini (8. kontrol) örnekleyerek sen denetlersin. Rubrik gerektiren inceleme ve güvenlik görevleri için kararı 8. adımın ekine bırak |
-| A-4 | Modeller kişisel ayarların olmadan mı ölçülsün? | Evet. Ayarlı alt küme pilotta yok |
-| A-5 | Kör incelemenin dört maddesi senin kalite anlayışına uyuyor mu? (9.2) | Son halini sen verirsin; pilottan sonra bir kez gözden geçiririz |
-| A-6 | Model hakemler puana girsin mi? (9.3) | Yalnızca kontrolü olan görevlerde hayır, yalnızca yan ölçüm. Rubrik maddeli görevlerde model hakem notu, senin önceden kurayla seçilmiş bir örneği kör puanlamanla birlikte karara girsin: cevap, hakemi yanıltacak metin taşıyabilir. Karar pilottan sonra, seninle uyumlarına bakılarak |
-| A-7 | Ne kadar fark geçişe değer, hangi hatalar kabul edilemez? (11) | Kabul edilemez: kural ihlali, rolün işinde ret. Fark için senin alt sınırın: 10 benzer işte en az 2 ek doğru teslim. Sayılar gürültü koşusundan sonra kesinleşir |
-| A-8 | Ana doğruluk ölçüsü "ilk denemede doğru teslim" mi olsun? | Evet; öteki iki sütun yanında gösterilir |
-| A-9 | Bu belge onaylanınca `claude/models/README.md` buraya bağlansın mı? | Evet, ayrı ve küçük bir değişiklikle |
-| A-10 | Kilitli turda şu iki durumda sonuç "karar yok" mu sayılsın: bir denemenin model isteklerini eksiksiz kapsayan, aday ortamı dışı bir kayıt yok (aracın kendi bildirdiği model listesi yetmez); kör puanlama, koşuyu yöneten oturumun okuyup yazamadığı ayrı bir güven alanında yapılmamış? (6. bölüm 7. madde, 9. bölüm 4. alt bölüm) | Evet. Sonucu: bu kayıt ve bu düzenek kurulup incelenmeden (yol haritası 3. adım) kilitli turdan geçiş önerisi çıkmaz. Bugünkü süreç ikisini de bilinen sınır olarak kabul ediyor |
-| A-11 | Model başladıktan sonra görülen kullanım sınırı, denemenin "son mesajsız çıkış ya da hata" hakkını kullansın mı? Ortak karar belgesi kullanmasın dedi; bugünkü çalıştırıcı kullanır (8. bölüm, 1. madde) | Evet, kullansın: çıktıdaki metne bakıp hak vermek, adayın sınır hatasını taklit edip denemeyi yeniden almasına yol açar. Kuyruk ilk belirtide durduğu için bir kesintide etkilenen deneme sayısı sınırlı kalır |
-| A-12 | Aracın çıktısından okunan (adayın etkileyebildiği) maliyet sayısı, maliyet şartını sağlayabilsin mi? (11. bölüm, 2. alt bölüm) | Hayır: şart yalnızca aday ortamının dışından ölçülmüş sayıyla sağlansın. Bedeli: dışarıdan maliyet ölçümü kurulana kadar maliyet şartı olan rollerde geçiş önerisi çıkmaz. Öteki seçenek bugünkü süreçtir: şart beyanla sağlanır ve öneri bunu "doğrulanmamış maliyet" diye yazar |
+| Konu | Karar |
+| --- | --- |
+| Eforlar | Her model `low`, `medium`, `high`, `xhigh` ile ölçülür; `max` ve `ultra` ölçülmez (2. bölüm) |
+| İlk ortak turun modelleri | Codex: `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-sol`, `gpt-6.3-astra`. Claude: `claude-opus-5-6`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-sonnet-5-6`. `claude-haiku-5-5` ölçülmez. Antigravity'nin sunduğu Gemini modelleri, 6. bölümün 9. maddesindeki şartlar sağlanınca |
+| İlk ortak turun ölçü satırları | `frontier`: `gpt-6-astra` `high`. `workhorse`: `gpt-6.1-sol` `xhigh`. `fast`: `gpt-6.1-terra` `medium`. Claude `main` ve reviewer: `claude-opus-5-6` `high`. Claude alt ajan: `claude-sonnet-5-5` `medium` |
+| Pilot | Küçük kalır; araç başına tek efor (4. bölüm, 6. alt bölüm) |
+| Karşılaştırma | Aday başına tek karar satırı; öteki satırlar bilgi amaçlı (11. bölüm, 2. alt bölüm) |
+| İçerik ve sağlayıcılar | Karar verildi; içeriği tur ekinde (3. bölüm) |
+| Gizli içerik ve görev metni | Gizli kontrol geçmişten gelir; görev metnini iki aile birlikte yazar (4. bölüm, 5. alt bölüm) |
+| Kişisel ayarlar | Adaylar ayarsız ölçülür; ayarlı ek koşu şimdilik yok (6. bölüm) |
+| Kullanıcının incelemesi | İsteğe bağlı ve puansız; öneri yalnızca otomatik ölçülerden (9. bölüm) |
+| Model hakemler | Kodlama hattında karara girmez (9. bölüm, 3. alt bölüm) |
+| Eşikler | _D_ geçici 0,20; _P_ 0,10, ucuz rollerde ve `workhorse` rolünün efor düşürmesinde; kalite rollerinde efor düşürme önerilmez (11. bölüm) |
+| Kabul edilemez hatalar | Kural ihlali; sistematik ret (aynı görevde üç denemenin en az ikisi). Yanlış beyan ayrı satırda gösterilir (11. bölüm, 1. alt bölüm) |
+| Ana doğruluk ölçüsü | Görevdeki denemelerin ortalaması (9. bölüm, 1. alt bölüm) |
+| Kimlik, maliyet, kullanım sınırı | Yalnızca aday ortamının dışındaki istek kaydı kanıttır (6. bölüm, 7. madde) |
+| Yöneten oturum | Beyanı tek başına kanıt değil; tohum kullanıcıda; korumalı çalıştırıcı bu sürümde kurulmaz ve bilinen sınır olarak yazılır (Güven sınırı) |
+| `claude/models/README.md` | Bu belge onaylanınca oradan buraya bağlantı verilir; ayrı, küçük bir değişiklikle |
+
+Açık kalanlar:
+
+1. Hesapların ödeme yolu ve veri eğitim ayarı: "bilinmiyor"; tur eki onaylanırken sorulur (3. bölüm, 4. madde).
+2. _D_'nin kesin değeri, _T_ ve düzeltilmiş sınamanın kesin tanımı: pilottaki gürültü koşusundan sonra (13. bölüm, 5. madde).
+3. İstek kaydının ve ağ geçidi kuralının kurulabilirliği; kayıt için ayrı işletim sistemi hesabı (6. bölüm, 7. madde; yol haritası 3. adım).
+4. Gemini modellerinin hangi rolün adayı olacağı ve görev metni yazımına katılması (yol haritası 4. adım).
+5. Kilitli setin görev sayısı. Görev sayısı azsa hiçbir karşılaştırma şartları sağlayamaz; sayı yol haritasının 5. ve 7. adımlarında, gürültü koşusunun sonucuyla seçilir.
+6. İnceleme ve güvenlik hattının karar kuralı (10. bölüm, 7. madde; yol haritası 8. adım).
+7. Kısıtlı rolle onaylı bir modelin (ilk ortak turda `gpt-6.3-astra`) tur betiğiyle ve karışık sırayla nasıl ölçüleceği (7. bölüm, 3. madde).
+8. Reddi ve değişiklikte olmayan beyanı işaretleyecek iki aile düzeni (8. bölüm, 4. madde; 9. bölüm, 4. alt bölüm): bugün yok.
 
 ## 16. Bu taslak neye dayanıyor
 
-- `claude/models/README.md`: "Yeni bir model geldiğinde", "Ölçütler", "Kör puanlama", "Karar kuralı", "Görev seti bölümleri".
+- `claude/models/README.md`: "Yeni bir model geldiğinde", "Ölçütler", "Kör puanlama", "Karar kuralı", "Görev seti bölümleri", "Tur", "Bilinen sınırlar".
 - claude-setup `BACKLOG.md`: "Model değerlendirme yol haritası (9. madde)" ve adım notları (2026-12-24 kararları).
 - 2026-12-23 güvenlik ölçümünün, ilk ölçülen koşudan önce yazılmış kural dosyası (özel alanda).
 - 2026-12-24 ortak karar belgesi ve kullanıcının yöntem taslağı (özel alanda).
 - `eval/results/2026-12-24-shadow-trial-terms.md`: gölge denemelerin şartları.
+- Kullanıcının 2026-12-27 kararları ve aynı gün `gpt-6-astra`'ya yapılan üç salt okunur danışma (karşılaştırma kuralı, görev denetimi, yöneten oturuma güven). Danışılan model ölçülenlerdendir; önerileri [Ö] ya da, kullanıcı onayladıysa, [K 2026-12-27] etiketlidir.
 
 Bu taslak yazılırken hiçbir görev klasörü, rubrik, gizli kontrol ya da kör anahtar açılmadı ve hiçbir model ölçülmedi.
 
-İnceleme: taslağın ilk halini zorunlu inceleyiciler (Codex genel ve güvenlik incelemesi) ile gölge deneme şartları gereği iki gözlem inceleyicisi okudu. Gözlem inceleyicileri bu sözleşmeyle ölçülecek modellerdendir; bulgularından gelen maddeler [Ö] etiketlidir ve öteki öneriler gibi kullanıcının onayına bağlıdır.
+İnceleme: sürüm 0'ı zorunlu inceleyiciler (Codex genel ve güvenlik incelemesi) ile gölge deneme şartları gereği iki gözlem inceleyicisi okudu. Gözlem inceleyicileri bu sözleşmeyle ölçülecek modellerdendir.
