@@ -1,0 +1,197 @@
+'use strict';
+// Yanıt okuyucu, belirteç doğrulama ve kayıt yazıcının testleri.
+// Çalıştırma: node --test claude/models/eval/guard/parts.test.cjs  (kurulum adımı gerekmez)
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { reader, SseReader, MAX_EVENT_BYTES } = require('./response.cjs');
+const { verifier, bearer, TYP } = require('./jwt.cjs');
+const { openRecord } = require('./record.cjs');
+
+const sse = events => events.map(([e, d]) => 'event: ' + e + '\ndata: ' + JSON.stringify(d) + '\n\n').join('');
+const feed = (rd, text, size) => { const b = Buffer.from(text); for (let i = 0; i < b.length; i += size) rd.push(b.subarray(i, i + size)); rd.end(); return rd.fields(); };
+
+const ANTHROPIC = sse([
+  ['message_start', { type: 'message_start', message: { model: 'model-a', usage: { input_tokens: 10, cache_read_input_tokens: 4, output_tokens: 1, service_tier: 'standard' } } }],
+  ['content_block_delta', { type: 'content_block_delta', delta: { type: 'text_delta', text: 'çıktı metni kayda girmez' } }],
+  ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 42 } }],
+  ['message_stop', { type: 'message_stop' }]]);
+
+test('Anthropic akışı: model, kullanım, katman ve bitiş okunur; parça sınırı sonucu değiştirmez', () => {
+  const want = { models: ['model-a'], complete: true, events: 4, usage: { input_tokens: 10, cache_read_input_tokens: 4, output_tokens: 42 },
+    service_tier: 'standard', stop_reason: 'end_turn', format: 'sse' };
+  for (const size of [1, 7, 4096]) assert.deepStrictEqual(feed(reader('anthropic', 'text/event-stream; charset=utf-8'), ANTHROPIC, size), want, 'parça ' + size);
+  assert.ok(!JSON.stringify(feed(reader('anthropic', 'text/event-stream'), ANTHROPIC, 50)).includes('kayda girmez'));
+});
+
+test('yarıda kesilen Anthropic akışı tamamlanmış sayılmaz', () => {
+  const f = feed(reader('anthropic', 'text/event-stream'), ANTHROPIC.slice(0, ANTHROPIC.indexOf('event: message_delta')), 16);
+  assert.strictEqual(f.complete, false);
+  assert.deepStrictEqual(f.models, ['model-a']);
+  assert.strictEqual(f.stop_reason, undefined);
+});
+
+test('OpenAI Responses akışı: model, efor, katman, erişim programı, kullanım ve araç sayıları okunur', () => {
+  const response = { model: 'model-x', status: 'completed', reasoning: { effort: 'medium' }, service_tier: 'default', access_programs: { cyber: 'standard' },
+    usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 60 }, output_tokens: 20, output_tokens_details: { reasoning_tokens: 5 }, total_tokens: 120 },
+    tool_usage: { web_search: { num_requests: 0 } }, tools: [{ type: 'namespace', name: 'functions' }, { type: 'namespace', name: 'clock' }], output: [{ content: 'kayda girmez' }] };
+  const text = sse([['response.created', { type: 'response.created', response: { model: 'model-x', status: 'in_progress', service_tier: 'auto' } }],
+    ['response.output_text.delta', { type: 'response.output_text.delta', delta: 'kayda girmez' }],
+    ['response.completed', { type: 'response.completed', response }]]);
+  const f = feed(reader('openai-responses', 'text/event-stream'), text.replace(/\n/g, '\r\n'), 13);
+  assert.deepStrictEqual(f, { models: ['model-x'], complete: true, events: 3, service_tier: 'default', status: 'completed', effort: 'medium',
+    access_programs: { cyber: 'standard' }, usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120, cached_tokens: 60, reasoning_tokens: 5 },
+    tool_usage: { web_search: 0 }, tool_types: ['namespace'], format: 'sse' });
+});
+
+test('yanıtta iki ayrı model görülürse ikisi de kayda girer', () => {
+  const text = sse([['response.created', { type: 'response.created', response: { model: 'model-x' } }], ['response.completed', { type: 'response.completed', response: { model: 'model-y' } }]]);
+  assert.deepStrictEqual(feed(reader('openai-responses', 'text/event-stream'), text, 64).models, ['model-x', 'model-y']);
+});
+
+test('akışsız hata gövdesi: hata türü okunur, tamamlanmış sayılmaz', () => {
+  const f = feed(reader('anthropic', 'application/json'), JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'metin kayda girmez' } }), 9);
+  assert.deepStrictEqual(f, { models: [], complete: false, error_type: 'rate_limit_error', format: 'json' });
+  const g = feed(reader('openai-responses', 'application/json'), JSON.stringify({ error: { code: 'usage_limit_reached', message: 'x' } }), 100);
+  assert.strictEqual(g.error_type, 'usage_limit_reached');
+});
+
+test('tanınmayan içerik türü okunmaz; sayı olmayan kullanım değerleri ve uzun metinler kayda girmez', () => {
+  assert.deepStrictEqual(feed(reader('anthropic', 'text/html'), '<html>', 3), { models: [], complete: false, format: 'unread' });
+  const text = sse([['message_start', { type: 'message_start', message: { model: 'm'.repeat(500) + '\n', usage: { input_tokens: '7', output_tokens: -1, cache_read_input_tokens: 1.5 } } }]]);
+  const f = feed(reader('anthropic', 'text/event-stream'), text, 64);
+  assert.deepStrictEqual(f.usage, {});
+  assert.strictEqual(f.models[0].length, 80);
+  assert.ok(!/\n/.test(f.models[0]));
+});
+
+test('sınırı aşan olay atlanır ve sayılır; kalanı yeni bir satır gibi okunmaz', () => {
+  const seen = [];
+  const r = new SseReader((e, d) => seen.push([e, d]));
+  // Tek satırlık dev bir olayın içine, sınırın hemen ötesine sahte bir "data:" metni yerleştirilir.
+  const filler = 'x'.repeat(MAX_EVENT_BYTES);
+  r.push(Buffer.from('event: big\ndata: {"a":"' + filler));
+  r.push(Buffer.from('data: {"type":"message_start","message":{"model":"sahte"}}'));
+  r.push(Buffer.from('"}\n\nevent: ok\ndata: {"b":1}\n\n'));
+  r.end();
+  assert.deepStrictEqual(seen, [['ok', { b: 1 }]]);
+  assert.strictEqual(r.oversized, 1);
+});
+
+test('bozuk JSON taşıyan olay atlanır, okuyucu sürer', () => {
+  const f = feed(reader('anthropic', 'text/event-stream'), 'event: message_start\ndata: {bozuk\n\n' + ANTHROPIC, 32);
+  assert.strictEqual(f.complete, true);
+  assert.deepStrictEqual(f.models, ['model-a']);
+});
+
+// --- Belirteç doğrulama ---
+const b64 = o => Buffer.from(typeof o === 'string' ? o : JSON.stringify(o)).toString('base64url');
+function keys() { const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519'); return { privateKey, publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }) }; }
+function sign(privateKey, claims, header = { typ: TYP, alg: 'EdDSA', kid: 'k1' }) {
+  const input = b64(header) + '.' + b64(claims);
+  return input + '.' + crypto.sign(null, Buffer.from(input), privateKey).toString('base64url');
+}
+const NOW = 1_800_000_000_000;
+const good = (over = {}) => ({ iss: 'openshell-gateway:gw', aud: 'urn:test', exp: NOW / 1000 + 300, caller_kind: 'supervisor', sandbox_id: 'sb-1', ...over });
+
+test('geçerli belirteç kabul edilir ve içeriği döner', () => {
+  const k = keys();
+  const verify = verifier({ publicKeyPem: k.publicKeyPem, gatewayId: 'gw', audience: 'urn:test', kid: 'k1', now: () => NOW });
+  assert.strictEqual(verify(sign(k.privateKey, good()), ['supervisor']).sandbox_id, 'sb-1');
+  assert.strictEqual(verify(sign(k.privateKey, good({ caller_kind: 'gateway', sandbox_id: undefined })), ['gateway', 'supervisor']).caller_kind, 'gateway');
+});
+
+test('belirteç şu durumlarda reddedilir: başka anahtar, süresi dolmuş, başka hedef, başka yayıncı, başka çağıran türü', () => {
+  const k = keys();
+  const other = keys();
+  const verify = verifier({ publicKeyPem: k.publicKeyPem, gatewayId: 'gw', audience: 'urn:test', kid: 'k1', now: () => NOW });
+  const bad = (token, kinds = ['supervisor']) => assert.throws(() => verify(token, kinds));
+  bad(sign(other.privateKey, good()));
+  bad(sign(k.privateKey, good({ exp: NOW / 1000 })));
+  bad(sign(k.privateKey, good({ exp: undefined })));
+  bad(sign(k.privateKey, good({ aud: 'urn:other' })));
+  bad(sign(k.privateKey, good({ aud: ['urn:test', 'urn:other'] })));
+  bad(sign(k.privateKey, good({ iss: 'openshell-gateway:other' })));
+  bad(sign(k.privateKey, good({ iss: 'https://gw' })));
+  bad(sign(k.privateKey, good({ caller_kind: 'gateway' })));
+  bad(sign(k.privateKey, good({ sandbox_id: '' })));
+  bad(sign(k.privateKey, good({ nbf: NOW / 1000 + 3600 })));
+  bad('');
+  bad('a.b');
+  bad(sign(k.privateKey, good()) + 'x');
+});
+
+test('algoritma ve tür belirteçten okunmaz: "none", başka typ ve başka kid reddedilir', () => {
+  const k = keys();
+  const verify = verifier({ publicKeyPem: k.publicKeyPem, gatewayId: 'gw', audience: 'urn:test', kid: 'k1', now: () => NOW });
+  assert.throws(() => verify(b64({ typ: TYP, alg: 'none' }) + '.' + b64(good()) + '.', ['supervisor']));
+  assert.throws(() => verify(sign(k.privateKey, good(), { typ: 'JWT', alg: 'EdDSA', kid: 'k1' }), ['supervisor']));
+  assert.throws(() => verify(sign(k.privateKey, good(), { typ: TYP, alg: 'EdDSA', kid: 'k2' }), ['supervisor']));
+  assert.throws(() => verify(sign(k.privateKey, good(), { typ: TYP, alg: 'HS256', kid: 'k1' }), ['supervisor']));
+});
+
+test('içeriği değiştirilmiş belirteç reddedilir', () => {
+  const k = keys();
+  const verify = verifier({ publicKeyPem: k.publicKeyPem, gatewayId: 'gw', audience: 'urn:test', now: () => NOW });
+  const [h, , s] = sign(k.privateKey, good()).split('.');
+  assert.throws(() => verify(h + '.' + b64(good({ sandbox_id: 'sb-2' })) + '.' + s, ['supervisor']));
+});
+
+test('Ed25519 olmayan açık anahtarla doğrulayıcı kurulmaz', () => {
+  const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  assert.throws(() => verifier({ publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }), gatewayId: 'gw', audience: 'a' }), /Ed25519/);
+});
+
+test('Bearer başlığı ayrıştırılır', () => {
+  assert.strictEqual(bearer('Bearer abc.def-_1.x'), 'abc.def-_1.x');
+  assert.strictEqual(bearer('bearer abc'), '');
+  assert.strictEqual(bearer(undefined), '');
+  assert.strictEqual(bearer('Bearer a b'), '');
+});
+
+// --- Kayıt yazıcı ---
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'guard-record-'));
+
+test('kayıt: sandbox başına 0600 dosya, satır başına bir olay', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  rec.write('sb-1', { kind: 'request', decision: 'allow' });
+  rec.write('sb-1', { kind: 'response', status: 200 });
+  rec.write('sb-2', { kind: 'request', decision: 'deny' });
+  const lines = fs.readFileSync(path.join(dir, 'sb-1.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepStrictEqual(lines.map(l => [l.n, l.kind]), [[1, 'request'], [2, 'response']]);
+  assert.ok(fs.existsSync(path.join(dir, 'sb-2.jsonl')));
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.strictEqual(fs.statSync(path.join(dir, 'sb-1.jsonl')).mode & 0o777, 0o600);
+  }
+});
+
+test('kayıt: güvenli olmayan sandbox kimliği klasörün dışına yazamaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  for (const id of ['../x', 'a/b', '', '.hidden', 'x'.repeat(300)]) {
+    rec.write(id, { kind: 'request' });
+    assert.strictEqual(path.dirname(rec.fileFor(id)), dir);
+    assert.match(path.basename(rec.fileFor(id)), /^id-[0-9a-f]{32}\.jsonl$/);
+  }
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(dir)), ['rec']);
+});
+
+test('kayıt: başkalarına açık klasör ve göreli yol reddedilir; bağlantının hedefine yazılmaz', { skip: process.platform === 'win32' }, () => {
+  const base = tmp();
+  const open = path.join(base, 'open');
+  fs.mkdirSync(open, { mode: 0o755 });
+  assert.throws(() => openRecord(open), /chmod 700/);
+  assert.throws(() => openRecord('relative/dir'), /absolute/);
+  const dir = path.join(base, 'rec');
+  const rec = openRecord(dir);
+  const victim = path.join(base, 'victim.txt');
+  fs.writeFileSync(victim, 'dokunma');
+  fs.symlinkSync(victim, path.join(dir, 'sb-9.jsonl'));
+  assert.throws(() => rec.write('sb-9', { kind: 'request' }));
+  assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'dokunma');
+});

@@ -9,7 +9,7 @@
 | `registry.json` | Tek doğruluk kaynağı: hangi model hangi rolde, hangi eforlarla, hangi kanıtla. Kurulu yeri `~/.claude/models/registry.json`; Claude da Codex de buradan okur. |
 | `../hooks/model-watch.cjs` | SessionStart hook'u. `codex debug models` kataloğunu kayıtla karşılaştırır: kayıtta olmayan görünür bir model ya da katalogdan kaybolan onaylı bir model varsa kullanıcıya ve modele bildirir; yoksa sessizdir. Claude için onaylı model kimliklerini bağlama yazar. |
 | `../hooks/model-guard.cjs` | PreToolUse hook'u. Claude Code'un Bash, PowerShell ve Agent çağrılarında kayıtta `approved` olmayan bir modeli engeller (aşağıda "Engelin kapsamı"). |
-| `eval/` | Kendi değerlendirme setimiz. Yalnızca yeni bir model geldiğinde elle çalıştırılır. `eval/mine.cjs` kendi deponun geçmişinden görev adayı çıkarır (aşağıda "Geçmişten görev çıkarma"). `eval/round.cjs` bir koşu listesini tek komutla çalıştırır ve kaldığı yerden sürdürür (aşağıda "Ölçüm turu"). `eval/openshell.cjs` ve `eval/openshell/` OpenShell arka ucudur (aşağıda "OpenShell arka ucu"). |
+| `eval/` | Kendi değerlendirme setimiz. Yalnızca yeni bir model geldiğinde elle çalıştırılır. `eval/mine.cjs` kendi deponun geçmişinden görev adayı çıkarır (aşağıda "Geçmişten görev çıkarma"). `eval/round.cjs` bir koşu listesini tek komutla çalıştırır ve kaldığı yerden sürdürür (aşağıda "Ölçüm turu"). `eval/openshell.cjs` ve `eval/openshell/` OpenShell arka ucudur (aşağıda "OpenShell arka ucu"). `eval/guard/` istek kuralını uygulayan ve istek kaydını tutan denetim servisidir; henüz çalıştırıcıya bağlı değildir (aşağıda "Denetim servisi"). |
 
 ## Engelin kapsamı
 
@@ -405,6 +405,54 @@ Claude adayı (`--model claude-…`) bu arka uçta Codex adayıyla aynı düzend
 - VM 2 vCPU: `dev-fix-guard-option-scan`'de başvuru çözümünün ana kontrolü 0,49 s, adımları ≤ 0,45 s; düzeltilmemiş fixture'ın adımları 10–24 s sürüyor (2026-11-28); 5 s sınırları yine ayırıyor. Süre sınırı olan bir görevi değiştirmeden önce bu arka uçta yeniden ölç.
 - Her sandbox birkaç saniyede açılır ve her kontrol süreci ayrı bir yükleme ister: bir deneme Windows'takinden birkaç on saniye uzun sürer.
 - `stats.cjs` iki sonuç klasörünün kaydedilmiş ortamını (`summary.json` `environment`) karşılaştırmaz; ortamdan yalnızca Codex modellerinin OpenShell'de ölçüldüğünü (`environment.backend`) denetler. Aday ve mevcut model için ya iki `…-openshell` klasörü ya da iki Windows klasörü verilir. İki `…-openshell` klasöründe şu alanlar aynı olmalıdır (yukarıdaki referans kuralı): `runner.digest` (çalıştırıcının kodu: yalıtım bayrakları, politikalar ve kontrollerin uygulanışı), `taskSet`, `isolation`, `backend` ve `openshell` altındaki her şey (CLI ve sürücü sürümü, `host`, `distro`, imaj ve kimliği, imajdaki araçlar, politika ve yazma katmanı özetleri, sağlayıcı profili), hesap izi (`openshell.account`) hariç. Biri farklıysa sonuçlar karşılaştırılmaz: mevcut model aday ile aynı ortamda yeniden ölçülür. Farklı olabilecekler yalnızca `runner.commit` (kod özeti aynıyken, ör. araya sonuç commit'i girdiyse) ve hesap izidir (başka bir değerlendirme girişi); bunların farkı sonuç yazısına kaydedilir. Farkları çalıştırıcının deposunun kökünden şu komut listeler: `node -e "const {environmentDiff}=require('./claude/models/eval/run.cjs');const r=f=>JSON.parse(require('fs').readFileSync(f,'utf8')).environment;console.log(environmentDiff(r(process.argv[1]),r(process.argv[2])))" <aday>/summary.json <mevcut>/summary.json`. `host` yalnızca ana makinenin türünü (`wsl` ya da `linux`) kaydeder, hangi makine olduğunu değil: iki Linux makinesinde ölçülen sonuçlar bu alanda aynı görünür; aynı makinede ölçüldüğünü de kişi denetler (imaj kimliği genelde makineye göre değişir ama bunun kanıtı değildir).
+
+## Denetim servisi (istek kuralı ve istek kaydı)
+
+`eval/guard/` bir OpenShell "supervisor middleware" servisidir (OpenShell 0.1.10, HTTP hooks protokolü). Aday sandbox'ından sağlayıcıya giden her isteği kimlik bilgisi eklenmeden önce, her yanıtı adaya dönmeden önce görür ve iki iş yapar: bir izin listesini uygular ve istek kaydını tutar. Yukarıdaki "Bilinen sınırlar (OpenShell)" bölümünün ilk iki maddesindeki açığı (aday imajdaki aracı kendisi başka bir modelle ya da başka ayarlarla çalıştırabilir) kapatmak için yazıldı.
+
+**Durum: kurulu değil.** Bu klasör yalnızca servisi ve testlerini içerir. Çalıştırıcı (`run.cjs`, `openshell.cjs`) servisi kullanmaz, hiçbir politika ona bağlanmaz ve ağ geçidine kayıtlı değildir; yukarıdaki iki sınır bu yüzden hâlâ geçerlidir. Servis şimdiye kadar yalnızca kendi testleriyle (gerçek gRPC sunucusu, OpenShell'in yerine geçen bir test istemcisi) çalıştırıldı; gerçek ağ geçidiyle denenmedi. TLS ve belirteç doğrulaması OpenShell'in belgesine ("Authenticating Extensions", v0.1.10) göre yazıldı ve gerçek bir ağ geçidi belirteciyle sınanmadı.
+
+### Kurulum ve testler
+
+Servis iki pakete dayanır (`@grpc/grpc-js`, `@grpc/proto-loader`; sürümler `eval/guard/package-lock.json` ile sabittir, geçişli bağımlılıklarla birlikte 24 paket). Depodaki başka hiçbir parça paket kurmaz.
+
+```
+npm ci --ignore-scripts --prefix claude/models/eval/guard
+node --test claude/models/eval/guard/rules.test.cjs claude/models/eval/guard/parts.test.cjs claude/models/eval/guard/service.test.cjs
+```
+
+İlk iki test dosyası (kural motoru; yanıt okuyucu, belirteç doğrulama, kayıt yazıcı) kurulum istemez. `eval/guard/proto/` altındaki iki protokol dosyası OpenShell deposunun `v0.1.10` etiketinden değiştirilmeden kopyalandı (kaynak ve özetler `proto/README.md`'de; lisans Apache-2.0).
+
+### Çalıştırma
+
+```
+node claude/models/eval/guard/service.cjs --listen 127.0.0.1:<port> --record-dir <mutlak klasör> --tls-cert <pem> --tls-key <pem> --jwt-public-key <pem> --gateway-id <ad> --audience <aud>
+```
+
+Servis yalnızca yerel adreste dinler. `--jwt-public-key` ağ geçidinin imzalama anahtarının açık yarısıdır; özel anahtar servise verilmez. `--insecure-local` TLS'siz ve kimlik doğrulamasız çalıştırır: aynı makinedeki her süreç servise istek uydurabilir ve kayda satır yazdırabilir; yalnızca test ve yerel deneme içindir, ölçüm turunda kullanılmaz.
+
+### Kural
+
+Kural veridir: sandbox politikasındaki denetim girdisinin `config` alanından gelir ve servis onu politika oluşturulurken (`ValidateConfig`) ve her istekte sınar; biçimi `eval/guard/rules.cjs` dosyasının başında yazılıdır. Bir izin listesidir: yol (makine, yöntem, tam yol, sorgu), isteğe bağlı başlık kuralı (izinli adlar, sabit değerler, virgülle ayrılmış parçalar) ve model yollarında gövde kuralı (izinli alan yolları, sabit değerler, zorunlu alanlar). Listede olmayan yol, sorgu, başlık adı (başlık kuralı yazılmışsa) ya da gövde alanı reddedilir; aday `403 middleware_denied` görür. `mode: "record"` hiçbir isteği reddetmez ve kuralın ne karar vereceğini, görülen alan yollarını kayda yazar: izin listesi böyle bir gözlem koşusundan çıkarılır.
+
+Model isteğinin gövdesi sınandıktan sonra yeniden yazılarak iletilir (`JSON.stringify`): yinelenen anahtar gibi, sağlayıcının ayrıştırıcısının bizimkinden farklı okuyabileceği bir metin sağlayıcıya ulaşmaz. Yeniden yazmada değeri değişecek sayı (güvenli aralık dışındaki tamsayı) taşıyan gövde reddedilir.
+
+### Kayıt
+
+Sandbox başına bir JSONL dosyası (`<kayıt klasörü>/<sandbox kimliği>.jsonl`; klasör 0700, dosyalar 0600). Satır türleri: `request` (yol, karar, ret nedeni, isteği yapan ikili, başlık adları, kuralın `observe` listesindeki alanların değerleri, gövde boyutu), `request_end` (istek karar verilmeden bittiyse nedeni), `response` (durum kodu, kuralda adı yazılı yanıt başlıkları, gövdenin nasıl bittiği ve akıştan okunan alanlar: model, efor, katman, erişim programı, kullanım sayıları, araç sayıları, bitiş nedeni, hata türü). İstek ve yanıt gövdeleri, mesaj içeriği, model çıktısı ve kuralda adı yazılmamış başlık değerleri kayda girmez. Kayıt yazılamazsa istek geçmez.
+
+### Bilinen sınırlar (denetim servisi)
+
+- Servis yalnızca politikanın ona bağladığı makinelere giden istekleri görür. Bağlanmayan bir uç nokta, `tls: skip` ile geçen trafik, WebSocket ve ham TCP denetlenmez (servis WebSocket bağlamasını ilan etmez).
+- Kural yalnızca yazılanı sınar. Başlık kuralı yazılmamış bir yolda başlıklar sınanmaz; `opaque` alt ağaçların (mesajlar, sistem metni, araç şemaları) içine bakılmaz; izinli bir alanın değeri, sabitlenmediyse sınanmaz. İzin listesinin doğruluğu onu yazanın işidir; servis bunu denetlemez.
+- Gövdesi okunamayan model isteği reddedilir: sıkıştırılmış gövde (Codex varsayılan olarak `zstd` ile sıkıştırır; çalıştırıcıya bunu kapatan bayrak henüz eklenmedi) ve 4 MiB'ı aşan gövde. Uzun bir oturumun isteği bu sınırı aşarsa deneme ret ile biter.
+- Yeniden yazılan gövdeyi iki sağlayıcının da kabul ettiği ve bunun önbellek kullanımına etkisi denenmedi. Yeniden yazma anahtar sırasını korur, boşlukları ve sayı yazımını (ör. `1.0` → `1`) değiştirir.
+- Yanıt hiçbir zaman engellenmez; kayıt içindir. Alanlar 2026-12-27'de görülen olay adlarıyla okunur (Claude Code 2.1.356, Codex 0.172.0); sağlayıcı biçimi değiştirirse alanlar boş kalır. Sıkıştırılmış ya da okunamayan bir yanıtın alanları okunmaz (`format: "unread"`).
+- Yanıttaki model, efor ve katman sağlayıcının beyanıdır; istekteki değerler adayın araç sürecinin gönderdiğidir. Kayıt bunları yan yana koyar, hangisinin "gerçekten çalışan" ayar olduğunu kanıtlamaz.
+- Reddedilen isteğin yanıt satırı olmaz. Yarıda kalan isteğin neden bittiği (aday bağlantıyı kesti, sağlayıcı koptu) OpenShell'in en iyi çabayla gönderdiği oturum sonu olayından okunur; gelmezse kayıtta yalnızca eksik satır görünür. Eksik kaydın ölçümde nasıl sayılacağı bu servisin değil, ölçüm kurallarının konusudur.
+- Kayıttaki sandbox kimliği belirteçten, isteği yapan ikili ve hedef OpenShell'in bildirdiğinden gelir. Belirteç süresi dolana kadar (varsayılan 15 dakika) yeniden kullanılabilir; servis yinelenen belirteci reddetmez (OpenShell belirteci yeniden kullanır).
+- Kayıt ve servis ölçümü yöneten hesapla aynı işletim sistemi kullanıcısındadır: o hesap kaydı değiştirebilir, servisi durdurabilir ya da politikadan çıkarabilir. Kayıt adaya karşı bir kanıttır, ölçümü yöneten oturuma karşı değil.
+- Servis çalışmıyorsa ne olacağını politikadaki `on_error` ayarı ve OpenShell belirler (HTTP hooks kullanan servisler belgeye göre kapalı düşer); koşu sırasında servisin durdurulması denenmedi. Ağ geçidi, kayıtlı bir servise başlangıçta ulaşamazsa başlamaz.
 
 ## Sonuç görüntüleyici
 
