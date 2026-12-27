@@ -3884,6 +3884,42 @@ test('denetim servisi: gateway girdiyi istenenden farklı bildirirse aday hiç b
     const wider = go({ FAKE_OS_NET: 'wider' });
     assert.match(wider.r.environmentError, /the provider opens a host the guard is not bound to/);
     assert.strictEqual(startExec(wider.calls), undefined);
+    // Servisin göremeyeceği türden bir uç nokta (TLS'i açılmadan geçen ya da HTTP olmayan) da aynı sonucu verir.
+    for (const mode of ['tls-skip', 'tcp']) {
+      const blind = go({ FAKE_OS_NET: mode });
+      assert.match(blind.r.environmentError, /the provider opens an endpoint the guard cannot inspect/, mode);
+      assert.strictEqual(startExec(blind.calls), undefined, mode);
+    }
+    // Servis istenmediyse bu denetimler yapılmaz: uç noktanın türü eskisi gibi çalıştırmayı durdurmaz.
+    assert.strictEqual(runOs('fix', 'fix-pagination', { FAKE_OS_NET: 'tls-skip' }, GUARD_LINUX).r.pass, true);
+  } finally { g.cleanup(); }
+});
+
+test('denetim servisi + Claude adayı: girdi Claude profilinin makinesine bağlanır, kayıt sonuca yazılır, komut değişmez', () => {
+  const spec = { version: 1, mode: 'enforce', routes: [{ id: 'messages', host: 'api.anthropic.com', method: 'POST', path: '/v1/messages', kind: 'model', query: 'any',
+    response: 'anthropic', body: { opaque: ['messages'], paths: ['model'], pins: { model: ['${model}'] }, require: ['model'] } }] };
+  const g = guardSetup(spec, { model: 'claude-fake', effort: 'low' });
+  try {
+    const plain = runOsClaude('claude-fix', 'fix-pagination', {}, GUARD_LINUX);
+    const { r, calls, entries, boxes } = runOsClaude('claude-fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir }, { ...GUARD_LINUX, guard: g.guard });
+    assert.strictEqual(r.pass, true, JSON.stringify(r));
+    const made = created(entries);
+    const entry = made[0].policy.network_middlewares[guardAttach.ENTRY];
+    assert.deepStrictEqual([made.length, entry.middleware, entry.endpoints, entry.config.routes[0].body.pins.model], [2, 'eval-guard', { include: ['api.anthropic.com'] }, ['claude-fake']]);
+    assert.ok(!('network_middlewares' in made[1].policy));
+    assert.deepStrictEqual([r.requestRecord.found, r.requestRecord.locatedBy, r.requestRecord.modelRequests, r.requestRecord.final], [true, 'id', { admitted: 1, unanswered: 0 }, true]);
+    // Claude adayının komutu servisle değişmez (sıkıştırma bayrağı yalnızca Codex içindir).
+    const cmd = c => claudeStartExec(c).slice(claudeStartExec(c).indexOf('--') + 1);
+    assert.deepStrictEqual(cmd(calls), cmd(plain.calls));
+    assert.ok(!JSON.stringify(calls).includes('enable_request_compression'));
+    assert.deepStrictEqual(boxes, []);
+    // Codex profiline yazılmış bir kural Claude adayında hiçbir sandbox açılmadan reddedilir.
+    const codexRule = guardSetup();
+    const env = osEnv({ ...CLAUDE_SESSION, ...GUARD_LINUX, guard: codexRule.guard });
+    try {
+      assert.throws(() => env.session.identity(), /names a host the provider profile does not open \(chatgpt\.com\)/);
+      assert.deepStrictEqual(created(env.entries()), []);
+    } finally { env.cleanup(); codexRule.cleanup(); }
   } finally { g.cleanup(); }
 });
 

@@ -217,6 +217,9 @@ function sandbox(a) {
     if (process.env.FAKE_OS_NET === 'other-provider' && m.provider) net._provider_other = { name: '_provider_other', binaries: [{ path: osb.IMAGE_CODEX }], endpoints: [{ host: 'example.com', port: 443, protocol: 'rest' }] };
     // FAKE_OS_NET=wider: sağlayıcının katmanı profilde olmayan bir makineyi de açar.
     if (process.env.FAKE_OS_NET === 'wider' && m.provider) Object.values(net)[0].endpoints.push({ host: 'example.com', port: 443, protocol: 'rest' });
+    // FAKE_OS_NET=tls-skip|tcp: sağlayıcının uç noktası denetim servisinin göremeyeceği türdendir.
+    if (process.env.FAKE_OS_NET === 'tls-skip' && m.provider) Object.values(net)[0].endpoints[0].tls = 'skip';
+    if (process.env.FAKE_OS_NET === 'tcp' && m.provider) Object.values(net)[0].endpoints[0].protocol = 'tcp';
     // FAKE_OS_GUARD: gateway'in politikadaki denetim girdisini (network_middlewares) geri bildirme biçimleri. Varsayılan:
     // gönderildiği gibi. drop: hiç bildirmez; defaults: varsayılanları doldurur (boş exclude, on_error yok); open:
     // fail_open; exclude: bir makineyi dışlar; other-rule: başka bir kural; extra-field: bilinmeyen bir alan.

@@ -594,11 +594,14 @@ class OpenShellSession {
     const providerOnly = layers.length === 1 && layers.every(([k, v]) => k === ownLayer && v && Array.isArray(v.binaries) &&
       v.binaries.length > 0 && v.binaries.every(b => b && b.path === this.kind.binary));
     if (withProvider ? !providerOnly : layers.length) return { ...box, error: 'the sandbox has unexpected network rules' };
-    // Sağlayıcının bu sandbox'ta açtığı her makine denetim servisine bağlı olmalı.
+    // Sağlayıcının bu sandbox'ta açtığı her makine denetim servisine bağlı olmalı ve servisin görebildiği türden
+    // olmalı: servis yalnızca OpenShell'in TLS'i açıp HTTP olarak okuduğu (protocol: rest) trafiği görür; TLS'i
+    // açılmadan geçirilen (tls: skip) ya da başka protokolle açılan bir uç noktadaki istek hiç denetlenmezdi.
     if (guarded) {
       const bound = wanted.network_middlewares[guardAttach.ENTRY].endpoints.include;
       const eps = layers[0][1].endpoints;
       if (!Array.isArray(eps) || !eps.length || !eps.every(e => e && bound.includes(e.host))) return { ...box, error: 'the provider opens a host the guard is not bound to' };
+      if (!eps.every(e => e.protocol === 'rest' && e.tls === undefined)) return { ...box, error: 'the provider opens an endpoint the guard cannot inspect' };
     }
     return box;
   }
