@@ -439,10 +439,8 @@ test('işleyicide beklenmeyen hata: istek reddedilir ve ret kayda yazılır', ()
   const st = fakeStream();
   h.requestHook(st);
   st.emit('data', reqPreflight());
-  const original = JSON.stringify;
-  // Gövdenin yeniden yazılması sırasında hata (ör. yığın taşması) taklit edilir.
-  JSON.stringify = function (v, ...rest) { if (v && v.model === 'model-a' && Array.isArray(v.messages)) throw new RangeError('taklit'); return original.call(JSON, v, ...rest); };
-  try { st.emit('data', { whole_body: { data: Buffer.from(original(GOOD_BODY)) } }); } finally { JSON.stringify = original; }
+  // Gövde olayı işlenirken beklenmeyen bir hata taklit edilir.
+  st.emit('data', { whole_body: { get data() { throw new Error('taklit'); } } });
   assert.strictEqual(st.out[1].deny.diagnostics.reason_code, 'guard_error');
   assert.ok(st.closed);
   assert.deepStrictEqual(lines.map(l => [l.kind, l.decision, l.reason, l.route]), [['request', 'deny', 'guard_error', 'messages']]);
@@ -505,4 +503,77 @@ test('ValidateConfig: iç içe geçme sınırını aşan kural geçersiz sayıl�
   assert.ifError(r.error);
   assert.deepStrictEqual([r.data.valid, /too deeply/.test(r.data.reason)], [false, true]);
   assert.strictEqual((await unary(s.base, 'ValidateConfig', { config: struct(spec()) })).data.valid, true, 'servis çalışmayı sürdürür');
+});
+
+test('yazılamayan yanıt satırı için işaret bırakılır; yanıt yine de adaya iletilir', () => {
+  const dropped = [];
+  const lines = [];
+  const rec = { write(id, ev) { if (ev.kind === 'response') throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' }); lines.push(ev); },
+    noteDropped(id, what) { dropped.push([id, what]); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.responseHook(st);
+  st.emit('data', resPreflight());
+  st.emit('data', { begin: {} });
+  st.emit('data', { input_chunk: { data: Buffer.from('data: {}\n\n') } });
+  st.emit('data', { input_end: {} });
+  assert.ok(st.out.some(m => m.finish), 'yanıt engellenmez');
+  assert.deepStrictEqual(dropped, [['sb-1', 'response']]);
+  // İşaret de yazılamazsa servis düşmez.
+  rec.noteDropped = () => { throw new Error('ENOSPC'); };
+  const st2 = fakeStream();
+  h.responseHook(st2);
+  st2.emit('data', resPreflight());
+  st2.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_UPSTREAM_DISCONNECT' } });
+  assert.ok(st2.closed);
+});
+
+test('kesilen ayrıntı kayıt satırında işaretlenir (paths_truncated, observed_truncated)', () => {
+  const cfg = spec('record');
+  cfg.routes[0].body.paths.push('stop[]');
+  cfg.routes[0].body.observe.push('stop[]');
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight({}, cfg));
+  const wide = {};
+  for (let i = 0; i < 1200; i++) wide['k' + i] = 1;
+  st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify({ ...GOOD_BODY, ...wide, stop: Array.from({ length: 70 }, (_, i) => 's' + i) })) } });
+  assert.ok(st.out[1].whole_body_result.unchanged, 'record kipinde istek geçer');
+  assert.deepStrictEqual([lines[0].paths_truncated, lines[0].observed_truncated, lines[0].paths.length, lines[0].observed['stop[]'].length], [true, true, 1000, 64]);
+  // Sığan gövdede işaret yoktur.
+  const ok = fakeStream();
+  h.requestHook(ok);
+  ok.emit('data', reqPreflight({}, cfg));
+  ok.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+  assert.deepStrictEqual([lines[1].paths_truncated, lines[1].observed_truncated], [undefined, undefined]);
+});
+
+test('yanıt bittikten sonra gelen olaylar işlenmez', () => {
+  const { h, lines } = direct();
+  const st = fakeStream();
+  h.responseHook(st);
+  st.emit('data', resPreflight());
+  st.emit('data', { begin: {} });
+  st.emit('data', { input_chunk: { data: Buffer.from('a') } });
+  st.emit('data', { input_end: {} });
+  const sent = st.out.length;
+  st.emit('data', { input_chunk: { data: Buffer.from('geç') } });
+  st.emit('data', { input_end: {} });
+  st.emit('data', { session_end: { reason: 'MIDDLEWARE_SESSION_END_REASON_NORMAL' } });
+  assert.strictEqual(st.out.length, sent);
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.bytes, l.end]), [['response', 1, 'complete']]);
+});
+
+test('yanıt satırı kendi sınırını aşarsa önce ayrıntı, sonra okunan alanlar atılır; satır yine yazılır', () => {
+  const lines = [];
+  let limit = 2;
+  const rec = { write(id, ev) { if (limit-- > 0) throw Object.assign(new Error('record line too large'), { code: 'LINE_TOO_LARGE' }); lines.push(ev); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.responseHook(st);
+  st.emit('data', resPreflight());
+  st.emit('data', { begin: {} });
+  st.emit('data', { input_end: {} });
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.route, l.end, l.line_truncated, 'fields' in l, 'headers' in l]), [['response', 'messages', 'complete', true, false, false]]);
 });

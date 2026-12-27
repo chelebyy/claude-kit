@@ -244,7 +244,7 @@ test('kayıt: satır diske eşitlenmeden yazma başarı sayılmaz', () => {
 
 test('kayıt: sandbox dosyasının üst sınırı vardır; dolunca yazma hata verir, öteki sandbox etkilenmez', () => {
   const dir = path.join(tmp(), 'rec');
-  const rec = openRecord(dir, { maxFileBytes: 600 });
+  const rec = openRecord(dir, { maxFileBytes: 600, responseLineBytes: 100 });
   let written = 0;
   assert.throws(() => { for (let i = 0; i < 100; i++) { rec.write('sb-1', { kind: 'request', i }); written++; } }, e => e.code === 'RECORD_FULL');
   assert.ok(written > 2 && written < 100);
@@ -285,4 +285,85 @@ test('SSE: yalnızca CR ile biten satırlar ve olay adı yalnızca "event:" sat�
   assert.deepStrictEqual([g.complete, g.error_type, g.status], [false, 'server_error', 'failed']);
   const err = feed(reader('anthropic', 'text/event-stream'), sse([['error', { type: 'error', error: { type: 'overloaded_error' } }]]), 20);
   assert.deepStrictEqual([err.complete, err.error_type], [false, 'overloaded_error']);
+});
+
+test('kayıt: kabul edilen her istek için yanıt satırına yer ayrılır; dosya dolarken hiçbir yanıt satırı kaybolmaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { maxFileBytes: 4000, responseLineBytes: 300 });
+  const file = path.join(dir, 'sb-1.jsonl');
+  // Önce ucuz, reddedilen isteklerle dosya doldurulmaya çalışılır, arada istekler kabul edilir.
+  let admitted = 0;
+  let full = 0;
+  for (let i = 0; i < 200; i++) {
+    try { rec.write('sb-1', { kind: 'request', decision: i % 3 ? 'deny' : 'allow', i }); if (i % 3 === 0) admitted++; }
+    catch (e) { assert.strictEqual(e.code, 'RECORD_FULL'); full++; }
+  }
+  assert.ok(admitted >= 3 && full > 0, 'kabul ' + admitted + ', dolu ' + full);
+  assert.throws(() => rec.write('sb-1', { kind: 'request_end' }), e => e.code === 'RECORD_FULL');
+  // Kabul edilmiş her isteğin yanıt satırı (sınırına kadar büyük olsa da) yazılır.
+  for (let i = 0; i < admitted; i++) rec.write('sb-1', { kind: 'response', pad: 'x'.repeat(220) });
+  assert.ok(fs.statSync(file).size <= 4000);
+  const kinds = fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l).kind);
+  assert.strictEqual(kinds.filter(k => k === 'response').length, admitted);
+  // Yanıt satırının kendi sınırı vardır; ayrılan yer geri verilince yeni istek yine yer bulursa kabul edilir.
+  assert.throws(() => rec.write('sb-1', { kind: 'response', pad: 'x'.repeat(400) }), e => e.code === 'LINE_TOO_LARGE');
+  const other = openRecord(path.join(tmp(), 'rec2'), { maxFileBytes: 4000, responseLineBytes: 300 });
+  // Yanıtı yazılan isteğin yeri geri verilir: 12 istek-yanıt çifti (her biri ayrılan 300 bayttan küçük) sığar; yer geri
+  // verilmeseydi 12 x 300 bayt ayrılmış kalır ve istekler erken reddedilirdi.
+  for (let i = 0; i < 12; i++) { other.write('sb-1', { kind: 'request', decision: 'allow' }); other.write('sb-1', { kind: 'response' }); }
+  assert.throws(() => openRecord(dir, { maxFileBytes: 100, responseLineBytes: 100 }), /response line limit/);
+});
+
+test('kayıt: yazılamayan satır için kalıcı bir işaret dosyası bırakılır', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  rec.noteDropped('sb-1', 'response');
+  rec.noteDropped('sb-1', 'request_end"\n{"sahte":1}');
+  const marker = path.join(dir, 'sb-1.dropped');
+  const lines = fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepStrictEqual(lines.map(l => [l.kind, l.what]), [['dropped', 'response'], ['dropped', 'request_endsahte']]);
+  if (process.platform !== 'win32') assert.strictEqual(fs.statSync(marker).mode & 0o777, 0o600);
+  // İşaret dosyası da sınırlıdır.
+  for (let i = 0; i < 3000; i++) rec.noteDropped('sb-1', 'response');
+  assert.ok(fs.statSync(marker).size <= 64 * 1024 + 200);
+});
+
+test('kayıt: yeni oluşturulan dosyanın klasörü de diske eşitlenir; eşitlenemezse yazma başarı sayılmaz', { skip: process.platform === 'win32' }, () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  const real = rec.io.syncDir;
+  let synced = 0;
+  rec.io.syncDir = () => { synced++; real(); };
+  rec.write('sb-1', { kind: 'request' });
+  rec.write('sb-1', { kind: 'response' });
+  rec.write('sb-2', { kind: 'request' });
+  assert.strictEqual(synced, 2, 'her yeni dosya için bir kez');
+  rec.io.syncDir = () => { throw new Error('EIO dir'); };
+  assert.throws(() => rec.write('sb-3', { kind: 'request' }), /EIO dir/);
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'sb-3.jsonl'), 'utf8'), '');
+  // Sonraki denemede dosya hâlâ boştur: klasör yeniden eşitlenir.
+  rec.io.syncDir = () => { synced++; real(); };
+  rec.write('sb-3', { kind: 'request' });
+  assert.strictEqual(synced, 3);
+});
+
+test('başarısız akışsız yanıt nesnesi de model, efor, katman ve kullanım alanlarını verir', () => {
+  const failed = feed(reader('openai-responses', 'application/json'), JSON.stringify({ object: 'response', status: 'failed', model: 'model-y', error: { code: 'server_error', message: 'kayda girmez' },
+    reasoning: { effort: 'high' }, service_tier: 'priority', usage: { input_tokens: 4, output_tokens: 0, total_tokens: 4 } }), 50);
+  assert.deepStrictEqual(failed, { models: ['model-y'], complete: false, effort: 'high', service_tier: 'priority', usage: { input_tokens: 4, output_tokens: 0, total_tokens: 4 }, status: 'failed', error_type: 'server_error', format: 'json' });
+  // Tanınmayan bir hata gövdesi eskisi gibi yalnızca hata türünü verir.
+  const plain = feed(reader('openai-responses', 'application/json'), JSON.stringify({ error: { type: 'invalid_request_error', message: 'x' } }), 50);
+  assert.deepStrictEqual([plain.error_type, plain.models], ['invalid_request_error', []]);
+  const anth = feed(reader('anthropic', 'application/json'), JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'x' } }), 50);
+  assert.deepStrictEqual([anth.error_type, anth.complete], ['overloaded_error', false]);
+});
+
+test('SSE: parça sınırında bölünen CRLF tek satır sonu sayılır; response.incomplete tanınır', () => {
+  const text = 'event: message_start\r\ndata: {"message":{"model":"model-a"}}\r\n\r\nevent: message_stop\r\ndata: {}\r\n\r\n';
+  for (let size = 1; size <= 24; size++) {
+    const f = feed(reader('anthropic', 'text/event-stream'), text, size);
+    assert.deepStrictEqual([f.models, f.complete, f.events], [['model-a'], true, 2], 'parça ' + size);
+  }
+  const inc = feed(reader('openai-responses', 'text/event-stream'), sse([['response.incomplete', { response: { model: 'model-x', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }]]), 20);
+  assert.deepStrictEqual([inc.models, inc.complete, inc.status, inc.error_type], [['model-x'], false, 'incomplete', 'error']);
 });

@@ -208,15 +208,25 @@ test('opak alt ağacın içine bakılmaz: mesaj içeriği serbesttir', () => {
   assert.strictEqual(out.reason, null);
 });
 
-test('çok derin gövde servisi düşürmez: ya JSON sayılmaz ya da olduğu gibi yeniden yazılır', () => {
+test('çok derin gövde: yürüyüş yığını taşırmaz; yeniden yazılamayan gövde temiz bir nedenle reddedilir', () => {
+  const deep = depth => '{"model":"model-a","stream":true,"output_config":{"effort":"medium"},"messages":' + '['.repeat(depth) + ']'.repeat(depth) + '}';
   const r = rules();
-  for (const depth of [500, 3000, 200000]) {
-    const text = '{"model":"model-a","stream":true,"output_config":{"effort":"medium"},"messages":' + '['.repeat(depth) + ']'.repeat(depth) + '}';
-    let out;
-    try { out = requestBody(r, modelRoute(r), buf(text)); } catch (e) { out = { threw: e.constructor.name }; }
-    // Yeniden yazma yığını taşırırsa hata fırlar; servis bunu "guard_error" ile reddeder (service.test.cjs).
-    assert.ok(out.threw === 'RangeError' || out.reason === 'body_not_json' || (out.reason === null && out.replacement.toString() === text), 'derinlik ' + depth);
-  }
+  const shallow = requestBody(r, modelRoute(r), buf(deep(500)));
+  assert.strictEqual(shallow.reason, null);
+  assert.strictEqual(shallow.replacement.toString() === deep(500), true);
+  // Çok derin gövdenin yeniden yazılması Node sürümüne bağlıdır (Node 24'e kadar JSON.stringify yığını taşırır, Node 26
+  // yazabilir): ya özgünle aynı gövde iletilir ya da gövde temiz bir nedenle reddedilir; hata fırlamaz.
+  // Büyük değerler assert'in fark çıktısına verilmez (düşen bir karşılaştırma belleği tüketir): yalnızca sonuç sınanır.
+  const out = requestBody(r, modelRoute(r), buf(deep(200000)));
+  if (out.reason === null) assert.strictEqual(out.replacement.equals(Buffer.from(deep(200000))), true, 'yeniden yazılan gövde özgünle aynı olmalı');
+  else assert.strictEqual(out.reason + ' ' + (out.replacement === null), 'body_too_deep true');
+  // record kipinde gövde yeniden yazılmaz: aynı gövde hata fırlatmadan sınanır (yürüyüşler özyinelemesizdir).
+  const rec = compile(spec({ mode: 'record' }));
+  const seen = requestBody(rec, modelRoute(rec), buf(deep(200000)));
+  assert.deepStrictEqual([seen.reason, seen.pathsTruncated], [null, false]);
+  // Opak olmayan, listede olmayan derin bir alan da (record kipinde altına inilir) yığını taşırmaz.
+  const other = requestBody(rec, modelRoute(rec), buf(deep(200000).replace('"messages":', '"messages":[],"zz":')));
+  assert.deepStrictEqual([other.reason, other.detail], ['field_not_allowed', 'zz']);
 });
 
 test('record kipi: karar hesaplanır ama gövde yeniden yazılmaz; görülen yollar ve değerler döner', () => {
@@ -363,6 +373,13 @@ test('başlık sayısı OpenShell\'in sınırına dayanırsa istek reddedilir (g
   const fat = n => [{ name: 'accept', value: 'x'.repeat(n) }];
   assert.strictEqual(requestHead(r, head({ headers: fat(40 * 1024) })).next, 'whole');
   assert.strictEqual(requestHead(r, head({ headers: fat(48 * 1024) })).reason, 'too_many_headers');
+  // Sınır bayt cinsindendir: ASCII olmayan karakterler UTF-8'de birden çok bayt tutar.
+  assert.strictEqual(requestHead(r, head({ headers: [{ name: 'accept', value: '\u00e9'.repeat(30 * 1024) }] })).reason, 'too_many_headers');
+  assert.strictEqual(requestHead(r, head({ headers: [{ name: 'accept', value: '\u20ac'.repeat(17 * 1024) }] })).reason, 'too_many_headers');
+  // Çok sayıda kısa satır: satır başına kodlama payı da sayılır.
+  const short = n => Array.from({ length: n }, () => ({ name: 'accept', value: 'x'.repeat(380) }));
+  assert.strictEqual(requestHead(r, head({ headers: short(100) })).next, 'whole');
+  assert.strictEqual(requestHead(r, head({ headers: short(124) })).reason, 'too_many_headers');
 });
 
 test('record kipi: çok uzun anahtarın altına inilmez ve servis oyalanmaz', () => {
@@ -407,4 +424,53 @@ test('gözlenen değerler sığmazsa kayıt bunu söyler', () => {
   const out = requestBody(rw, modelRoute(rw), buf(body(fill)));
   assert.strictEqual(out.observedTruncated, true);
   assert.ok(Buffer.byteLength(JSON.stringify(out.observed)) < 64 * 1024);
+});
+
+test('başlık değerinin ortasındaki uzun boşluk dizisi servisi oyalamaz', () => {
+  const r = rules();
+  const value = 'a' + ' '.repeat(40000) + 'b';
+  const started = process.hrtime.bigint();
+  for (let i = 0; i < 20; i++) assert.strictEqual(requestHead(r, head({ headers: [{ name: 'user-agent', value }] })).next, 'whole');
+  // Parça listesinde de aynı kırpma çalışır.
+  assert.strictEqual(requestHead(r, head({ headers: [{ name: 'anthropic-beta', value: 'feature-a,' + value }] })).reason, 'header_value_not_allowed');
+  const ms = Number(process.hrtime.bigint() - started) / 1e6;
+  // Düzeltmeden önce tek bir istek yaklaşık yarım saniye sürüyordu; 20 istek için sınır bol tutuldu.
+  assert.ok(ms < 1000, 'süre ' + ms.toFixed(0) + ' ms');
+});
+
+test('record kipi: görülen yolların bayt bütçesi sayı sınırından önce de keser', () => {
+  const r = compile(spec({ mode: 'record' }));
+  const wide = {};
+  // 900 ayrı yol (sayı sınırı 1000'in altında), her biri 120 karakter: bütçesiz yaklaşık 110 KiB tutar.
+  for (let i = 0; i < 900; i++) wide[String(i).padStart(4, '0') + 'k'.repeat(116)] = 1;
+  const out = requestBody(r, modelRoute(r), buf(body(wide)));
+  assert.strictEqual(out.pathsTruncated, true);
+  assert.ok(out.paths.length < 900, 'yol sayısı ' + out.paths.length);
+  assert.ok(Buffer.byteLength(JSON.stringify(out.paths)) <= 97 * 1024);
+});
+
+test('zorunlu kap yolu null ile karşılanmaz', () => {
+  const s = spec(); s.routes[0].body.require.push('output_config', 'tools');
+  const r = compile(s);
+  const why = o => { const x = requestBody(r, modelRoute(r), buf(o)); return [x.reason, x.detail]; };
+  assert.deepStrictEqual(why(body()), [null, '']);
+  assert.deepStrictEqual(why(body({ tools: null })), ['field_missing', 'tools']);
+  assert.deepStrictEqual(why(body({ tools: [] })), [null, '']);
+});
+
+test('kısaltılan ya da karakteri değiştirilen yol ve değer kayıtta işaretlenir', () => {
+  const s = spec({ mode: 'record' });
+  s.routes[0].body.observe.push('stop[]');
+  const r = compile(s);
+  const run = o => requestBody(r, modelRoute(r), buf(body(o)));
+  // 160 karakterde aynı, sonu farklı iki değer kayıtta tek değere iner: işaret olmadan bu görülemezdi.
+  const long = run({ stop: ['v'.repeat(160) + 'A', 'v'.repeat(160) + 'B'] });
+  assert.deepStrictEqual([long.observed['stop[]'].length, long.observedTruncated], [1, true]);
+  assert.strictEqual(run({ stop: ['v'.repeat(160)] }).observedTruncated, undefined);
+  assert.strictEqual(run({ stop: ['tırnak"'] }).observedTruncated, true);
+  // 120 karakterde aynı, sonu farklı iki alan adı tek yola iner.
+  const paths = run({ ['k'.repeat(120) + 'A']: 1, ['k'.repeat(120) + 'B']: 2 });
+  assert.deepStrictEqual([paths.paths.filter(p => p.startsWith('kkk')).length, paths.pathsTruncated], [1, true]);
+  assert.strictEqual(run({ ['k'.repeat(120)]: 1 }).pathsTruncated, false);
+  assert.strictEqual(run({ 'alan\u00e9': 1 }).pathsTruncated, true);
 });

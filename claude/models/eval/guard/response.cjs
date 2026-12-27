@@ -176,7 +176,13 @@ function reader(kind, contentType) {
           let d = null;
           try { d = JSON.parse(Buffer.concat(json).toString('utf8')); } catch { d = null; }
           // Akışsız bir yanıt genellikle bir hata gövdesidir: { error: { type, code } } ya da { type: 'error', error }.
-          if (isObj(d)) { if (isObj(d.error)) takeError(f, d.error); else if (d.detail !== undefined) f.error_type = 'detail'; else onEvent(f, '', d); }
+          // Tanınan bir yanıt nesnesi (başarısız olsa da model, efor, katman ve kullanım taşır) kendi okuyucusuna gider.
+          if (isObj(d)) {
+            if (d.object === 'response' || d.type === 'message') onEvent(f, '', d);
+            else if (isObj(d.error)) takeError(f, d.error);
+            else if (d.detail !== undefined) f.error_type = 'detail';
+            else onEvent(f, '', d);
+          }
         }
       });
     },

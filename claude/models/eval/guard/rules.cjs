@@ -191,15 +191,24 @@ function compile(spec) {
 const routeFor = (rules, target) => rules.byTarget.get(String(target.host || '').toLowerCase() + ' ' + String(target.method || '').toUpperCase() + ' ' + String(target.path || '')) || null;
 
 // HTTP'nin isteğe bağlı boşluğu yalnızca boşluk ve sekmedir; başka boşluk karakteri değerin parçasıdır.
-const ows = s => s.replace(/^[ \t]+|[ \t]+$/g, '');
+// Düzenli ifade yerine döngü: ortasında uzun bir boşluk dizisi olan değer taramayı karesel yapmasın.
+const isOws = c => c === 32 || c === 9;
+function ows(s) {
+  let a = 0;
+  let b = s.length;
+  while (a < b && isOws(s.charCodeAt(a))) a++;
+  while (b > a && isOws(s.charCodeAt(b - 1))) b--;
+  return s.slice(a, b);
+}
 
 function headerVerdict(route, headers) {
   const h = route.headers;
   if (!h) return null;
   // Sınıra dayanan bir baş kesilmiş olabilir: görülmeyen satır sınanamaz.
   if (headers.length >= LIMITS.headerLines) return { reason: 'too_many_headers', detail: String(headers.length) };
+  // Sınır kodlanmış bayt cinsindendir: UTF-8 uzunluğu ve satır başına kodlama payı sayılır.
   let bytes = 0;
-  for (const x of headers) bytes += String((x && x.name) || '').length + String((x && x.value) || '').length;
+  for (const x of headers) bytes += Buffer.byteLength(String((x && x.name) || ''), 'utf8') + Buffer.byteLength(String((x && x.value) || ''), 'utf8') + 16;
   if (bytes >= LIMITS.headerBytes) return { reason: 'too_many_headers', detail: 'bytes' };
   const seen = new Set();
   const pinned = new Set();
@@ -283,6 +292,8 @@ function requestBody(rules, route, buf) {
     if (!seen || q === lastNoted) return;
     lastNoted = q;
     const s = safeText(q, LIMITS.pathText);
+    // Kısaltılan ya da karakteri değiştirilen yol başka bir yolla aynı görünebilir: liste aslına sadık değildir.
+    if (s !== q) out.pathsTruncated = true;
     if (seen.has(s)) return;
     if (seen.size >= LIMITS.observedPaths || seenBytes + s.length + 3 > LIMITS.pathsBytes) { out.pathsTruncated = true; return; }
     seen.add(s); seenBytes += s.length + 3;
@@ -293,6 +304,7 @@ function requestBody(rules, route, buf) {
     if (!b.observe.has(p)) return;
     const list = out.observed[p] || (out.observed[p] = []);
     const s = typeof v === 'string' ? safeText(v) : v;
+    if (s !== v) out.observedTruncated = true;
     if (list.includes(s)) return;
     const cost = (typeof s === 'string' ? s.length : 8) + 3;
     // Sığmayan değer sessizce düşmez: kayıt eksik olduğunu söyler.
@@ -338,7 +350,8 @@ function requestBody(rules, route, buf) {
   // Yürüyüş sırası anlam taşımaz: kayıt aynı gövde için hep aynı çıksın diye değerler sıralanır.
   for (const list of Object.values(out.observed)) list.sort((x, y) => (String(x) < String(y) ? -1 : String(x) > String(y) ? 1 : 0));
   if (seen) { out.paths = [...seen].sort(); out.pathsTruncated = Boolean(out.pathsTruncated); }
-  if (!out.reason && !record) out.replacement = Buffer.from(JSON.stringify(root), 'utf8');
+  // Çok derin bir gövde yeniden yazılamaz (JSON.stringify özyinelemelidir): beklenen bir ret nedenidir, hata değil.
+  if (!out.reason && !record) { try { out.replacement = Buffer.from(JSON.stringify(root), 'utf8'); } catch { fail('body_too_deep'); } }
   return out;
 }
 

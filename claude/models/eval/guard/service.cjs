@@ -72,11 +72,19 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
   const unauthenticated = () => ({ code: grpc.status.UNAUTHENTICATED, details: 'unauthenticated' });
   // Satır sınırı aşılırsa ayrıntı alanları atılır ve satır yine yazılır: sığmayan ayrıntı isteği kayıtsız bırakmaz.
   const put = (id, out) => {
-    try { record.write(id, out); } catch (e) {
-      if (!e || e.code !== 'LINE_TOO_LARGE') throw e;
-      const { paths, observed, header_names, trailer_names, ancestors, headers, fields, detail, ...rest } = out;
-      record.write(id, { ...rest, line_truncated: true });
-    }
+    const tooLarge = e => { if (!e || e.code !== 'LINE_TOO_LARGE') throw e; };
+    try { record.write(id, out); return; } catch (e) { tooLarge(e); }
+    const { paths, observed, header_names, trailer_names, ancestors, headers, detail, ...rest } = out;
+    try { record.write(id, { ...rest, line_truncated: true }); return; } catch (e) { tooLarge(e); }
+    // Yanıt satırının sınırı daha sıkıdır: son çare olarak yanıttan okunan alanlar da atılır.
+    const { fields, unavailable, ...small } = rest;
+    record.write(id, { ...small, line_truncated: true });
+  };
+
+  // Yazılamayan satır için kalıcı işaret bırakılır; o da yazılamazsa yalnızca günlüğe düşer.
+  const lost = (id, what, e) => {
+    log('record write failed: ' + safeText(e && e.message, 120));
+    try { if (record.noteDropped) record.noteDropped(id, what); } catch (e2) { log('record marker failed: ' + safeText(e2 && e2.message, 120)); }
   };
 
   function describe(call, cb) {
@@ -202,7 +210,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       if (ev.session_end) {
         if (s && !decided && s.sandboxId !== undefined) {
           try { put(s.sandboxId, { kind: 'request_end', request_id: (s.base || {}).request_id, reason: lower(ev.session_end.reason) }); }
-          catch (e) { log('record write failed: ' + safeText(e.message, 120)); }
+          catch (e) { lost(s.sandboxId, 'request_end', e); }
         }
         finish();
       }
@@ -215,7 +223,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         if (!decided && s && line) {
           decided = true;
           try { put(s.sandboxId, { kind: 'request', ...(s.base || {}), ...line, decision: 'deny', reason: 'guard_error' }); }
-          catch (e2) { log('record write failed: ' + safeText(e2 && e2.message, 120)); }
+          catch (e2) { lost(s.sandboxId, 'request', e2); }
         }
         if (!ended) { try { stream.write({ deny: { diagnostics: { reason_code: 'guard_error' } } }); } catch { /* akış kapanmış */ } finish(); }
       }
@@ -250,7 +258,7 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       written = true;
       const out = { kind: 'response', ...s.base, ...line, body: mode, bytes, end: how };
       if (rd) { try { rd.end(); } catch { /* okuyucu hatası kayda reader_failed olarak girer */ } out.fields = rd.fields(); }
-      try { put(s.sandboxId, out); } catch (e) { log('record write failed: ' + safeText(e.message, 120)); }
+      try { put(s.sandboxId, out); } catch (e) { lost(s.sandboxId, 'response', e); }
     };
     const onEvent = ev => {
       if (ev.preflight) {
