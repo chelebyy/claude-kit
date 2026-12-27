@@ -3873,10 +3873,11 @@ test('denetim servisi: gateway girdiyi istenenden farklı bildirirse aday hiç b
   const g = guardSetup();
   try {
     const go = extra => runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir, ...extra }, { ...GUARD_LINUX, guard: g.guard }, GUARD_ARGS);
-    // Boş bir dışlama listesi eklenmiş biçim aynı şeyi söyler: kabul edilir.
+    // Boş bir dışlama listesi eklenmiş biçim aynı şeyi söyler: kabul edilir. name alanı olmayan biçim de (gönderildiği gibi).
     assert.strictEqual(go({ FAKE_OS_GUARD: 'defaults' }).r.pass, true);
+    assert.strictEqual(go({ FAKE_OS_GUARD: 'no-name' }).r.pass, true);
     // Hata davranışı ya da sıra geri okunmuyorsa gateway'in varsayılanı geçerlidir ve o bilinmiyor: aday başlatılmaz.
-    const refused = { drop: /no network_middlewares section/, open: /does not fail closed/, 'no-on-error': /does not fail closed/, 'no-order': /another order/, 'other-order': /another order/,
+    const refused = { drop: /no network_middlewares section/, open: /does not fail closed/, 'no-on-error': /does not fail closed/, 'no-order': /another order/, 'other-order': /another order/, 'other-name': /another name/,
       exclude: /excludes endpoints/, 'other-rule': /another rule/, 'extra-field': /unexpected field/ };
     for (const [mode, why] of Object.entries(refused)) {
       const { r, calls, boxes } = go({ FAKE_OS_GUARD: mode });

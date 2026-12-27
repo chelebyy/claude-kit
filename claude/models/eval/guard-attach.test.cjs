@@ -112,8 +112,15 @@ test('geri okunan girdi: aynısı ve varsayılanları doldurulmuş hali kabul ed
     [(c => { delete c[ENTRY].endpoints; return c; })(copy()), /unexpected endpoint fields/],
     [(c => { c[ENTRY].enabled = false; return c; })(copy()), /unexpected field/],
     [{ [ENTRY]: null }, /unexpected field/],
+    // name alanı yalnızca girdinin kendi anahtarını yineliyorsa kabul edilir.
+    [(c => { c[ENTRY].name = 'someone-else'; return c; })(copy()), /another name/],
+    [(c => { c[ENTRY].name = 7; return c; })(copy()), /another name/],
+    [(c => { c[ENTRY].name = null; return c; })(copy()), /another name/],
   ];
   for (const [got, why] of cases) assert.match(String(attachedProblem(got, want)), why);
+  // Gerçek gateway'in geri bildirdiği biçim (OpenShell 0.1.10, canlı görüldü): gönderilen alanlar ve girdinin anahtarını
+  // yineleyen bir name alanı.
+  assert.strictEqual(attachedProblem((c => { c[ENTRY].name = ENTRY; return c; })(copy()), want), null);
 });
 
 test('kayıt klasörü: mutlak, var olan, bu kullanıcıya ait ve başkasına kapalı bir klasör olmalı', () => {

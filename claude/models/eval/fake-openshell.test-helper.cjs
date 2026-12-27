@@ -221,14 +221,17 @@ function sandbox(a) {
     if (process.env.FAKE_OS_NET === 'tls-skip' && m.provider) Object.values(net)[0].endpoints[0].tls = 'skip';
     if (process.env.FAKE_OS_NET === 'tcp' && m.provider) Object.values(net)[0].endpoints[0].protocol = 'tcp';
     // FAKE_OS_GUARD: gateway'in politikadaki denetim girdisini (network_middlewares) geri bildirme biçimleri. Varsayılan:
-    // gönderildiği gibi. drop: hiç bildirmez; defaults: boş bir exclude listesi ekler; no-on-error: on_error alanını
+    // gerçek gateway'in yaptığı gibi (OpenShell 0.1.10, canlı görüldü 2026-12-27): gönderilen alanlar ve girdinin
+    // anahtarını yineleyen bir name alanı. no-name: name alanı yok (gönderildiği gibi); other-name: name başka bir ad;
+    // drop: hiç bildirmez; defaults: boş bir exclude listesi ekler; no-on-error: on_error alanını
     // bildirmez; no-order / other-order: sırayı bildirmez ya da değiştirir; open: fail_open; exclude: bir makineyi
     // dışlar; other-rule: başka bir kural; extra-field: bilinmeyen bir alan.
     let policy = m.policy;
     const g = process.env.FAKE_OS_GUARD;
-    if (policy.network_middlewares && g) {
+    if (policy.network_middlewares) {
       const mw = JSON.parse(JSON.stringify(policy.network_middlewares));
       const e = mw[Object.keys(mw)[0]];
+      if (g !== 'no-name') e.name = g === 'other-name' ? 'someone-else' : Object.keys(mw)[0];
       if (g === 'defaults') e.endpoints.exclude = [];
       if (g === 'no-on-error') delete e.on_error;
       if (g === 'no-order') delete e.order;

@@ -92,8 +92,9 @@ function policyEntry({ name, spec, hosts }) {
   return { [ENTRY]: { middleware: name, order: 10, on_error: 'fail_closed', config: spec, endpoints: { include: [...hosts] } } };
 }
 
-// Gateway'in geri bildirdiği network_middlewares bölümü istenenle aynı şeyi söylüyor mu? Biçim 0.1.10'da canlı
-// görülmedi; bu yüzden alan alan ve kapalı okunur: bilinmeyen bir anahtar, başka bir servis, başka bir sıra, başka bir
+// Gateway'in geri bildirdiği network_middlewares bölümü istenenle aynı şeyi söylüyor mu? Canlıda bir kez görülen
+// biçim (OpenShell 0.1.10, vm sürücüsü, 2026-12-27): gönderilen alanlar aynen, artı girdinin anahtarını yineleyen bir
+// `name` alanı. Tek gözlem olduğu için alan alan ve kapalı okunur: bilinmeyen bir anahtar, başka bir servis, başka bir sıra, başka bir
 // kural, eksik ya da fazla makine, boş olmayan bir dışlama listesi, fail_closed dışında ya da hiç yazılmamış bir hata
 // davranışı (yazılmamışsa gateway'in varsayılanı geçerlidir ve o bilinmiyor) uyuşmazlıktır. Uyuşuyorsa null döner.
 function attachedProblem(readBack, want) {
@@ -102,7 +103,9 @@ function attachedProblem(readBack, want) {
   if (keys.length !== 1 || keys[0] !== ENTRY) return 'the sandbox policy does not carry exactly the one guard entry';
   const got = readBack[ENTRY];
   const w = want[ENTRY];
-  if (!isObj(got) || !Object.keys(got).every(k => ['middleware', 'order', 'on_error', 'config', 'endpoints'].includes(k))) return 'the guard entry has an unexpected field';
+  if (!isObj(got) || !Object.keys(got).every(k => ['name', 'middleware', 'order', 'on_error', 'config', 'endpoints'].includes(k))) return 'the guard entry has an unexpected field';
+  // name: gateway girdinin anahtarını bu alanda yineler; başka bir değer başka bir girdiyi anlatır.
+  if (Object.hasOwn(got, 'name') && got.name !== ENTRY) return 'the guard entry carries another name';
   if (got.middleware !== w.middleware) return 'the guard entry names another service';
   if (got.order !== w.order) return 'the guard entry has another order';
   if (got.on_error !== 'fail_closed') return 'the guard entry does not fail closed';
