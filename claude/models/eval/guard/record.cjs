@@ -38,7 +38,7 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
   // dosya -> yanıt satırı beklenen (kabul edilmiş) istek sayısı
   const pending = new Map();
   // Testler yazma ve eşitleme çağrılarını değiştirebilsin diye ayrı tutulur.
-  const io = { writeSync: fs.writeSync, fdatasyncSync: fs.fdatasyncSync,
+  const io = { writeSync: fs.writeSync, fdatasyncSync: fs.fdatasyncSync, ftruncateSync: fs.ftruncateSync,
     // Yeni oluşturulan dosyanın klasör girdisi de diske inmelidir; yoksa güç kesintisinde dosyanın kendisi kaybolabilir.
     // Windows'ta klasör açılıp eşitlenemez; orada bu adım atlanır.
     syncDir() {
@@ -47,6 +47,13 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
     } };
   const open = file => fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), 0o600);
+  // Yarım kalan satırı geri alır. Windows'ta yalnızca ekleme izniyle (O_APPEND) açılan tanıtıcı dosyayı kısaltamaz;
+  // kısaltma olmadıysa dosya yazma izniyle ayrıca açılıp kısaltılır. O da olmazsa hata fırlatır.
+  const rollback = (fd, file, size) => {
+    try { io.ftruncateSync(fd, size); if (fs.fstatSync(fd).size === size) return; } catch { /* ikinci yol aşağıda */ }
+    const fd2 = fs.openSync(file, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0));
+    try { io.ftruncateSync(fd2, size); } finally { fs.closeSync(fd2); }
+  };
   return {
     dir,
     fileFor,
@@ -76,7 +83,7 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
           io.fdatasyncSync(fd);
           if (before === 0) io.syncDir();
         } catch (e) {
-          try { fs.ftruncateSync(fd, before); } catch { /* geri alınamadı: hata yine çağırana gider */ }
+          try { rollback(fd, file, before); } catch { /* geri alınamadı: hata yine çağırana gider */ }
           throw e;
         }
       } finally { fs.closeSync(fd); }

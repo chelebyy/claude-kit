@@ -229,6 +229,31 @@ test('kayıt: yazma yarıda kalırsa hata verir ve yarım satır dosyada kalmaz'
   assert.deepStrictEqual(fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l).kind), ['request', 'response']);
 });
 
+test('kayıt: ekleme tanıtıcısı dosyayı kısaltamıyorsa (Windows) yarım satır ikinci bir tanıtıcıyla geri alınır', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir);
+  rec.write('sb-1', { kind: 'request' });
+  const file = path.join(dir, 'sb-1.jsonl');
+  const before = fs.readFileSync(file, 'utf8');
+  const realTruncate = rec.io.ftruncateSync;
+  const realWrite = rec.io.writeSync;
+  const halfWrite = () => { let first = true; rec.io.writeSync = (fd, buf, off) => { if (first) { first = false; return realWrite(fd, buf, off, 5); } return 0; }; };
+  // İlk kısaltma çağrısı (ekleme tanıtıcısı) Windows'taki gibi reddedilir.
+  let calls = 0;
+  rec.io.ftruncateSync = (fd, n) => { if (++calls === 1) throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return realTruncate(fd, n); };
+  halfWrite();
+  assert.throws(() => rec.write('sb-1', { kind: 'response' }), /short write/);
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  // İlk kısaltma çağrısı hata vermeden hiçbir şey yapmazsa da yarım satır kalmaz.
+  calls = 0;
+  rec.io.ftruncateSync = (fd, n) => { if (++calls === 1) return undefined; return realTruncate(fd, n); };
+  halfWrite();
+  assert.throws(() => rec.write('sb-1', { kind: 'response' }), /short write/);
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+});
+
 test('kayıt: satır diske eşitlenmeden yazma başarı sayılmaz', () => {
   const dir = path.join(tmp(), 'rec');
   const rec = openRecord(dir);
