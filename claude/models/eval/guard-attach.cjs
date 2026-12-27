@@ -35,8 +35,9 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x
 // bir '${…}' değeri hatadır (yanlış yazılmış bir yer tutucu, hiçbir isteğin taşımadığı bir değeri sabitlerdi). Kural
 // açıkken ('enforce') en az bir model yolu olmalı ve her model yolunda gövdenin 'model' alanı tam olarak ["${model}"]
 // değerine sabitlenmiş ve zorunlu olmalıdır (iki sağlayıcının model isteğinde de model bu alandadır): başka bir modele
-// ya da başka bir alana sabitlenmiş, ya da model uç noktasını yan yol sayan bir kuralla hiçbir sandbox açılmaz.
-// Hata iletileri dosyanın içeriğini taşımaz.
+// ya da başka bir alana sabitlenmiş, ya da hiç model yolu olmayan bir kuralla hiçbir sandbox açılmaz. Denetim yalnızca
+// model yollarına bakar: modele başka bir adresten (başka makine, başka yol yazımı) ulaşan gövdesi serbest bir yan
+// yolu yakalamaz. Hata iletileri dosyanın içeriğini taşımaz.
 // Dönüş: { spec (doldurulmuş), mode, digest (dosyanın özeti), modelRoutes (model yollarının kimlikleri), hosts }.
 function loadRules(file, { model, effort }) {
   let raw;
@@ -120,6 +121,9 @@ function attachedProblem(readBack, want) {
 // kimliği { dev, ino }; kayıt okunurken aynı klasör olduğu bununla yeniden sınanır (readRecord dirState).
 function recordDirState(dir) {
   if (typeof dir !== 'string' || !path.isAbsolute(dir)) return { problem: 'must be an absolute path' };
+  // "." ve ".." bileşenleri reddedilir: path.resolve "bağlantı/.." yazımını metin olarak sadeleştirir, çekirdek ise
+  // yolu bağlantının içinden çözer; denetlenen yol ile okunan yol ayrışırdı.
+  if (dir.split(process.platform === 'win32' ? /[\\/]+/ : /\/+/).some(part => part === '.' || part === '..')) return { problem: 'must not contain a "." or ".." component' };
   // path.resolve sondaki bölüyü atar: "bağlantı/" yazımı lstat'ın bağlantıyı izlemesine yol açmasın.
   const clean = path.resolve(dir);
   let st, real;
@@ -139,7 +143,7 @@ function recordDirState(dir) {
       if (p === path.dirname(p)) break;
     }
   }
-  return { dev: st.dev, ino: st.ino };
+  return { dev: st.dev, ino: st.ino, path: clean };
 }
 const recordDirProblem = dir => recordDirState(dir).problem || null;
 
@@ -212,6 +216,8 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   if (dirState) {
     const now = recordDirState(dir);
     if (now.problem || now.dev !== dirState.dev || now.ino !== dirState.ino) return { found: false, problem: 'folder_changed' };
+    // Bundan sonraki her okuma denetlenen yolun kendisiyle yapılır.
+    dir = now.path;
   }
   const at = locate(dir, { id, name });
   if (at.problem) return { found: false, problem: at.problem };

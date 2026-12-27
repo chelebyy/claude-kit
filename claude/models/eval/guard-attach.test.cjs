@@ -138,6 +138,9 @@ test('kayıt klasörü: mutlak, var olan, bu kullanıcıya ait ve başkasına ka
     const via = path.join(d, 'via'); fs.symlinkSync(d, via);
     assert.match(String(recordDirProblem(path.join(via, 'good'))), /symbolic link/);
     assert.strictEqual(recordDirProblem(good + '/'), null);
+    // "bağlantı/.." yazımı: yol sadeleştirilince bağlantı görünmez olur, ama çekirdek yolu bağlantının içinden çözer.
+    assert.match(String(recordDirProblem(toGood + '/../good')), /"\." or "\.\." component/);
+    assert.match(String(recordDirProblem(d + '/./good')), /"\." or "\.\." component/);
   }
 });
 
@@ -262,6 +265,11 @@ test('kayıt: sınırı aşan liste ve toplam işaretlenir; beklenmeyen türde a
   for (let i = 0; i < 40; i++) text += line({ kind: 'request', request_id: 'q' + i, decision: 'deny', reason: 'neden-' + i });
   text += line({ kind: 'request', request_id: 'x', decision: 'deny', reason: { a: 1 } }) + line({ kind: 'response', request_id: 7, end: ['x'], fields: 'metin' });
   fs.writeFileSync(path.join(d, 'id-1.jsonl'), text);
+  // Metin olmayan bir neden ya da bitiş türü metne çevrilip anahtar yapılmaz ("[object Object]" gibi): "(invalid)" sayılır.
+  fs.writeFileSync(path.join(d, 'id-3.jsonl'), line({ kind: 'request', request_id: 'x', decision: 'deny', reason: { a: 1 } }) + line({ kind: 'request', request_id: 'y', decision: 'deny', reason: 7 }) +
+    line({ kind: 'response', request_id: 'x', end: ['x'] }) + line({ kind: 'response', request_id: 'y' }));
+  const odd = readRecord(d, { id: 'id-3', name: 'mev-aa-1' });
+  assert.deepStrictEqual([odd.requests.reasons, odd.responses.byEnd], [{ '(invalid)': 2 }, { '(invalid)': 1, '(none)': 1 }]);
   const r = readRecord(d, { id: 'id-1', name: 'mev-aa-1' });
   assert.deepStrictEqual([r.responses.models.length, r.responses.modelsTruncated], [16, true]);
   // Güvenli tamsayı aralığını aşan toplam yanlış bir sayı olarak yazılmaz.
