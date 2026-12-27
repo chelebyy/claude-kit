@@ -86,8 +86,12 @@ test('başlıksız yanıt: baştaki BOM ayrıştırıcıya verilmez; olay akış
     // sonraki satırları olay akışına benzese de.
     for (const pre of [' ', '\t', '\n  ', '  id: 1\n']) assert.deepStrictEqual(feed(reader('openai-responses', ''), pre + dataFirst, size), unread, JSON.stringify(pre) + ' ' + size);
   }
-  // Sıkıştırılmış (çözülmemiş) bir gövde hiçbir başa benzemez.
-  assert.deepStrictEqual(feed(reader('openai-responses', ''), Buffer.from([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3]).toString('latin1'), 4), unread);
+  // Sıkıştırılmış (çözülmemiş) bir gövde hiçbir başa benzemez. Ham baytlar verilir (feed bir Buffer'ı olduğu gibi kopyalar).
+  for (const magic of [[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3], [0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58]]) {
+    const raw = Buffer.concat([Buffer.from(magic), Buffer.from(dataFirst)]);
+    assert.ok(Buffer.from(raw).subarray(0, magic.length).equals(Buffer.from(magic)));
+    for (const size of [1, 4, 4096]) assert.deepStrictEqual(feed(reader('openai-responses', ''), raw, size), unread, magic[0] + ' ' + size);
+  }
 });
 
 test('başlıksız yanıt: karar yalnızca ilk 512 bayta bakar ve parçalanmaya bağlı değildir', () => {
