@@ -148,8 +148,10 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
       const code = reason && REASON.test(reason) ? reason : reason ? 'denied' : null;
       const out = { kind: 'request', ...s.base, ...line, decision: code && !recordOnly ? 'deny' : 'allow' };
       if (code) { out[recordOnly ? 'would_deny' : 'reason'] = code; if (detail) out.detail = safeText(detail, 160); }
+      // Yazılamayan istek satırı için de kalıcı işaret bırakılır: reddedilen bu isteğin kayıtta satırı olmaz, kaydın
+      // eksik olduğu yalnızca işaretten anlaşılır.
       try { put(s.sandboxId, out); } catch (e) {
-        log('record write failed: ' + safeText(e.message, 120));
+        lost(s.sandboxId, 'request', e);
         stream.write({ deny: { diagnostics: { reason_code: 'record_failed' } } }); finish(); return;
       }
       if (code && !recordOnly) { stream.write({ deny: { diagnostics: { reason_code: code } } }); finish(); } else pass();

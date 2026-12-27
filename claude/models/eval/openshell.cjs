@@ -9,6 +9,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
+const guardAttach = require('./guard-attach.cjs');
 
 // Sandbox içindeki yollar (mikro VM'de çalışma klasörü her zaman /sandbox).
 const SB_ROOT = '/sandbox';
@@ -410,7 +411,9 @@ class OpenShellSession {
 
   // o: { distro (yalnızca Windows/WSL), image, provider, agent ('codex' varsayılan ya da 'claude'), accountId (yalnızca
   //      Codex adayı için), platform (testler; varsayılan process.platform), spawn (testler), stageRoot (testler: yerel
-  //      klasör), toHost (testler), marginMs, deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki başlatma betiği) }
+  //      klasör), toHost (testler), marginMs, deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki başlatma betiği),
+  //      guard (isteğe bağlı; yoksa hiçbir şey değişmez): { name (gateway'e kayıtlı denetim servisinin adı), rules
+  //      (guard-attach.cjs loadRules sonucu), recordDir (servisin kayıt klasörü) }, recordSettleMs (testler) }
   // Hesap kimliği aday sandbox'ına birebir verilir (komut satırında değil: --env-from ile CLI'nin ortamından; WSL'de
   // WSLENV ile), kayıtlardan gizlenir ve sonuç kimliğine yalnızca izi (HMAC) yazılır.
   constructor(o) {
@@ -442,6 +445,13 @@ class OpenShellSession {
     this.live = new Set();
     this.root = null;
     this.wslHome = null;
+    // Denetim servisi: aday sandbox'ının politikasına bağlanır ve koşudan sonra kaydı sayılır. Kayıt klasörü çalıştırıcının
+    // dosya sisteminden okunur; WSL'de servis başka bir dosya sisteminde çalışırdı, bu yüzden yalnızca Linux'ta.
+    if (o.guard && this.host !== 'linux') throw new Error('the guard option only applies on Linux (OpenShell and the guard service on the same machine)');
+    this.guard = o.guard || null;
+    this.guardPolicy = null;
+    this.prof = null;
+    this.recordSettleMs = o.recordSettleMs === undefined ? 300 : o.recordSettleMs;
   }
 
   call(argv, opts = {}) {
@@ -504,17 +514,48 @@ class OpenShellSession {
     return { ...process.env, CODEX_ACCOUNT_ID: this.#accountId, WSLENV: wslenv + 'CODEX_ACCOUNT_ID' };
   }
 
+  // Sağlayıcının profili (bir kez okunur). Okunamazsa hata fırlatır.
+  profile() {
+    if (this.prof) return this.prof;
+    const pg = this.cli(['provider', 'get', this.provider]);
+    const type = /^\s*Type:\s*(\S+)\s*$/m.exec(pg.stdout);
+    if (pg.error || pg.status !== 0 || !type) throw new Error('provider get ' + this.provider + ' (' + this.why(pg) + ')');
+    const pe = this.cli(['profile', 'export', type[1], '-o', 'json']);
+    let prof = null;
+    try { prof = JSON.parse(pe.stdout); } catch {}
+    if (pe.error || pe.status !== 0 || !prof || typeof prof !== 'object') throw new Error('profile export ' + type[1]);
+    delete prof.resource_version;
+    this.prof = { type: type[1], prof };
+    return this.prof;
+  }
+
+  // Aday sandbox'ının politikası. Denetim servisi istenmediyse taban politikadır. İstendiyse servis, sağlayıcı profilinin
+  // açtığı bütün makinelere bağlanır (bağlanmayan bir makineye giden istek hiç denetlenmezdi); kuralın adını yazdığı
+  // ama profilin açmadığı bir makine hatadır (o yol hiç kullanılamazdı: büyük olasılıkla yanlış kural dosyası).
+  candidatePolicy() {
+    if (!this.guard) return POLICIES.candidate;
+    if (!this.guardPolicy) {
+      const hosts = guardAttach.profileHosts(this.profile().prof);
+      const outside = this.guard.rules.hosts.filter(h => !hosts.includes(h));
+      if (outside.length) throw new Error('the guard rule names a host the provider profile does not open (' + outside[0] + ')');
+      this.guardPolicy = { ...basePolicy(), network_middlewares: guardAttach.policyEntry({ name: this.guard.name, spec: this.guard.rules.spec, hosts }) };
+    }
+    return this.guardPolicy;
+  }
+
   // Sandbox oluşturur ve Ready olduğunu, istenen politikayla (gateway-global bir politika olmadan) açıldığını doğrular.
   // Hesap kimliği komut satırına girmez: --env-from ile CLI sürecinin ortamından (WSL'de WSLENV ile) okunur.
   // Silindiği doğrulanamayan bir aday sandbox'ından sonra (halted) yeni sandbox açılmaz.
   create(policyKey, withProvider, sleepSec) {
     if (this.halted) throw new Error('OpenShell: ' + this.halted + '; no further sandboxes are started');
     const from = this.resolveImage();
+    const guarded = policyKey === 'candidate' && Boolean(this.guard);
+    const wanted = policyKey === 'candidate' ? this.candidatePolicy() : POLICIES[policyKey];
     const name = 'mev-' + this.runId + '-' + (++this.seq);
     const dir = this.stageRoot() + '/' + name;
     fs.mkdirSync(this.toHost(dir), { recursive: true });
     const pol = dir + '/policy.yaml';
-    fs.writeFileSync(this.toHost(pol), policyText(POLICIES[policyKey]));
+    fs.writeFileSync(this.toHost(pol), policyText(wanted));
     const args = ['sandbox', 'create', '--name', name, '--from', from, '--policy', pol,
       '--label', 'model-eval-run=' + this.runId, '--no-tty', '--detach', '--no-auto-providers',
       ...(withProvider ? ['--provider', this.provider, ...(this.kind.envFrom ? ['--env-from', this.kind.envFrom] : [])] : []),
@@ -534,9 +575,18 @@ class OpenShellSession {
     if (!j || j.phase !== 'Ready') return { ...box, error: 'sandbox is not ready (' + (j ? String(j.phase).slice(0, 40) : 'status unreadable') + ')' };
     // Okunan politika etkin politikadır: istenen taban politika ve sağlayıcı varsa yalnızca onun katmanı
     // (_provider_*, yalnızca imajdaki aday ikilisi için: codex ya da claude); sağlayıcısız sandbox'ta hiçbir ağ kuralı yok.
-    const { network_policies: net, ...base } = (j.policy && typeof j.policy === 'object') ? j.policy : {};
+    // Denetim servisi istendiyse onun bölümü ayrıca, alan alan karşılaştırılır (guard-attach.cjs attachedProblem);
+    // istenmediyse böyle bir bölüm taban politikadan fark sayılır.
+    const { network_policies: net, ...rest } = (j.policy && typeof j.policy === 'object') ? j.policy : {};
+    const { network_middlewares: attached, ...withoutGuard } = rest;
+    const base = guarded ? withoutGuard : rest;
     if (j.policy_source !== 'sandbox' || canon(base) !== canon(POLICIES[policyKey])) {
       return { ...box, error: 'the sandbox policy differs from the requested policy (is a gateway-global policy active?)' };
+    }
+    if (guarded) {
+      const problem = guardAttach.attachedProblem(attached, wanted.network_middlewares);
+      if (problem) return { ...box, error: 'the guard is not attached as requested (' + problem + ')' };
+      box.id = typeof j.id === 'string' ? j.id : null;
     }
     const layers = Object.entries(net && typeof net === 'object' ? net : {});
     // Tam olarak bir katman ve o da seçilen sağlayıcının (başka bir _provider_* katmanı başka uç noktalar açabilirdi).
@@ -544,6 +594,12 @@ class OpenShellSession {
     const providerOnly = layers.length === 1 && layers.every(([k, v]) => k === ownLayer && v && Array.isArray(v.binaries) &&
       v.binaries.length > 0 && v.binaries.every(b => b && b.path === this.kind.binary));
     if (withProvider ? !providerOnly : layers.length) return { ...box, error: 'the sandbox has unexpected network rules' };
+    // Sağlayıcının bu sandbox'ta açtığı her makine denetim servisine bağlı olmalı.
+    if (guarded) {
+      const bound = wanted.network_middlewares[guardAttach.ENTRY].endpoints.include;
+      const eps = layers[0][1].endpoints;
+      if (!Array.isArray(eps) || !eps.length || !eps.every(e => e && bound.includes(e.host))) return { ...box, error: 'the provider opens a host the guard is not bound to' };
+    }
     return box;
   }
 
@@ -657,7 +713,25 @@ class OpenShellSession {
         if (res) res.cleanupError = err;
       }
     }
+    // İstek kaydı sandbox silindikten sonra sayılır: geride kalan bir süreç o ana kadar istek gönderebilir.
+    if (this.guard && holder.box && res && !res.envError) res.requestRecord = this.recordFacts(holder.box, !res.cleanupError);
     return res;
+  }
+
+  // O sandbox'ın istek kaydından sayılar (guard-attach.cjs readRecord); final: sandbox'ın silindiği doğrulandı mı.
+  // Servis yanıt satırını akış kapanırken yazar: silinen sandbox'ın son satırları biraz sonra düşebilir, bu yüzden dosya
+  // iki okumada aynı kalana kadar (en çok on kez) yeniden okunur.
+  recordFacts(box, final) {
+    const read = () => guardAttach.readRecord(this.guard.recordDir, { id: box.id, name: box.name, modelRoutes: this.guard.rules.modelRoutes });
+    let facts = read();
+    for (let i = 0; i < 10; i++) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, this.recordSettleMs);
+      const again = read();
+      const same = again.found === facts.found && again.digest === facts.digest;
+      facts = again;
+      if (same) break;
+    }
+    return { ...facts, final };
   }
 
   // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.
@@ -826,19 +900,18 @@ class OpenShellSession {
       image: { ref: this.image, id },
       // Hangi değerlendirme girişiyle ölçüldü: kimliğin kendisi değil, geri çevrilemez izi.
       account: this.#accountId ? { fingerprint: crypto.createHmac('sha256', ACCOUNT_FP_KEY).update(this.#accountId).digest('hex') } : null,
-      policies: { candidate: sha256(policyText(POLICIES.candidate)), check: sha256(policyText(POLICIES.check)), writeLayer: sha256(WRITE_LAYER_DIGEST_INPUT) },
+      policies: { candidate: null, check: sha256(policyText(POLICIES.check)), writeLayer: sha256(WRITE_LAYER_DIGEST_INPUT) },
       provider: null, imageTools: null };
     if (this.provider) {
-      const pg = this.cli(['provider', 'get', this.provider]);
-      const type = /^\s*Type:\s*(\S+)\s*$/m.exec(pg.stdout);
-      if (pg.error || pg.status !== 0 || !type) fail('provider get ' + this.provider + ' (' + this.why(pg) + ')');
-      const pe = this.cli(['profile', 'export', type[1], '-o', 'json']);
-      let prof = null;
-      try { prof = JSON.parse(pe.stdout); } catch {}
-      if (pe.error || pe.status !== 0 || !prof || typeof prof !== 'object') fail('profile export ' + type[1]);
-      delete prof.resource_version;
-      out.provider = { name: this.provider, profile: type[1], profileDigest: sha256(canon(prof)) };
+      let p;
+      try { p = this.profile(); } catch (e) { fail(e.message); }
+      out.provider = { name: this.provider, profile: p.type, profileDigest: sha256(canon(p.prof)) };
     }
+    // Aday politikasının özeti gerçekten gönderilen politikadandır (denetim servisi bağlıysa kuralıyla birlikte). Kural
+    // dosyası ya da profil uyuşmuyorsa çalıştırma burada, hiçbir aday sandbox'ı açılmadan durur.
+    try { out.policies.candidate = sha256(policyText(this.candidatePolicy())); } catch (e) { fail(e.message); }
+    // Denetim servisiyle ve servissiz ölçülen sonuçlar birbirine karışmaz: alan yalnızca servis bağlıyken vardır.
+    if (this.guard) out.guard = { middleware: this.guard.name, mode: this.guard.rules.mode, rulesDigest: this.guard.rules.digest };
     const box = this.create('check', false, 600);
     try {
       if (box.error) fail(box.error);

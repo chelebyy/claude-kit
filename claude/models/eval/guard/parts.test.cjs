@@ -351,6 +351,8 @@ test('kayıt: bir yanıt satırı yalnızca bir yer geri verir; araya giren redd
   assert.throws(() => { for (let i = 0; i < 500; i++) { rec.write('sb-1', { kind: 'request', decision: 'deny', i }); denied++; } }, e => e.code === 'RECORD_FULL');
   assert.ok(denied > 5, 'reddedilen satır ' + denied);
   assert.ok(fs.statSync(file).size <= 6000 - 4 * 300, 'bekleyen dört yanıtın yeri boş kalmalı');
+  // Alt sınır: gelen yanıt kendi yerini geri vermiştir; vermeseydi dosya beş yanıtlık yerin altında kalırdı.
+  assert.ok(fs.statSync(file).size > 6000 - 5 * 300, 'gelen yanıt ayrılan bir yeri geri vermeli');
   // Kalan dört yanıtın hepsi (sınırına kadar büyük olsa da) yazılır.
   for (let i = 0; i < 4; i++) rec.write('sb-1', { kind: 'response', pad: 'x'.repeat(220) });
   assert.ok(fs.statSync(file).size <= 6000);

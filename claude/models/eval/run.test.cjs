@@ -3734,3 +3734,220 @@ test('OpenShell klasör dökümü, gerçek find ile: geçersiz UTF-8 baytlı far
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+
+// --- Denetim servisinin bağlanması (--guard; varsayılan kapalı) ---
+const guardAttach = require('./guard-attach.cjs');
+const GUARD_RULES = { version: 1, mode: 'enforce', routes: [{ id: 'responses', host: 'chatgpt.com', method: 'POST', path: '/backend-api/codex/responses', kind: 'model',
+  response: 'openai-responses', body: { opaque: ['input'], paths: ['model'], pins: { model: ['${model}'] }, require: ['model'] } }] };
+// Sahte ortamda Linux'taki yol; kayıt dosyasının durulması beklenmez.
+const GUARD_LINUX = { platform: 'linux', distro: undefined, recordSettleMs: 0 };
+function guardSetup(spec = GUARD_RULES, run = { model: 'gpt-fake', effort: 'low' }) {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'model-eval-test-guard-'));
+  const recordDir = path.join(dir, 'record');
+  fs.mkdirSync(recordDir, { mode: 0o700 });
+  const file = path.join(dir, 'rules.json');
+  fs.writeFileSync(file, JSON.stringify(spec));
+  return { dir, recordDir, file, guard: { name: 'eval-guard', rules: guardAttach.loadRules(file, run), recordDir }, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+const created = entries => entries.filter(e => e.created);
+
+test('denetim servisi: --guard seçenekleri birlikte, yalnızca OpenShell arka ucunda ve Linux\'ta verilir', () => {
+  const g = guardSetup();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  try {
+    const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
+    const on = ['--backend', 'openshell', '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', home];
+    const guard = ['--guard', 'eval-guard', '--guard-rules', g.file, '--guard-record-dir', g.recordDir];
+    testHooks.platform = 'linux';
+    const a = runModule.parseArgs([...base, ...on, ...guard]);
+    assert.deepStrictEqual([a.guard, a.guardRules, a.guardRecordDir], ['eval-guard', g.file, g.recordDir]);
+    // Verilmezse hiçbir alan oluşmaz.
+    const off = runModule.parseArgs([...base, ...on]);
+    assert.deepStrictEqual([off.guard, off.guardRules, off.guardRecordDir, runModule.guardFor(off)], [undefined, undefined, undefined, null]);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--guard', 'eval-guard']), /birlikte verilir/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, ...guard.slice(0, 4)]), /birlikte verilir/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, ...guard.slice(2)]), /birlikte verilir/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--guard', 'openshell/regex', ...guard.slice(2)]), /kayıtlı bir servis adı/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, ...guard.slice(0, 4), '--guard-record-dir', 'kayit']), /--guard-record-dir: must be an absolute path/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, ...guard.slice(0, 4), '--guard-record-dir', path.join(g.dir, 'yok')]), /--guard-record-dir: does not exist/);
+    assert.throws(() => runModule.parseArgs([...base, ...guard]), /yalnızca --backend openshell/);
+    // Kural dosyası koşunun modeliyle okunur; hata dosyanın adını değil nedenini söyler.
+    assert.deepStrictEqual(runModule.guardFor(a).rules.spec.routes[0].body.pins.model, ['gpt-6.1-terra']);
+    const badRules = path.join(g.dir, 'bad.json');
+    fs.writeFileSync(badRules, JSON.stringify({ ...GUARD_RULES, routes: [{ ...GUARD_RULES.routes[0], body: { ...GUARD_RULES.routes[0].body, pins: { model: ['gpt-other'] } } }] }));
+    const b = runModule.parseArgs([...base, ...on, '--guard', 'eval-guard', '--guard-rules', badRules, '--guard-record-dir', g.recordDir]);
+    assert.throws(() => runModule.guardFor(b), /--guard-rules: route responses: an enforcing model route must pin/);
+    testHooks.platform = 'win32';
+    assert.throws(() => runModule.parseArgs([...base, ...on, ...guard]), /--guard yalnızca Linux/);
+  } finally {
+    delete testHooks.platform;
+    fs.rmSync(home, { recursive: true, force: true });
+    g.cleanup();
+  }
+});
+
+test('denetim servisi kapalıyken argümanlar ve ortam kaydı değişmez; açıkken Codex\'in istek sıkıştırması kapatılır ve ortam kaydı ayrılır', () => {
+  const g = guardSetup();
+  const env = osEnv(GUARD_LINUX);
+  try {
+    const off = osArgs(env.session);
+    const on = { ...osArgs(env.make({ guard: g.guard })), guard: 'eval-guard' };
+    const flag = ['--disable', 'enable_request_compression'];
+    const has = list => list.some((x, i) => x === flag[0] && list[i + 1] === flag[1]);
+    assert.strictEqual(has(runModule.openshellCodexArgs(off)), false);
+    assert.strictEqual(has(runModule.openshellCodexArgs(on)), true);
+    assert.deepStrictEqual(runModule.isolationRecord(off).args, runModule.OPENSHELL_CODEX_ISOLATION);
+    assert.deepStrictEqual(runModule.isolationRecord(on).args, [...runModule.OPENSHELL_CODEX_ISOLATION, ...flag]);
+    // Sonuç kimliği: servissiz oturumda alan hiç yok ve aday politikasının özeti taban politikanınki.
+    const idOff = off.openshell.identity();
+    assert.ok(!('guard' in idOff));
+    assert.strictEqual(idOff.policies.candidate, sha256hex(osb.policyText(osb.POLICIES.candidate)));
+    const idOn = on.openshell.identity();
+    assert.deepStrictEqual(idOn.guard, { middleware: 'eval-guard', mode: 'enforce', rulesDigest: g.guard.rules.digest });
+    assert.notStrictEqual(idOn.policies.candidate, idOff.policies.candidate);
+    assert.strictEqual(idOn.policies.candidate, sha256hex(osb.policyText(on.openshell.candidatePolicy())));
+    assert.strictEqual(idOn.policies.check, idOff.policies.check);
+    // Servisli ve servissiz sonuçlar aynı sonuç klasöründe birleşmez.
+    const diff = runModule.environmentDiff({ openshell: idOff, isolation: runModule.isolationRecord(off) }, { openshell: idOn, isolation: runModule.isolationRecord(on) });
+    assert.ok(diff.includes('openshell.guard') && diff.includes('openshell.policies') && diff.includes('isolation.args'), JSON.stringify(diff));
+    // Kimlik okunurken yalnızca kontrol politikasıyla bir sandbox açılır.
+    assert.ok(created(env.entries()).every(e => !e.policy.network_middlewares));
+    // Kayıt klasörünün yolu kimliğe girmez.
+    assert.ok(!JSON.stringify(idOn).includes(g.dir));
+  } finally { env.cleanup(); g.cleanup(); }
+});
+
+test('denetim servisi: aday sandbox\'ı denetim girdisiyle, kontrol sandbox\'ı girdisiz açılır; kaydın sayıları sonuca yazılır ve sonucu değiştirmez', () => {
+  const g = guardSetup();
+  try {
+    const plain = runOs('fix', 'fix-pagination', {}, GUARD_LINUX);
+    assert.strictEqual(plain.r.pass, true, JSON.stringify(plain.r));
+    assert.ok(!('requestRecord' in plain.r));
+    const { r, entries, boxes } = runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir }, { ...GUARD_LINUX, guard: g.guard });
+    assert.strictEqual(r.pass, true, JSON.stringify(r));
+    const made = created(entries);
+    assert.strictEqual(made.length, 2);
+    const entry = made[0].policy.network_middlewares[guardAttach.ENTRY];
+    assert.deepStrictEqual([entry.middleware, entry.on_error, entry.endpoints], ['eval-guard', 'fail_closed', { include: ['chatgpt.com'] }]);
+    assert.deepStrictEqual(entry.config.routes[0].body.pins.model, ['gpt-fake']);
+    const { network_middlewares: _mw, ...rest } = made[0].policy;
+    assert.deepStrictEqual(rest, osb.POLICIES.candidate);
+    assert.deepStrictEqual(made[1].policy, osb.POLICIES.check);
+    const rec = r.requestRecord;
+    assert.deepStrictEqual([rec.found, rec.locatedBy, rec.final, rec.lines], [true, 'id', true, 3]);
+    assert.deepStrictEqual(rec.requests, { total: 2, allowed: 1, denied: 1, wouldDeny: 0, reasons: { route_not_allowed: 1 } });
+    assert.deepStrictEqual(rec.modelRequests, { admitted: 1, unanswered: 0 });
+    assert.deepStrictEqual([rec.responses.total, rec.responses.models, rec.responses.usage], [1, ['gpt-fake'], { input_tokens: 10, output_tokens: 5 }]);
+    assert.ok(!JSON.stringify(r).includes(g.dir));
+    // Sonucun öteki alanları servissiz koşudakiyle aynıdır.
+    const strip = x => { const { requestRecord, durationMs, ...o } = x; return o; };
+    assert.deepStrictEqual(strip(r), strip(plain.r));
+    assert.deepStrictEqual(boxes, []);
+  } finally { g.cleanup(); }
+});
+
+test('denetim servisi: eksik, adla bulunan ya da hiç olmayan kayıt yalnızca bildirilir; deneme sonucu aynı kalır', () => {
+  const g = guardSetup();
+  try {
+    const go = extra => runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir, ...extra }, { ...GUARD_LINUX, guard: g.guard }).r;
+    const unanswered = go({ FAKE_OS_RECORD: 'unanswered' });
+    assert.deepStrictEqual([unanswered.pass, unanswered.requestRecord.modelRequests, unanswered.requestRecord.responses.total], [true, { admitted: 1, unanswered: 1 }, 0]);
+    const dropped = go({ FAKE_OS_RECORD: 'dropped' });
+    assert.deepStrictEqual([dropped.pass, dropped.requestRecord.dropped], [true, { present: true, lines: 1 }]);
+    const byName = go({ FAKE_OS_RECORD: 'by-name' });
+    assert.deepStrictEqual([byName.pass, byName.requestRecord.found, byName.requestRecord.locatedBy], [true, true, 'name']);
+    const none = go({ FAKE_OS_RECORD: 'none' });
+    assert.deepStrictEqual([none.pass, none.requestRecord], [true, { found: false, problem: 'not_found', final: true }]);
+    // Aday sandbox'ının silindiği doğrulanamadıysa kayıt hâlâ büyüyebilir: final false.
+    const kept = go({ FAKE_OS_DELETE: 'fail-candidate' });
+    assert.deepStrictEqual([kept.requestRecord.found, kept.requestRecord.final], [true, false]);
+  } finally { g.cleanup(); }
+});
+
+test('denetim servisi: gateway girdiyi istenenden farklı bildirirse aday hiç başlatılmaz', () => {
+  const g = guardSetup();
+  try {
+    const go = extra => runOs('fix', 'fix-pagination', { FAKE_OS_RECORD_DIR: g.recordDir, ...extra }, { ...GUARD_LINUX, guard: g.guard });
+    // Varsayılanları doldurulmuş biçim aynı şeyi söyler: kabul edilir.
+    assert.strictEqual(go({ FAKE_OS_GUARD: 'defaults' }).r.pass, true);
+    const refused = { drop: /no network_middlewares section/, open: /does not fail closed/, exclude: /excludes endpoints/, 'other-rule': /another rule/, 'extra-field': /unexpected field/ };
+    for (const [mode, why] of Object.entries(refused)) {
+      const { r, calls, boxes } = go({ FAKE_OS_GUARD: mode });
+      assert.strictEqual(r.pass, null, mode);
+      assert.match(r.environmentError, /the guard is not attached as requested/, mode);
+      assert.match(r.environmentError, why, mode);
+      assert.strictEqual(startExec(calls), undefined, mode + ': aday başlatılmamalı');
+      assert.ok(!('requestRecord' in r), mode);
+      assert.deepStrictEqual(boxes, [], mode);
+    }
+    // Sağlayıcının katmanı servise bağlanmamış bir makineyi de açıyorsa o makineye giden istek denetlenmezdi.
+    const wider = go({ FAKE_OS_NET: 'wider' });
+    assert.match(wider.r.environmentError, /the provider opens a host the guard is not bound to/);
+    assert.strictEqual(startExec(wider.calls), undefined);
+  } finally { g.cleanup(); }
+});
+
+test('denetim servisi: kural profilin açmadığı bir makineyi yazıyorsa hiçbir sandbox açılmadan durulur; WSL\'de bağlanmaz', () => {
+  const spec = { ...GUARD_RULES, routes: [...GUARD_RULES.routes, { id: 'api', host: 'api.openai.com', method: 'GET', path: '/v1/models', kind: 'side' }] };
+  const g = guardSetup(spec);
+  const env = osEnv(GUARD_LINUX);
+  try {
+    const s = env.make({ guard: g.guard });
+    assert.throws(() => s.identity(), /could not be recorded: the guard rule names a host the provider profile does not open \(api\.openai\.com\)/);
+    assert.deepStrictEqual(created(env.entries()), []);
+    assert.throws(() => env.make({ platform: 'win32', distro: 'Ubuntu', guard: g.guard }), /only applies on Linux/);
+  } finally { env.cleanup(); g.cleanup(); }
+});
+
+test('denetim servisi: uçtan uca çalıştırma (main): seçenekler özete ve aday komutuna yansır; yerel yollar hiçbir kayda girmez', () => {
+  const g = guardSetup(GUARD_RULES, { model: 'gpt-fake-model', effort: 'low' });
+  const env = osEnv(GUARD_LINUX);
+  const set = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-set-'));
+  const resultsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-results-'));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  const argvSaved = process.argv;
+  const logSaved = console.log;
+  try {
+    fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(set, 'fix-pagination'), { recursive: true });
+    fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
+    fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
+    testHooks.registryPath = path.join(codexHome, 'registry.json');
+    testHooks.platform = 'linux';
+    testHooks.recordSettleMs = 0;
+    let given = null;
+    testHooks.openshellSession = o => { given = o; return env.make(o); };
+    process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
+      '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', codexHome, '--tasks', set, '--results', resultsRoot,
+      '--guard', 'eval-guard', '--guard-rules', g.file, '--guard-record-dir', g.recordDir];
+    console.log = () => {};
+    withEnv({ FAKE_MODE: 'fix', FAKE_OS_RECORD_DIR: g.recordDir }, () => runModule.main());
+    console.log = logSaved;
+    assert.deepStrictEqual([given.guard.name, given.guard.recordDir, given.guard.rules.spec.routes[0].body.pins.model], ['eval-guard', g.recordDir, ['gpt-fake-model']]);
+    const dirs = fs.readdirSync(resultsRoot).filter(d => d !== 'runs.jsonl');
+    const out = path.join(resultsRoot, dirs[0]);
+    const s = JSON.parse(fs.readFileSync(path.join(out, 'summary.json'), 'utf8'));
+    assert.deepStrictEqual(s.environment.openshell.guard, { middleware: 'eval-guard', mode: 'enforce', rulesDigest: g.guard.rules.digest });
+    assert.deepStrictEqual(s.environment.isolation.args.slice(-2), ['--disable', 'enable_request_compression']);
+    assert.strictEqual(s.tasks[0].pass, true, JSON.stringify(s.tasks[0]));
+    assert.deepStrictEqual([s.tasks[0].requestRecord.found, s.tasks[0].requestRecord.modelRequests], [true, { admitted: 1, unanswered: 0 }]);
+    // Aday komutunda sıkıştırmayı kapatan bayrak var.
+    // (Kimlik okunurken başlatıcının özeti de alınır; aday komutu, modelin adını taşıyan çağrıdır.)
+    const start = sub(env.calls(), 'exec').find(c => c.includes(osb.IMAGE_START) && c.includes('gpt-fake-model'));
+    const at = start.indexOf('enable_request_compression');
+    assert.ok(at > 0 && start[at - 1] === '--disable', JSON.stringify(start));
+    // Kural dosyasının ve kayıt klasörünün yolu hiçbir sonuç dosyasına girmez.
+    const texts = [path.join(resultsRoot, 'runs.jsonl'), ...fs.readdirSync(out).map(f => path.join(out, f))].map(f => fs.readFileSync(f, 'utf8'));
+    for (const t of texts) assert.ok(!t.includes(g.dir), t.slice(0, 300));
+    assert.deepStrictEqual(env.boxes(), []);
+  } finally {
+    console.log = logSaved;
+    process.argv = argvSaved;
+    delete testHooks.platform;
+    delete testHooks.registryPath;
+    delete testHooks.openshellSession;
+    delete testHooks.recordSettleMs;
+    for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });
+    env.cleanup();
+    g.cleanup();
+  }
+});

@@ -578,6 +578,19 @@ test('yanıt satırı kendi sınırını aşarsa önce ayrıntı, sonra okunan a
   assert.deepStrictEqual(lines.map(l => [l.kind, l.route, l.end, l.line_truncated, 'fields' in l, 'headers' in l]), [['response', 'messages', 'complete', true, false, false]]);
 });
 
+test('istek satırı yazılamazsa istek reddedilir ve işaret bırakılır', () => {
+  const dropped = [];
+  const rec = { write() { throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' }); }, noteDropped(id, what) { dropped.push([id, what]); } };
+  const { h } = direct(rec);
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', pingPreflight(spec()));
+  assert.deepStrictEqual(st.out.map(m => m.deny && m.deny.diagnostics.reason_code), ['record_failed']);
+  // Reddedilen isteğin kayıtta satırı yoktur; kaydın eksik olduğu yalnızca bu işaretten anlaşılır.
+  assert.deepStrictEqual(dropped, [['sb-1', 'request']]);
+  assert.ok(st.closed);
+});
+
 test('istek sonu satırı yazılamazsa işaret bırakılır', () => {
   const dropped = [];
   const rec = { write() { throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' }); }, noteDropped(id, what) { dropped.push([id, what]); } };
