@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "mode": "record",
+  "routes": [
+    {
+      "id": "claude-messages",
+      "host": "api.anthropic.com",
+      "method": "POST",
+      "path": "/v1/messages",
+      "kind": "model",
+      "response": "anthropic",
+      "query": ["", "beta=true"],
+      "headers": {
+        "allow": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"],
+        "observe": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"]
+      },
+      "body": {
+        "paths": ["model", "max_tokens", "stream", "temperature", "top_p", "top_k", "service_tier", "speed", "inference_geo",
+          "thinking.type", "thinking.budget_tokens", "thinking.display", "output_config.effort", "output_config.format.type",
+          "tool_choice.type", "tool_choice.name", "tool_choice.disable_parallel_tool_use",
+          "tools[].type", "tools[].name", "mcp_servers[].type", "mcp_servers[].name", "mcp_servers[].url",
+          "context_management.edits[].type", "system[].type", "messages[].role", "messages[].content[].type", "metadata.user_id"],
+        "pins": { "model": ["${model}"], "output_config.effort": ["${effort}"] },
+        "require": ["model", "output_config.effort"],
+        "observe": ["model", "max_tokens", "stream", "temperature", "top_p", "top_k", "service_tier", "speed", "inference_geo",
+          "thinking.type", "thinking.budget_tokens", "thinking.display", "output_config.effort", "output_config.format.type",
+          "tool_choice.type", "tool_choice.name", "tool_choice.disable_parallel_tool_use",
+          "tools[].type", "tools[].name", "mcp_servers[].type", "mcp_servers[].name",
+          "context_management.edits[].type", "system[].type", "messages[].role", "messages[].content[].type"]
+      }
+    },
+    {
+      "id": "claude-count-tokens",
+      "host": "api.anthropic.com",
+      "method": "POST",
+      "path": "/v1/messages/count_tokens",
+      "kind": "side",
+      "query": ["", "beta=true"],
+      "headers": {
+        "allow": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"],
+        "observe": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"]
+      }
+    },
+    {
+      "id": "claude-code-settings",
+      "host": "api.anthropic.com",
+      "method": "GET",
+      "path": "/api/claude_code/settings",
+      "kind": "side",
+      "headers": {
+        "allow": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"],
+        "observe": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"]
+      }
+    },
+    {
+      "id": "claude-code-policy-limits",
+      "host": "api.anthropic.com",
+      "method": "GET",
+      "path": "/api/claude_code/policy_limits",
+      "kind": "side",
+      "headers": {
+        "allow": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"],
+        "observe": ["accept", "accept-encoding", "anthropic-beta", "anthropic-version", "content-type", "user-agent", "x-app"]
+      }
+    }
+  ]
+}

@@ -568,12 +568,12 @@ test('kuralın gözlenecek diye yazdığı istek başlıklarının değerleri ka
   assert.deepStrictEqual(lines.map(l => [l.kind, l.would_deny, l.detail, l.header_values, l.header_values_truncated]),
     [['request', 'header_value_not_allowed', 'x-beta', { 'x-beta': ['feature-a, web-search'], 'x-feature': ['on'] }, undefined]]);
   assert.ok(!JSON.stringify(lines).includes('GIZLI'));
-  // Kesilen değer işaretlenir.
+  // Kesilen değer işaretlenir (bir başlık değeri en çok 1024 karakter yazılır).
   const long = fakeStream();
   h.requestHook(long);
-  long.emit('data', reqPreflight({ request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '' }, headers: [{ name: 'x-feature', value: 'v'.repeat(400) }] } }, cfg));
+  long.emit('data', reqPreflight({ request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: '' }, headers: [{ name: 'x-feature', value: 'v'.repeat(1500) }] } }, cfg));
   long.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
-  assert.deepStrictEqual([lines[1].header_values['x-feature'][0].length, lines[1].header_values_truncated], [160, true]);
+  assert.deepStrictEqual([lines[1].header_values['x-feature'][0].length, lines[1].header_values_truncated], [1024, true]);
   // Gözlem listesi olmayan kuralda alan hiç yazılmaz.
   const plain = fakeStream();
   h.requestHook(plain);

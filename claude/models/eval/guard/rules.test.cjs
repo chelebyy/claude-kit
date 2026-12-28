@@ -511,9 +511,17 @@ test('headers.observe: listedeki başlıkların değerleri döner; listede olmay
 
 test('headers.observe: değerler tek satır, yazdırılabilir ve sınırlıdır; sığmayan ya da değiştirilen değer işaretlenir', () => {
   const r = modelRoute(compile(observing(['user-agent', 'accept'])));
-  const long = headerObserved(r, [{ name: 'user-agent', value: 'a'.repeat(500) + '\n"x' }]);
-  assert.strictEqual(long.observed['user-agent'][0].length, LIMITS.value);
+  const long = headerObserved(r, [{ name: 'user-agent', value: 'a'.repeat(LIMITS.headerObservedValue + 500) + '\n"x' }]);
+  assert.strictEqual(long.observed['user-agent'][0].length, LIMITS.headerObservedValue);
   assert.strictEqual(long.truncated, true);
+  // Özellik seçen bir başlığın virgüllü listesi gövde alanı sınırından (160) uzundur: bütünüyle ve işaretsiz yazılır.
+  const list = Array.from({ length: 12 }, (_, i) => 'feature-name-' + i + '-2026-01-01').join(',');
+  assert.ok(list.length > LIMITS.value && list.length < LIMITS.headerObservedValue);
+  assert.deepStrictEqual(headerObserved(r, [{ name: 'accept', value: list }]), { observed: { accept: [list] }, truncated: false });
+  // Sınırı aşan liste kesilir ve işaretlenir: baştaki parçalar yinelenerek sondaki parça kayıttan düşürülemez.
+  const padded = 'feature-a,'.repeat(200) + 'hidden-feature';
+  const cut = headerObserved(r, [{ name: 'accept', value: padded }]);
+  assert.deepStrictEqual([cut.observed.accept[0].length, cut.observed.accept[0].includes('hidden-feature'), cut.truncated], [LIMITS.headerObservedValue, false, true]);
   const odd = headerObserved(r, [{ name: 'user-agent', value: 'satır\nsonu "tırnak" \\' }]);
   assert.ok(/^[\x20-\x7e]*$/.test(odd.observed['user-agent'][0]) && !/["\\]/.test(odd.observed['user-agent'][0]));
   assert.strictEqual(odd.truncated, true);

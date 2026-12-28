@@ -40,6 +40,8 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x
 // yolu yakalamaz. Hata iletileri dosyanın içeriğini taşımaz.
 // Dönüş: { spec (doldurulmuş), mode, digest (dosyanın özeti), modelRoutes (model yollarının kimlikleri), hosts }.
 function loadRules(file, { model, effort }) {
+  // Yol bir dizgedir: bir URL nesnesi ya da Buffer, aşağıdaki ad denetiminin gördüğü addan başka bir dosyayı okutabilir.
+  if (typeof file !== 'string') throw new Error('the rule file path must be a string');
   let raw;
   try {
     const st = fs.statSync(file);
@@ -49,6 +51,10 @@ function loadRules(file, { model, effort }) {
   let spec;
   try { spec = JSON.parse(raw.toString('utf8')); } catch { throw new Error('the rule file is not valid JSON'); }
   if (!isObj(spec) || !Array.isArray(spec.routes)) throw new Error('the rule file must be an object with a routes list');
+  // Gözlem taslağı (adı -gozlem.json ile biten dosya) ölçüm kuralı olarak yüklenemez: kipi değiştirilmiş bir taslak,
+  // gözlem için yazılmış listeleriyle reddeden bir kural gibi kullanılmasın. Denetim dosyanın adına bakar; başka bir
+  // adla kopyalanan dosyayı kapsamaz.
+  if (/-gozlem\.json$/i.test(path.basename(file)) && spec.mode !== 'record') throw new Error('a rule file named *-gozlem.json is an observation draft and must be in record mode');
   const values = { model, effort };
   const modelRoutes = [];
   for (const r of spec.routes) {

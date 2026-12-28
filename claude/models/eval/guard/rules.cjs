@@ -39,8 +39,10 @@ const LIMITS = { specBytes: 60000, routes: 64, list: 512, text: 256, observedPat
   // OpenShell isteğin başını 128 satır ve kodlanmış 64 KiB ile sınırlar; sınıra dayanan bir baş eksik olabilir. Bayt
   // sınırı kodlama payı için düşük tutulur.
   headerLines: 128, headerBytes: 48 * 1024,
-  // Gözlenen istek başlıkları: başlık başına ayrı değer sayısı ve kayıt satırına girecek toplam metin (bayt).
-  headerObservedValues: 8, headerObservedBytes: 8 * 1024 };
+  // Gözlenen istek başlıkları: başlık başına ayrı değer sayısı, bir değerin uzunluğu ve kayıt satırına girecek toplam
+  // metin (bayt). Değer sınırı gövde alanlarınınkinden (value) geniştir: özellik seçen bir başlık virgülle ayrılmış uzun
+  // bir liste taşır (ör. anthropic-beta) ve listenin sonu görülmeyen bir gözlemden izin listesi yazılamaz.
+  headerObservedValues: 8, headerObservedValue: 1024, headerObservedBytes: 8 * 1024 };
 const PATH = /^[^.[\]]+(\[\])*(\.[^.[\]]+(\[\])*)*$/;
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
 const ROUTE_KEYS = ['id', 'host', 'method', 'path', 'kind', 'query', 'headers', 'body', 'response', 'response_headers'];
@@ -270,7 +272,7 @@ function headerObserved(route, headers) {
     const n = String((x && x.name) || '').toLowerCase();
     if (!h.observe.has(n)) continue;
     const raw = String(x.value === undefined || x.value === null ? '' : x.value);
-    const v = safeText(raw);
+    const v = safeText(raw, LIMITS.headerObservedValue);
     if (v !== raw) out.truncated = true;
     const values = seen.get(n) || [];
     if (values.includes(v)) continue;
