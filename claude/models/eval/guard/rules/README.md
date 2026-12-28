@@ -2,7 +2,9 @@
 
 Denetim servisinin (`../service.cjs`) kural dosyaları. Biçim `../rules.cjs` dosyasının başında, kullanım `claude/models/README.md` dosyasının "Denetim servisi" bölümünde yazılıdır. Çalıştırıcıya `--guard-rules <dosya>` ile verilir.
 
-Bu klasördeki hiçbir dosya bir ölçüm kuralı değildir. Ölçümde kullanılacak izin listesi tur ekinde dondurulur (`../../SOZLESME.md`, 6. bölüm, 7. madde ve 14. bölüm); burada yalnızca o listeyi yazmak için yapılan gözlem koşularının taslakları durur. Adı `-gozlem.json` ile biten dosya yalnızca kayıt kipinde (`mode: "record"`) olabilir: hiçbir isteği reddetmez. Çalıştırıcının kural okuyucusu bu adı taşıyan ve başka kipte olan dosyayı yüklemez; denetim dosyanın adına bakar, başka bir adla kopyalanan dosyayı kapsamaz. Ters yön kapalı değildir: bir gözlem taslağıyla yapılan koşu hiçbir isteği reddetmez ve bunu yalnızca sonuç klasöründeki ortam kaydı (kip: `record`) gösterir.
+Bu klasördeki hiçbir dosya bir ölçüm kuralı değildir. Ölçümde kullanılacak izin listesi tur ekinde dondurulur (`../../SOZLESME.md`, 6. bölüm, 7. madde ve 14. bölüm). Burada o listeyi yazmak için yapılan gözlem koşularının taslakları ve, Codex için, o gözlemlerin kaydından yazılmış bir kural adayı durur (`codex-0.172.0.json` ve kayıt kipindeki eşi; aşağıda). Aday canlıda doğrulanmadı ve tur ekinde dondurulana kadar ölçüm kuralı değildir.
+
+Adı `-gozlem.json` ile biten dosya (gözlem taslağı) ve adı `-kayit.json` ile biten dosya (bir kuralın kayıt kipindeki eşi) yalnızca kayıt kipinde (`mode: "record"`) olabilir: hiçbir isteği reddetmez. Çalıştırıcının kural okuyucusu bu adları taşıyan ve başka kipte olan dosyayı yüklemez; denetim dosyanın adına bakar, başka bir adla kopyalanan dosyayı kapsamaz. Ters yön kapalı değildir: bir gözlem taslağıyla yapılan koşu hiçbir isteği reddetmez ve bunu yalnızca sonuç klasöründeki ortam kaydı (kip: `record`) gösterir.
 
 ## `codex-gozlem.json`
 
@@ -11,7 +13,7 @@ Codex CLI **0.172.0** için gözlem taslağı. Araç sürümü değişince geçe
 ### Neye dayanıyor
 
 - 2026-12-27 gözlem koşusu (tek görev, tek model, kayıt kipi): altı ayrı hedef, her birinin sorgusu ve başlık adları, model isteğinin üst düzey gövde alanları. O koşunun kuralı `input` alanını içine bakılmayan bölüm olarak işaretlemişti ve başlık değerlerini kaydetmiyordu; bu yüzden `input` öğelerinin alanları ve hiçbir başlık değeri o kayıtta yoktur.
-- 2026-12-28 gözlem koşusu (bu taslağın ilk haliyle; aynı görev, aynı model, kayıt kipi; dört model isteği): `input` öğelerinin alan yolları ve gözlenen değerler ilk kez kayda girdi. O kayıt eksiksiz değildi; taslak ve servisin bir sınırı ona göre düzeltildi (aşağıda, "2026-12-28 koşusundan sonra düzeltilenler"). Düzeltilmiş taslakla canlı bir koşu yapılmadı.
+- 2026-12-28 gözlem koşusu (bu taslağın ilk haliyle; aynı görev, aynı model, kayıt kipi; dört model isteği): `input` öğelerinin alan yolları ve gözlenen değerler ilk kez kayda girdi. O kayıt eksiksiz değildi; taslak ve servisin bir sınırı ona göre düzeltildi (aşağıda, "2026-12-28 koşusundan sonra düzeltilenler"). Düzeltilmiş taslakla gözlem aynı gün bir kez yinelendi (aşağıda, "Düzeltilmiş taslakla yinelenen gözlem").
 - Codex CLI kaynak kodu (`openai/codex`, etiket `rust-v0.172.0`), araç tanımlarının ve girdi öğesindeki düşünme ayarının istekte nerede durduğu için:
   - Araç tanımları, modelin "responses lite" biçimini kullandığı isteklerde (istekte `x-openai-internal-codex-responses-lite` başlığı vardır) üst düzey `tools` alanında değil, `input` içinde `type: "additional_tools"` olan bir öğenin `tools` listesindedir (`codex-rs/protocol/src/models.rs`, `ResponseItem::AdditionalTools`). İşlev ve serbest biçimli araçlar bir ad alanının (`type: "namespace"`) içinde toplanır (`codex-rs/tools/src/tool_spec.rs`, `create_tools_json_for_responses_lite`).
   - Araç türleri: `function`, `namespace`, `tool_search`, `web_search`, `custom` (`tool_spec.rs`, `ToolSpec`).
@@ -33,6 +35,18 @@ O koşunun kaydı eksiksiz değildi. Taslakta üç, serviste bir şey değişti:
 - `client_metadata.mcp_attribution` gözlem listesinden çıkarıldı; yolu izinli kalır ve kayda girer. Değeri tırnak içeren bir JSON metnidir; kayıt tırnağı yazamaz ve karakteri değiştirilen her değer satırı `observed_truncated` ile işaretler, yani bu alan gözlendikçe her model isteği işaretli kalırdı. O koşuda kayda `{?status?:?none?}` olarak girdi (aslı kayıtta yoktur). Dört model isteğinin satırında karakteri değiştirilmiş (`?` taşıyan) ya da 160 karakter sınırına dayanmış başka gözlenen değer yoktu ve değer sayısı ile toplam boyut sınırlarına yaklaşılmamıştı (kayıt depo dışındadır; bu bir elle bakıştır). Kalıcı kuralda bu alana ne yapılacağı (sabitlemek, listeden çıkarmak) ayrıca karara bağlanır; sabitlenirse sabitin tuttuğu gözlenen değerden okunamaz; kayıt kipinde ancak model isteğinin hiçbir işaret almadan geçmesinden okunur (bir istek tek neden taşır: başka bir nedene takılan istekte bu sabitin sonucu görünmez).
 
 Depodaki test (`../../guard-attach.test.cjs`) o koşunun dört model isteğinde görülen alan adlarının birleşiminden tek bir gövde kurar (kesilen giriş yukarıdaki çıkarımla tamamlanmıştır; değerler uydurmadır) ve düzeltilmiş taslaktan geçirir: yol listesi ve gözlenen değerler kesilme işareti almaz. Test, gerçek isteklerin değerlerini ve kesilen girişin aslını taşımaz; canlı bir gözlemin yerine geçmez.
+
+### Düzeltilmiş taslakla yinelenen gözlem (2026-12-28, günün ikinci koşusu)
+
+Aynı kurulum, aynı görev, aynı model, yine yalnızca kayıt kipinde ve belirteçsiz geçici kayıtla; taslak bu dosyanın bugünkü halidir. Kayıt depo dışındadır; aşağıdakiler kaydın satırlarına bakılarak yazıldı (bir elle bakış ve bir betikle sayım; bağımsız bir denetim değildir).
+
+- 13 istek ve 13 yanıt; 3 model isteği, üçü de yanıtlandı. 13 isteğin hepsi taslaktaki bir yola düştü; taslağın tanımadığı başlık adı yoktu.
+- Hiçbir satır kesilme işareti taşımıyor (`paths_truncated`, `observed_truncated`, `header_values_truncated`, `line_truncated`; yan istekler dahil). İşaret dosyası ve karar verilmeden biten istek yok. Üç model isteğinin üçünde de yol listesi var (146, 157 ve 159 yol). En uzun yol 121 karakterdir ve tam yazılmıştır; önceki koşunun kaydındaki kesik giriş bu yolun ilk 120 karakteridir.
+- `input[].reasoning.effort` değeri üç model isteğinde de koşunun eforuydu (üst düzey `reasoning.effort` ile aynı).
+- Önceki koşuya göre yeni: `reasoning` türünde bir girdi öğesi ve iki yol (`input[].encrypted_content`, `input[].summary`).
+- Kuralın vereceği karar (hiçbiri reddedilmedi): üç model isteği `field_not_allowed` (taslak içerik yollarını listelemez), gövde taşıyan altı yan istek `body_not_allowed` (beş analitik olayı, bir `content-encoding: zstd` ile sıkıştırılmış ölçüm verisi isteği); dört gövdesiz yan istek işaretsiz geçti.
+
+Bu kayıt aşağıdaki listeyi ("Bu taslakla yapılan bir gözlem koşusundan sonra") sağlıyor. Sınırı: tek kısa görev ve üç model isteği. Konuşma sıkıştırması, alt ajan kullanımı, web araması ya da uzun bir konuşma taşıyan bir akışta isteklerin hangi alanları taşıdığı bilinmiyor.
 
 ### Ne yapar
 
@@ -60,6 +74,43 @@ Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): üç k
 Bunlardan biri sağlanmıyorsa nedeni giderilir (taslak ya da servis düzeltilir) ve gözlem yinelenir.
 
 Kalıcı kural bu dosyanın kipi değiştirilerek elde edilmez. Ayrı bir dosya olarak, kayıttan yazılır: görülen yollar tek tek listelenir, içine bakılmayan her bölüm gerekçesiyle sayılır (araç girdilerinin bulunduğu bölüm işaretlenemez), ayar taşıyan her alan sabitlenir ve zorunlu tutulur, özellik seçen başlıklar zorunlu tutulur ve değerleri sınırlanır.
+
+## `codex-0.172.0.json` ve `codex-0.172.0-kayit.json`
+
+Codex CLI **0.172.0** için kural adayı (`mode: "enforce"`) ve kayıt kipindeki eşi (`mode: "record"`). İki dosya yalnızca kipleriyle ayrışır (test bunu sınar): eş, aynı kuralı canlıda hiçbir isteği reddetmeden doğrulamak içindir. **Canlıda denenmedi: ne kayıt kipinde ne de reddetme kipinde.** Araç sürümü değişince geçerliliğini yitirir (sürüm başlığı ve model listesi isteğinin sorgusu sürümü taşır).
+
+### Neye dayanıyor
+
+- **Kayıtta duranlar** (yukarıdaki yinelenen gözlemin kaydı, üç model isteği): gövde yolları, gözlenen gövde değerleri, her yolun başlık adları ve gözlenen başlık değerleri. Kuralın listelediği gövde yolları o üç isteğin yaprak yollarının birleşimidir (107 yol). Önceki koşunun kaydı (dört model isteği) bunların 104'ünü aslıyla, birini kesik olarak taşır; ikisi (`input[].encrypted_content`, `input[].summary`) orada yoktur.
+- **Kaynaktan okunanlar** (`openai/codex`, etiket `rust-v0.172.0`; okuma, gözlem değil):
+  - Kayıt bir alanın biçimini (dizi, nesne, tek değer) taşımaz; yalnızca yolunu yazar. Üç alan kayıtta altında eleman yolu olmadan durur ve kaynakta dizidir: `input[].content[].annotations`, `input[].content[].logprobs` (`codex-rs/protocol/src/models.rs`, `ContentItem::OutputText`) ve `input[].summary` (`ResponseItem::Reasoning`). Kural bunları dizi olarak yazar (`…[]`): boş dizi ve tek değerli eleman geçer, nesne eleman geçmez. Öteki yaprakların tek değer olduğu varsayıldı.
+  - `client_metadata.mcp_attribution` değeri bir JSON metnidir (`codex-rs/protocol/src/mcp.rs`, `McpAttribution`; hiç MCP çağrısı yokken yalnızca `status: none`). Kayıtta (önceki koşu) tırnakları değiştirilmiş haliyle durur (`{?status?:?none?}`); kural onu `{"status":"none"}` değerine sabitler. Bu değer kayıtta aslıyla yoktur.
+  - Yönlendirme başlığının biçimi (`model=<model>`, katman verildiyse `;tier=<katman>`): yukarıda.
+- **Kullanıcı kararı (2026-12-28):** gövde taşıyan yan istek reddedilir; yan yollar gövdesiz kalır ve gövdesi serbest yan yol listeye girmez. Sözleşmenin bu soruyu açık tutan cümleleri (6. bölüm, 7. madde; 15. bölüm, 12. açık madde) bu kararla henüz güncellenmedi; ikisi ayrışırsa sözleşme geçerlidir.
+
+### Ne yapar
+
+- **Model yolu.** İçine bakılmayan bölüm yoktur. Serbest metin taşıyan alanlar (mesaj metni, araç çıktısı, araç açıklamaları) tek değerli yaprak olarak listelidir: değerleri sınanmaz, biçimleri sınanır.
+- **Sabitlenen ve zorunlu gövde alanları** (bulunmazsa ya da başka değer taşırsa istek reddedilir): `model` ve `reasoning.effort` (koşunun değerleri), `input[].reasoning.effort` (koşunun eforu; iki koşunun yedi model isteğinin hepsinde vardı), `reasoning.context`, `text.verbosity`, `stream`, `store`, `tool_choice`, `parallel_tool_calls`, `include[]`, `access_programs.cyber`. Değerler kayıtta gözlenen değerlerdir.
+- **Sabitlenen, zorunlu olmayan gövde alanları:** girdi öğesi türleri ve rolleri (görülen altı tür, üç rol), araç ad alanlarının türü ve adları, araçların türleri ve adları (görülen on bir ad), `client_metadata.guardian_credits_requested` (ne yaptığı bilinmiyor; gözlenen değerine sabit) ve `client_metadata.mcp_attribution` (yukarıda).
+- **Listede olmayan ve bu yüzden reddedilen:** `service_tier`, `reasoning.summary`, üst düzey `tools` (sağlayıcıda çalışan araç, ör. web araması, orada taşınır), `web` ad alanı ve listede olmayan her araç adı, araç tanımında ya da şemasında görülmemiş her alan, görülmemiş her girdi öğesi alanı (ör. işlev çağrısının `arguments` alanı).
+- **Başlıklar (model yolu).** Zorunlu ve değeri sınırlı: `x-codex-routing-hint` (`model=<koşunun modeli>`; katman taşıyan değer reddedilir), `x-openai-internal-codex-responses-lite` (`true`), `x-codex-beta-features` (yalnızca `remote_compaction_v2`), `version` (`0.172.0`), `originator` (`codex_exec`), `content-type` (`application/json`). Öteki görülen başlık adları izinlidir, değerleri sınanmaz. Yönlendirme başlığındaki `${model}` yer tutucusunu çalıştırıcının kural okuyucusu doldurur (`../../guard-attach.cjs`); doldurulan değer yalnızca harf, rakam, `.`, `_` ve `-` taşıyabilir.
+- **Yan yollar.** Beş yan yolun hepsi gövdesizdir. Üç sorgu isteği (model listesi, hesap denetimi, kullanıcı ayarları) geçer. Analitik olayları ve ölçüm verisi yolları listede durur ama gövde taşıyan istekleri `body_not_allowed` ile reddedilir: böylece çalıştırıcının sonuca yazdığı ret nedenlerinde, bilinen bu istekler (`body_not_allowed`) hiç görülmemiş bir yoldan (`route_not_allowed`) ayrılır. Arama isteğinin yolu (`alpha/search`) listede yoktur.
+
+### Bilinen sınırlar
+
+- **Tek kısa görevden yazıldı.** Görülmemiş her akış reddedilir: işlev türünde bir aracın çağrısı, konuşma sıkıştırması, alt ajanın kendi istekleri, görsel girdi, dolu bir `annotations` ya da `summary` dizisi. Dürüst bir adayın isteği bu yüzden reddedilebilir; hangi akışların eksik olduğu ancak onları taşıyan gözlem koşularıyla görülür.
+- **Biçimler kayıttan okunamaz.** Bir alan aynı koşuda hem dizi hem tek değer olarak gelmiş olabilir (ör. `input[].output` kayıtta dizi olarak görülür; kaynakta düz metin de olabilir). Kural yalnızca bir biçimi geçirir; ötekini taşıyan istek `value_not_allowed` alır. Bu, kayıtla yapılan karşılaştırmada görünmez; canlı kayıt kipi koşusunda görünür.
+- **Sınanmayan başlık değerleri.** `x-codex-turn-metadata` ve `x-codex-turn-state` izinlidir, değerleri sınanmaz ve bir ayar taşıyıp taşımadıkları bilinmiyor. Zorunlu olmayan bir başlık servisten saklanabilir (sözleşme, 6. bölüm, 7. madde, "Saklanabilen başlıklar"). Yan yollarda hiçbir başlık değeri sınanmaz (ör. `user-agent` serbest metindir), ve iki ölçüm yoluna gövdesiz bir istek geçer.
+- **Yalnızca varsayılan katman ve `standard` erişim programı.** Başka bir katmanda Codex gövdede `service_tier` ve yönlendirme başlığında katman gönderir (kaynaktan okuma); ikisi de reddedilir. Başka bir erişim programıyla ölçülen model için ayrı bir kural gerekir.
+- **Kayıt kipinde bir istek tek neden taşır.** Eşle yapılan koşuda bir model isteği işaret alırsa yalnızca ilk takıldığı yer görünür; düzeltme ve yeni bir koşu gerekebilir.
+
+### Doğrulama (yapılmadı; her canlı koşu kullanıcının o koşu için onayını ister)
+
+1. Kayıt kipindeki eşle bir koşu. Beklenen: model isteklerinin hiçbiri `would_deny` almaz; yan isteklerden yalnızca gövde taşıyanlar `body_not_allowed` alır; yukarıdaki eksiksizlik listesi yine sağlanır.
+2. Aynı kuralla reddetme kipinde tek deneme. Codex'in, analitik ve ölçüm istekleri reddedilirken çalışıp çalışmadığı burada görülür. Bakılacaklar, aynı görevin kayıt kipindeki koşusuyla karşılaştırılarak: denemenin sonucu ve aracın çıkış kodu; süre; kabul edilen her model isteğinin yanıtlanmış olması; reddedilenlerin yalnızca `body_not_allowed` olması; reddedilen istek sayısının belirgin artmaması (artış, aracın reddedilen isteği yinelediğini gösterir). Çalıştırıcı aracın hata çıktısını yalnızca araç hata verdiğinde saklar: görevi çözen ama arka planda hata yazan bir araç bu denemede görünmez. Tek kısa görev, uzun akışlar için bir şey söylemez.
+
+Kaynakta `analytics.enabled` adlı bir ayar vardır ve varsayılan ölçüm verisi dışa aktarımının onu izlediği yazılıdır (`codex-rs/config/src/types.rs`; okuma, denenmedi). Çalıştırıcı bu ayarı vermez. Reddetme denemesi aracın bozulduğunu gösterirse bu ayarla isteklerin kaynağında kapatılması ayrı bir değişiklik olarak değerlendirilir; denetim yine kuraldır, bayrak değil.
 
 ## `claude-gozlem.json`
 
