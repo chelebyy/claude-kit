@@ -469,8 +469,9 @@ test('Claude gözlem taslağı: profilin açtığı dört yol tanımlıdır; aya
 });
 
 // 2026-12-28 gözlem koşusunun (Codex CLI 0.172.0, tek görev, dört model isteği) kaydındaki yaprak gövde yolları: yalnızca
-// alan adları, değer ve kimlik yok. Kayıtta bir yol 120 karakterlik eski sınırda kesilmişti; burada, komşu alanın
-// biçimine bakılarak tamamlanmış haliyle durur (sonu `.description.description`, 121 karakter).
+// alan adları, değer ve kimlik yok; dört isteğin yollarının birleşimidir. Kayıtta bir giriş 120 karakterlik eski sınırda
+// kesilmişti ve aslı kayıtta yoktur; burada, komşu alanın biçimine bakılarak tamamlanmış haliyle durur (sonu
+// `.description.description`, 121 karakter). Bu bir çıkarımdır: kesilen giriş başka ya da birden çok yolu karşılıyor olabilir.
 const TOOL = 'input[].tools[].tools[]';
 const PARAMS = TOOL + '.parameters';
 const QUESTION = PARAMS + '.properties.questions.items';
@@ -519,7 +520,7 @@ const bodyFromPaths = (paths, value) => {
 // tırnakları değiştirilmiş hali vardı; aslı ondan çıkarılmıştır).
 const seenValue = p => ({ model: 'gpt-fake', 'reasoning.effort': 'low', 'input[].reasoning.effort': 'low', 'client_metadata.mcp_attribution': '{"status":"none"}' })[p] || 'v';
 
-test('Codex gözlem taslağı: 2026-12-28 koşusunun model isteği kesilme işareti almadan kayda girer', () => {
+test('Codex gözlem taslağı: 2026-12-28 koşusunda görülen alan adlarından kurulan model isteği kesilme işareti almadan kayda girer', () => {
   const r = compile(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).spec);
   const route = r.byTarget.get('chatgpt.com POST /backend-api/codex/responses');
   assert.deepStrictEqual([SEEN_CODEX_PATHS.length, new Set(SEEN_CODEX_PATHS).size, Math.max(...SEEN_CODEX_PATHS.map(p => p.length))], [105, 105, 121]);
@@ -534,6 +535,10 @@ test('Codex gözlem taslağı: 2026-12-28 koşusunun model isteği kesilme işar
   assert.deepStrictEqual([out.pathsTruncated, out.observedTruncated], [false, undefined]);
   // Girdi öğesindeki düşünme ayarı (`configuration_update` öğesi) tanımlıdır ve değeri gözlenir.
   assert.deepStrictEqual([out.observed['input[].reasoning.effort'], out.observed['reasoning.effort'], out.observed.model], [['low'], ['low'], ['gpt-fake']]);
+  // Girdi öğesindeki ayar sabitlenmemiştir (değeri henüz hiç görülmedi): koşunun eforundan başka bir değer kuralın
+  // kararını değiştirmez ve kayda girer.
+  const other = requestBody(r, route, Buffer.from(JSON.stringify(seenBody({ input: [{ type: 'configuration_update', reasoning: { effort: 'high' } }] }))));
+  assert.deepStrictEqual([other.reason, other.observed['input[].reasoning.effort'], other.observed['reasoning.effort']], [null, ['high'], ['low']]);
   // Tırnak içeren değer kayda aslıyla yazılamaz (her satırı işaretlerdi): yolu kayda girer, değeri gözlenmez.
   assert.ok(out.paths.includes('client_metadata.mcp_attribution') && !Object.hasOwn(out.observed, 'client_metadata.mcp_attribution'));
   // Taslağın listelemediği yollar yalnızca içerik alanlarıdır; isteğin işareti de onlardan biridir.

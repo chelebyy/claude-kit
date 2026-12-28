@@ -453,6 +453,8 @@ test('record kipi: bir kuralın listeleyebildiği uzunluktaki yol kayda kesilmed
   // Bir kural en çok LIMITS.text karakterlik yol listeleyebilir; kayıt o uzunluğa kadar her yolu aslıyla taşımalıdır,
   // yoksa görülen bir yol izin listesine yazılamaz.
   assert.strictEqual(LIMITS.pathText, LIMITS.text);
+  // Belgelerde yazılı değerler (guard/rules/README.md, claude/models/README.md): sessizce değişmesinler.
+  assert.deepStrictEqual([LIMITS.pathText, LIMITS.detail], [256, 120]);
   const r = compile(spec({ mode: 'record' }));
   const run = o => requestBody(r, modelRoute(r), buf(body(o)));
   // İç içe nesnelerden istenen uzunlukta tek bir yaprak yolu kurar ('zz.aaaaaaaaa.aaaaaaaaa...').
@@ -464,7 +466,8 @@ test('record kipi: bir kuralın listeleyebildiği uzunluktaki yol kayda kesilmed
     keys.forEach((k, i) => { node[k] = i === keys.length - 1 ? 1 : {}; node = node[k]; });
     return [keys.join('.'), root];
   };
-  // 121: 2026-12-28 gözleminde bir araç şemasındaki bu uzunlukta bir yol, 120 karakterlik eski sınırda kesilmişti.
+  // 121: eski sınırın (120) bir fazlası. 2026-12-28 gözleminde bir araç şemasındaki bir yol o sınırda kesilmişti (aslının
+  // uzunluğu kayıtta yoktur).
   for (const length of [121, 200, LIMITS.text]) {
     const [p, o] = deep(length);
     assert.strictEqual(p.length, length);
