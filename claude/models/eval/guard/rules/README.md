@@ -36,3 +36,23 @@ Kaynak kodu bir okumadır, gözlem değildir: yukarıdakilerin hiçbiri canlı b
 Kayıt şunları göstermelidir (sözleşmenin "eksiksiz gözlem" şartları, 6. bölüm, 7. madde): her isteğin yolu taslakta tanımlıdır (`route_not_allowed` yok); her model isteğinin gövdesi okunmuş ve yolları kesilmeden yazılmıştır; her yan istekte gövde taşıyıp taşımadığı görünür. Bunlardan biri sağlanmıyorsa taslak düzeltilir ve gözlem yinelenir.
 
 Kalıcı kural bu dosyanın kipi değiştirilerek elde edilmez. Ayrı bir dosya olarak, kayıttan yazılır: görülen yollar tek tek listelenir, içine bakılmayan her bölüm gerekçesiyle sayılır (araç girdilerinin bulunduğu bölüm işaretlenemez), ayar taşıyan her alan sabitlenir ve zorunlu tutulur, özellik seçen başlıklar zorunlu tutulur ve değerleri sınırlanır.
+
+## `claude-gozlem.json`
+
+Claude Code **2.1.356** için gözlem taslağı. Codex taslağından daha az gözleme dayanır: ilk gözlem koşusundan sonra düzeltilmesi beklenir.
+
+### Neye dayanıyor
+
+- Sağlayıcı profili (`../../openshell/claude-eval.yaml`): aday ortamının `api.anthropic.com` üzerinde ulaşabildiği dört yol. Taslak yalnızca bu dört yolu adlandırır.
+- 2026-12-27 denemeleri (başka bir deneme kaydıyla; bu servisin kaydıyla değil): bir `claude -p` çalıştırması iki ayar sorgusu (`GET /api/claude_code/settings`, `GET /api/claude_code/policy_limits`) ve model istekleri (`POST /v1/messages`) gönderdi; gövde sıkıştırılmamış JSON'dı ve `model`, `output_config.effort`, `tools`, `thinking`, `max_tokens` alanlarını taşıyordu; araçların hepsi istemci aracıydı; olağan isteklerde `anthropic-beta` başlığı vardı. Başlık adlarının tam listesi, sorgu metni ve öteki gövde alanları o notlarda yoktur.
+- Geri kalan alan adları Anthropic Messages API'nin herkese açık alan adlarıdır (ör. `tool_choice`, `mcp_servers`, `service_tier`, `system`, `messages`); bunların bu araç sürümünde gönderildiği görülmedi. `beta=true` sorgusu ve `anthropic-version`, `x-app` gibi başlık adları da gözlem değil, beklentidir.
+
+### Ne yapar
+
+- Model yolunda içine bakılmayan bölüm yoktur; model ve düşünme ayarı (`output_config.effort`) koşunun değerlerine sabitlenir ve zorunludur.
+- Ayar ve araç taşıyan alanların değerlerini kayda yazar: model, `max_tokens`, akış, örnekleme ayarları, hizmet katmanı, `thinking`, `output_config`, araç seçimi, araç türleri ve adları (sağlayıcıda çalışan bir aracın türü burada görünür, ör. web araması), `mcp_servers` (uzak araç sunucuları), bağlam yönetimi, mesaj rolleri ve içerik bloklarının türleri (sağlayıcıda çalışan bir aracın çağrısı ve sonucu blok türü olarak görünür).
+- Mesaj metni, sistem metni, araç açıklamaları ve şemaları, `metadata.user_id` kayda girmez; yalnızca alan yolları girer.
+- Başlık kuralı bilerek dardır (yedi ad). Görülen başka her başlık adı isteği `header_not_allowed` ile işaretler; başlık adlarının tamamı yine kayda girer ve gövde yine okunur (kayıt kipi, baş şartına takılan model isteğinin gövdesini de okur). İlk gözlemden sonra başlık listesi kayıttan tamamlanır. Gözlenen başlıklar: `anthropic-beta` (özellik açar), `anthropic-version`, `user-agent`, `x-app`, içerik türü ve kodlaması.
+- Belirteç sayma yolu (`/v1/messages/count_tokens`) ve iki ayar sorgusu yan yoldur ve gövdesiz tanımlıdır; belirteç sayma isteği gövde taşır ve `body_not_allowed` işaretini alır. O isteğin gövdesi okunmaz (yan yol).
+
+Gözlem koşusundan sonra yapılacaklar Codex taslağındakiyle aynıdır.

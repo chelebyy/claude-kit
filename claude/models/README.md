@@ -447,7 +447,7 @@ Model isteğinin gövdesi sınandıktan sonra yeniden yazılarak iletilir (`JSON
 
 ### Kural dosyaları
 
-`eval/guard/rules/` altında depoyla gelen kural dosyaları durur; ayrıntıları o klasörün `README.md` dosyasındadır. Bugün tek dosya vardır: `codex-gozlem.json`, Codex CLI 0.172.0 için bir **gözlem taslağı** (`mode: "record"`). Ölçüm kuralı değildir: hiçbir isteği reddetmez ve izin listesi ondan değil, onunla yapılacak gözlem koşusunun kaydından yazılır. Adı `-gozlem.json` ile biten dosyalar yalnızca kayıt kipinde olabilir (test bunu sınar).
+`eval/guard/rules/` altında depoyla gelen kural dosyaları durur; ayrıntıları o klasörün `README.md` dosyasındadır. Bugün iki dosya vardır: `codex-gozlem.json` (Codex CLI 0.172.0) ve `claude-gozlem.json` (Claude Code 2.1.356), ikisi de birer **gözlem taslağı** (`mode: "record"`). Ölçüm kuralı değildirler: hiçbir isteği reddetmezler ve izin listesi onlardan değil, onlarla yapılacak gözlem koşularının kaydından yazılır. Her taslak yalnızca kendi sağlayıcı profilinin açtığı makineleri adlandırır (test bunu sınar). Adı `-gozlem.json` ile biten dosyalar yalnızca kayıt kipinde olabilir (test bunu sınar).
 
 ### Kayıt
 

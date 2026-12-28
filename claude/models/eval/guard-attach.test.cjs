@@ -363,20 +363,75 @@ const seenBody = (over = {}) => ({ model: 'gpt-fake', stream: true, store: false
 
 test('depodaki kural dosyaları geçerlidir; gözlem taslağı yalnızca kayıt kipindedir', () => {
   const files = fs.readdirSync(RULES_DIR).filter(n => n.endsWith('.json')).sort();
-  assert.deepStrictEqual(files, ['codex-gozlem.json']);
+  assert.deepStrictEqual(files, ['claude-gozlem.json', 'codex-gozlem.json']);
   for (const n of files) {
     const r = loadRules(path.join(RULES_DIR, n), run);
     assert.ok(r.modelRoutes.length > 0, n);
     // Adı "gozlem" ile biten dosya bir taslaktır: hiçbir isteği reddetmez ve ölçüm kuralı olarak kullanılmaz.
     if (/-gozlem\.json$/.test(n)) assert.strictEqual(r.mode, 'record', n);
   }
-  const r = loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run);
-  assert.deepStrictEqual(r.hosts, ['ab.chatgpt.com', 'chatgpt.com']);
-  // Gözlem taslağında içine bakılmayan bölüm yoktur: gövdenin bütün yolları kayda girsin.
-  for (const route of r.spec.routes) assert.ok(!(route.body && route.body.opaque), route.id);
-  // Kimlik taşıyan alan ve başlıklar gözlenmez (hesap, oturum, kurulum kimlikleri).
-  const observed = r.spec.routes.flatMap(route => [...((route.headers || {}).observe || []), ...((route.body || {}).observe || [])]);
-  assert.deepStrictEqual(observed.filter(n => /account|session|thread|installation|window|request-id|turn|cache_key|key$/.test(n)), []);
+  assert.deepStrictEqual(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).hosts, ['ab.chatgpt.com', 'chatgpt.com']);
+  assert.deepStrictEqual(loadRules(path.join(RULES_DIR, 'claude-gozlem.json'), run).hosts, ['api.anthropic.com']);
+  for (const [n, profile] of [['codex-gozlem.json', 'codex-eval.yaml'], ['claude-gozlem.json', 'claude-eval.yaml']]) {
+    const r = loadRules(path.join(RULES_DIR, n), run);
+    // Gözlem taslağında içine bakılmayan bölüm yoktur: gövdenin bütün yolları kayda girsin.
+    for (const route of r.spec.routes) assert.ok(!(route.body && route.body.opaque), n + ' ' + route.id);
+    // Kimlik taşıyan alan ve başlıklar gözlenmez (hesap, oturum, kurulum, kullanıcı kimlikleri).
+    const observed = r.spec.routes.flatMap(route => [...((route.headers || {}).observe || []), ...((route.body || {}).observe || [])]);
+    assert.deepStrictEqual(observed.filter(x => /account|session|thread|installation|window|request-id|turn|cache_key|user_id|key$/.test(x)), [], n);
+    // Taslak yalnızca sağlayıcı profilinin açtığı makineleri adlandırır; çalıştırıcı başka bir makineyi adlandıran kuralı reddeder.
+    const opened = [...fs.readFileSync(path.join(__dirname, 'openshell', profile), 'utf8').matchAll(/^\s*- host: (\S+)\s*$/gm)].map(m => m[1]);
+    assert.ok(opened.length > 0 && r.hosts.every(h => opened.includes(h)), n);
+  }
+});
+
+test('Claude gözlem taslağı: profilin açtığı dört yol tanımlıdır; ayarlar, araç türleri ve blok türleri gözlenir', () => {
+  const r = compile(loadRules(path.join(RULES_DIR, 'claude-gozlem.json'), run).spec);
+  const head = (method, p, over = {}) => ({ host: 'api.anthropic.com', method, path: p, query: '', declared: method === 'POST' ? 100 : 0,
+    headers: ['accept', 'anthropic-beta', 'anthropic-version', 'content-type', 'user-agent', 'x-app'].map(name => ({ name, value: 'v-' + name })),
+    modes: method === 'POST' ? ['whole', 'duplex'] : [], unavailable: method === 'POST' ? [] : ['bodyless', 'bodyless'], ...over });
+  const verdict = h => { const v = requestHead(r, h); return [v.route && v.route.id, v.next, v.reason]; };
+  // Sağlayıcı profilinin (claude-eval.yaml) izin verdiği dört yol.
+  const profile = fs.readFileSync(path.join(__dirname, 'openshell', 'claude-eval.yaml'), 'utf8');
+  const allowed = [...profile.matchAll(/method: (\S+)\s+path: (\S+)/g)].map(m => [m[1], m[2]]);
+  assert.deepStrictEqual(allowed, [['POST', '/v1/messages'], ['POST', '/v1/messages/count_tokens'], ['GET', '/api/claude_code/settings'], ['GET', '/api/claude_code/policy_limits']]);
+  for (const [method, p] of allowed) assert.notStrictEqual(requestHead(r, head(method, p)).route, null, p);
+  assert.deepStrictEqual(verdict(head('POST', '/v1/messages')), ['claude-messages', 'whole', undefined]);
+  assert.deepStrictEqual(verdict(head('POST', '/v1/messages', { query: 'beta=true' })), ['claude-messages', 'whole', undefined]);
+  assert.deepStrictEqual(verdict(head('GET', '/api/claude_code/settings')), ['claude-code-settings', 'continue', undefined]);
+  // Belirteç sayma isteği gövde taşır: taslakta gövdesiz tanımlı yan yoldur ve kayıtta bununla işaretlenir.
+  assert.deepStrictEqual(verdict(head('POST', '/v1/messages/count_tokens')), ['claude-count-tokens', 'deny', 'body_not_allowed']);
+  // Görülmeyen yol, sorgu ve başlık adı işaretlenir.
+  assert.strictEqual(requestHead(r, head('POST', '/v1/messages/batches')).reason, 'route_not_allowed');
+  assert.strictEqual(requestHead(r, head('POST', '/v1/messages', { query: 'beta=false' })).reason, 'query_not_allowed');
+  const extra = head('POST', '/v1/messages');
+  extra.headers.push({ name: 'x-stainless-lang', value: 'js' });
+  assert.deepStrictEqual([requestHead(r, extra).reason, requestHead(r, extra).detail], ['header_not_allowed', 'x-stainless-lang']);
+  // Özellik açan başlığın değeri gözlenir.
+  const route = r.byTarget.get('api.anthropic.com POST /v1/messages');
+  assert.deepStrictEqual(headerObserved(route, extra.headers).observed['anthropic-beta'], ['v-anthropic-beta']);
+
+  // 2026-12-27 denemelerinde görülen gövde alanları (model, output_config.effort, tools, thinking, max_tokens) ve
+  // Messages API'nin açık alanlarıyla bir örnek; değerler uydurmadır.
+  const body = (over = {}) => ({ model: 'gpt-fake', max_tokens: 32000, stream: true, thinking: { type: 'adaptive' }, output_config: { effort: 'low' },
+    tools: [{ name: 'Bash' }, { name: 'Read' }], messages: [{ role: 'user', content: [{ type: 'text' }] }], ...over });
+  const ok = requestBody(r, route, Buffer.from(JSON.stringify(body())));
+  assert.deepStrictEqual([ok.reason, ok.observed.model, ok.observed['output_config.effort'], ok.observed['thinking.type'], ok.observed['tools[].name'], ok.observed['tools[].type']],
+    [null, ['gpt-fake'], ['low'], ['adaptive'], ['Bash', 'Read'], undefined]);
+  // Başka model ya da efor kuralın kararında görünür; efor alanı hiç yoksa da.
+  assert.strictEqual(requestBody(r, route, Buffer.from(JSON.stringify(body({ model: 'gpt-other' })))).reason, 'value_not_allowed');
+  assert.strictEqual(requestBody(r, route, Buffer.from(JSON.stringify(body({ output_config: { effort: 'high' } })))).reason, 'value_not_allowed');
+  assert.strictEqual(requestBody(r, route, Buffer.from(JSON.stringify(body({ output_config: undefined })))).reason, 'field_missing');
+  // Sağlayıcıda çalışan araç (web araması), uzak araç sunucusu ve sağlayıcı aracının çağrı bloğu kayıtta görünür.
+  const hosted = requestBody(r, route, Buffer.from(JSON.stringify(body({ tools: [{ type: 'web_search_20250305', name: 'web_search' }], mcp_servers: [{ type: 'url', name: 'x', url: 'https://mcp.example.test' }],
+    messages: [{ role: 'assistant', content: [{ type: 'server_tool_use' }] }] }))));
+  assert.deepStrictEqual([hosted.observed['tools[].type'], hosted.observed['mcp_servers[].url'], hosted.observed['messages[].content[].type']],
+    [['web_search_20250305'], ['https://mcp.example.test'], ['server_tool_use']]);
+  // Mesaj ve sistem metni, kullanıcı kimliği gözlenmez; alan yolları kayda girer.
+  const text = requestBody(r, route, Buffer.from(JSON.stringify(body({ system: [{ type: 'text', text: 'gizli sistem metni' }], metadata: { user_id: 'kimlik' },
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'gizli görev metni' }] }] }))));
+  assert.ok(!JSON.stringify(text.observed).includes('gizli') && !JSON.stringify(text.observed).includes('kimlik'));
+  assert.ok(text.paths.includes('messages[].content[].text') && text.paths.includes('system[].text'));
 });
 
 test('Codex gözlem taslağı: 2026-12-27 koşusunda görülen her isteğin yolu, sorgusu ve başlık adları tanımlıdır', () => {
