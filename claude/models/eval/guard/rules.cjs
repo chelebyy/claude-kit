@@ -44,6 +44,10 @@
 //   kod birimi sırasıyla, boşluksuz (valueDigest). Uzun ya da iç içe bir değeri (bir araç tanımının tamamı) kuralın
 //   içine yazmadan sabitler. Yalnızca şart ekler: özetlenen değerin içi yine yürünür ve altındaki yollar yine listede
 //   olmalıdır (içine bakılmayan bölüm değildir). Özet yolları iç içe olamaz (bir değer en çok bir kez özetlenir).
+//   Özet ayrıştırılmış değerden alınır. Reddetme kipinde iletilen gövde de ondan yazılır: sınanan ile giden aynıdır.
+//   Kayıt kipinde gövde değiştirilmeden geçer: yinelenen anahtar taşıyan bir gövdede kayıttaki özet, sağlayıcının
+//   okuduğu değerin özeti olmayabilir. Bir istekte en çok digestCount değer özetlenir ve digestDepth'ten derin değer
+//   özetlenmez: böyle bir değer sabiti karşılamaz (reddedilir), gözlemde eksik diye işaretlenir.
 //   observe_digests: o yollardaki değerlerin özetleri kayda yazılır; hiçbir isteği kısıtlamaz. Sabitlenecek özetler
 //   böyle bir gözlem koşusundan okunur.
 //   string_or (bir yolda iki biçim): nesne ya da dizi beklenen o yolda bir dize de geçer (ör. bir araç çıktısı düz
@@ -57,7 +61,9 @@
 const LIMITS = { specBytes: 60000, routes: 64, list: 512, text: 256, observedPaths: 1000, observedValues: 64, value: 160,
   // Özetler: bir değerin özetlenebileceği en büyük iç içelik (daha derini özetlenmez: sabit varsa reddedilir, gözlemde
   // eksik diye işaretlenir), yol başına kayda yazılan ayrı özet sayısı ve kayda girecek toplam metin (bayt).
-  digestDepth: 64, digestValues: 64, digestsBytes: 32 * 1024,
+  // digestCount: bir istekte özetlenen en çok değer sayısı (her özet ayrı bir hesaptır; çok sayıda küçük değer servisi
+  // oyalamasın). Fazlası özetlenmez: sabit varsa reddedilir, gözlemde eksik diye işaretlenir.
+  digestDepth: 64, digestValues: 64, digestsBytes: 32 * 1024, digestCount: 4096,
   // Kayıt satırına girecek metnin bütçeleri (bayt): görülen yollar ve gözlenen değerler. Satır sınırının (256 KiB) altında kalır.
   // pathText (bir yolun kayda yazılan en uzun hali) `text` ile aynıdır: bir kuralın listeleyebildiği her yol (en çok
   // `text` karakter) kayda kesilmeden girer ve içine inilen en uzun kap yolu da odur. Önceki sınır (120), 2026-12-28
@@ -268,26 +274,39 @@ function bodyExtrasProblem(b, shape, opaqueSet) {
   return null;
 }
 
-// Bir değerin kurallı JSON yazımı: nesne anahtarları kod birimi sırasıyla, boşluksuz. Ayrıştırılmış değerden kurulur
-// (iletilen gövde de ondan yazılır): anahtar sırası, boşluk ve yinelenen anahtar özeti değiştirmez. digestDepth'ten
-// derin bir değer için null döner.
-function canonical(v, depth = 0) {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v);
-  if (depth >= LIMITS.digestDepth) return null;
-  const parts = [];
-  if (Array.isArray(v)) {
-    for (const x of v) { const s = canonical(x, depth + 1); if (s === null) return null; parts.push(s); }
-    return '[' + parts.join(',') + ']';
-  }
-  for (const k of Object.keys(v).sort()) { const s = canonical(v[k], depth + 1); if (s === null) return null; parts.push(JSON.stringify(k) + ':' + s); }
-  return '{' + parts.join(',') + '}';
-}
-
-// Ayrıştırılmış bir JSON değerinin özeti (digests ve observe_digests bunu kullanır). Özetlenemeyecek kadar derin
-// değer için null.
+// Ayrıştırılmış bir JSON değerinin özeti (digests ve observe_digests bunu kullanır): değerin kurallı JSON yazımının
+// SHA-256'sı. Kurallı yazım: nesne anahtarları kod birimi sırasıyla, boşluksuz; ayrıştırılmış değerden kurulur, bu
+// yüzden anahtar sırası, boşluk ve yinelenen anahtar özeti değiştirmez. Yazım tek bir metin olarak kurulmaz, parça
+// parça özete verilir: iç içe bir değerde her düzey alt ağacın metnini yeniden kopyalamaz (tek 4 MiB gövde yüzlerce
+// MiB geçici bellek istemesin). digestDepth'ten derin bir değer özetlenmez: null döner.
 function valueDigest(v) {
-  const s = canonical(v);
-  return s === null ? null : crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  const hash = crypto.createHash('sha256');
+  let chunk = '';
+  // Parça sınırı her zaman iki yazım birimi arasındadır (bir dizenin ortasında değil): UTF-8'e ayrı ayrı çevrilen
+  // parçaların birleşimi, metnin bütününün çevirisiyle aynıdır.
+  const put = text => { chunk += text; if (chunk.length >= 8192) { hash.update(chunk, 'utf8'); chunk = ''; } };
+  const write = (x, depth) => {
+    if (x === null || typeof x !== 'object') { put(JSON.stringify(x)); return true; }
+    if (depth >= LIMITS.digestDepth) return false;
+    if (Array.isArray(x)) {
+      put('[');
+      for (let i = 0; i < x.length; i++) { if (i) put(','); if (!write(x[i], depth + 1)) return false; }
+      put(']');
+      return true;
+    }
+    put('{');
+    let first = true;
+    for (const k of Object.keys(x).sort()) {
+      put((first ? '' : ',') + JSON.stringify(k) + ':');
+      first = false;
+      if (!write(x[k], depth + 1)) return false;
+    }
+    put('}');
+    return true;
+  };
+  if (!write(v, 0)) return null;
+  hash.update(chunk, 'utf8');
+  return hash.digest('hex');
 }
 
 // Doğrulanmış kuralı arama yapılarına çevirir.
@@ -484,20 +503,27 @@ function requestBody(rules, route, buf) {
   // karşılamaz; gözlemde eksik diye işaretlenir.
   const digestsSeen = new Map();
   let digestsBytes = 0;
+  let digestCount = 0;
   const digest = (q, x) => {
     const pin = b.digests.get(q);
     const watched = b.observeDigests.has(q);
     if (!pin && !watched) return;
-    const hex = valueDigest(x);
+    // Sonucu değiştiremeyecek özet hesaplanmaz: istek zaten bir nedene takıldıysa sabit yeni bir neden yazamaz (ilk
+    // neden kalır) ve değer gözlenmiyorsa özetine gerek yoktur.
+    if (!watched && out.reason) return;
+    // İstek başına sınır: fazlası özetlenmez ve özetlenemeyen (çok derin) değer gibi ele alınır.
+    const hex = digestCount < LIMITS.digestCount ? valueDigest(x) : null;
+    digestCount++;
     if (pin && !(hex && pin.has(hex))) fail('digest_not_allowed', q);
     if (!watched) return;
     if (!hex) { out.digestsTruncated = true; return; }
-    const list = digestsSeen.get(q) || [];
-    if (list.includes(hex)) return;
-    const cost = hex.length + 3;
-    if (list.length >= LIMITS.digestValues || digestsBytes + cost > LIMITS.digestsBytes) { out.digestsTruncated = true; return; }
-    list.push(hex); digestsBytes += cost;
-    digestsSeen.set(q, list);
+    const list = digestsSeen.get(q);
+    if (list && list.includes(hex)) return;
+    // Bütçe kayıt satırına girecek metni sayar: özet ve, yol ilk kez yazılıyorsa, yolun adı.
+    const cost = hex.length + 3 + (list ? 0 : Buffer.byteLength(JSON.stringify(q), 'utf8') + 3);
+    if ((list ? list.length : 0) >= LIMITS.digestValues || digestsBytes + cost > LIMITS.digestsBytes) { out.digestsTruncated = true; return; }
+    if (list) list.push(hex); else digestsSeen.set(q, [hex]);
+    digestsBytes += cost;
   };
   // Öğe içinde bir yol bulunuyor mu (elements'in require'ı): anahtarlar öğenin kendi alanları olmalı, ara değerler nesne.
   const inElement = (x, r) => {

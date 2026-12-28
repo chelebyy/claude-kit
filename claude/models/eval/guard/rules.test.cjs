@@ -852,3 +852,56 @@ test('bir yolda iki biçim: izin verilen yolda dize de geçer; başka tek değer
   const old = requestBody(recOld, recOld.routes[0], buf(text));
   assert.deepStrictEqual([old.reason, old.detail, old.stringForms], ['value_not_allowed', 'input[].output', undefined]);
 });
+
+test('özet, kurallı yazımın tek metin olarak kurulmuş halinin özetiyle aynıdır (parça sınırlarını aşan, iç içe ve çok baytlı değerlerde de)', () => {
+  // Başvuru: yazımı tek bir metin olarak kuran basit bir uygulama.
+  const reference = v => {
+    if (v === null || typeof v !== 'object') return JSON.stringify(v);
+    if (Array.isArray(v)) return '[' + v.map(reference).join(',') + ']';
+    return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + reference(v[k])).join(',') + '}';
+  };
+  const sha = s => nodeCrypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  let nested = { z: '😀'.repeat(3000), a: ['ş', 1.5, -0, false, null, '\ud800', 'x'.repeat(8191), '€'.repeat(8193)], '': {}, 'k"\\': [] };
+  for (let i = 0; i < 20; i++) nested = { b: [nested, i, '😀' + 'y'.repeat(4095 + i)], a: { [String(i)]: nested.a } };
+  for (const v of [nested, [], {}, [[]], [{}], '', 'x'.repeat(8192), '😀'.repeat(4096), Array.from({ length: 9000 }, (_, i) => i), { 10: 'a', 9: 'b', b: 1, a: 2 }]) {
+    assert.strictEqual(valueDigest(v), sha(reference(v)));
+  }
+});
+
+test('özet hesabının sınırları: yol adı bütçeye sayılır, istek başına özet sayısı sınırlıdır, sonucu değiştirmeyecek özet hesaplanmaz', () => {
+  // Çok sayıda yol: bütçe yalnızca özetleri değil kayıt satırına girecek yol adlarını da sayar.
+  const names = Array.from({ length: 450 }, (_, i) => 'field_' + String(i).padStart(3, '0') + '_value');
+  const wide = compile({ version: 1, mode: 'record', routes: [{ id: 'r', host: 'h.example', method: 'POST', path: '/r', kind: 'model', response: 'openai-responses',
+    body: { paths: ['model', ...names], observe_digests: names } }] });
+  const all = requestBody(wide, wide.routes[0], buf(Object.fromEntries([['model', 'm'], ...names.map(n => [n, 'ordinary value'])])));
+  assert.ok(Buffer.byteLength(JSON.stringify(all.digests)) <= LIMITS.digestsBytes, String(Buffer.byteLength(JSON.stringify(all.digests))));
+  assert.strictEqual(all.digestsTruncated, true);
+  assert.ok(Object.keys(all.digests).length > 300 && Object.keys(all.digests).length < 450);
+  // Sığan istekte işaret yoktur.
+  const few = requestBody(wide, wide.routes[0], buf(Object.fromEntries([['model', 'm'], ...names.slice(0, 100).map(n => [n, 'ordinary value'])])));
+  assert.deepStrictEqual([Object.keys(few.digests).length, few.digestsTruncated], [100, false]);
+  // İstek başına sınır: sınırı aşan değer özetlenmez; sabit onu geçirmez, gözlem eksik diye işaretlenir.
+  const pinned = itemRules({ digests: { 'input[].content[].text': [valueDigest('t')] } });
+  const texts = n => items(b => { b.input[2].content = Array.from({ length: n }, () => ({ type: 'input_text', text: 't' })); });
+  assert.strictEqual(requestBody(pinned, pinned.routes[0], buf(texts(LIMITS.digestCount))).reason, null);
+  const over = requestBody(pinned, pinned.routes[0], buf(texts(LIMITS.digestCount + 1)));
+  assert.deepStrictEqual([over.reason, over.detail], ['digest_not_allowed', 'input[].content[].text']);
+  const watched = itemRules({ observe_digests: ['input[].content[].text'] }, 'record');
+  assert.strictEqual(requestBody(watched, watched.routes[0], buf(texts(LIMITS.digestCount))).digestsTruncated, false);
+  const overWatched = requestBody(watched, watched.routes[0], buf(texts(LIMITS.digestCount + 1)));
+  assert.deepStrictEqual([overWatched.reason, overWatched.digests, overWatched.digestsTruncated], [null, { 'input[].content[].text': [valueDigest('t')] }, true]);
+  // Karar verildikten sonra yalnızca sabitlenen (gözlenmeyen) bir yol için özet hesaplanmaz; gözlenen yol için hesaplanır.
+  const counted = (rules, body) => {
+    const original = nodeCrypto.createHash;
+    let calls = 0;
+    nodeCrypto.createHash = (...args) => { calls++; return original(...args); };
+    try { return [requestBody(rules, rules.routes[0], buf(body)).reason, calls]; } finally { nodeCrypto.createHash = original; }
+  };
+  const wrong = items(b => { b.input[2].content = Array.from({ length: 500 }, (_, i) => ({ type: 'input_text', text: 'wrong ' + i })); });
+  assert.deepStrictEqual(counted(pinned, wrong), ['digest_not_allowed', 1]);
+  assert.deepStrictEqual(counted(pinned, texts(500)), [null, 500]);
+  const both2 = itemRules({ digests: { 'input[].content[].text': [valueDigest('t')] }, observe_digests: ['input[].content[].text'] }, 'record');
+  assert.deepStrictEqual(counted(both2, wrong), ['digest_not_allowed', 500]);
+  // Başka bir nedenle zaten reddedilmiş istekte de (listede olmayan alan) sabit için özet hesaplanmaz.
+  assert.deepStrictEqual(counted(pinned, { extra: 1, ...texts(500) }), ['field_not_allowed', 0]);
+});
