@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { check, lex } = require('./model-guard.cjs');
+const { check, lex, invocations } = require('./model-guard.cjs');
 
 const REGISTRY_FILE = path.join(__dirname, '..', 'models', 'registry.json');
 const registry = require(REGISTRY_FILE);
@@ -542,6 +542,15 @@ test('süre sınırı sözcüklere ayırmayı da kapsar: hiç kabuk adı geçmey
   } finally { performance.now = realNow; }
   // Süre her denetimde yeniden başlar: süreyle engellenen bir denetimden sonraki denetim olağan kararını verir ve
   // doğrudan çağrılan lex() süreyle sınırlanmaz (sahte saatle de).
+  // Geniş sınır seçenek taramasınınkinden ayrıdır: saat 2 sn ileri atlasa da (dar sınırın ötesi, geniş sınırın
+  // içi) kabuk adı geçmeyen bu komut olağan kararını alır; yavaş bir makinede büyük ama olağan bir komut böyledir.
+  // İlk iki okuma (denetimin ve taramanın başı) gerçek saattir, sonrakiler 2 sn ileridedir.
+  let reads = 0;
+  performance.now = () => realNow.call(performance) + (++reads > 2 ? 2000 : 0);
+  try {
+    denied(cmd, /unapproved/);
+    assert.ok(reads > 2, 'saat tarama sırasında okunmadı');
+  } finally { performance.now = realNow; }
   denied(cmd, /unapproved/);
   performance.now = () => (fake += 1000);
   try {
@@ -589,6 +598,14 @@ test('saat, adım sayısı az ama her adımı pahalı olan taramada da okunur: �
   performance.now = () => (fake += 1000);
   try {
     denied(few, /too large or too deeply nested to check/);
+  } finally { performance.now = realNow; }
+  // Aynı şey taramanın kendisinde (invocations) de sınanır: check() içinde sözcüklere ayırmanın geniş süre sınırı da
+  // saati okur ve bu girdide ondan önce dolabilir; doğrudan çağrıda yalnızca seçenek taramasının sınırı vardır.
+  assert.ok(Array.isArray(invocations(few.tool_input.command, 'bash')));
+  fake = performance.now();
+  performance.now = () => (fake += 1000);
+  try {
+    assert.throws(() => invocations(few.tool_input.command, 'bash'), e => e.tooComplex === true);
   } finally { performance.now = realNow; }
 });
 

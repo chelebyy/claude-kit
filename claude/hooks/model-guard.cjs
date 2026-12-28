@@ -35,12 +35,15 @@ const SCAN_STEPS = 20000000;
 // adımda saniyeler tutabilir ve yalnız adım sayan bir okuma ona hiç sıra getirmez.
 // Saat tekdüzedir (performance.now): sistem saatinin geri ya da ileri alınması süre sınırını kapatmaz ya da
 // yersiz yere doldurmaz.
-// Süre sınırı yalnız seçenek taramalarını değil, taramanın bütününü kapsar: sözcüklere ayırma (lexOnce, lexOnceRaw),
-// tekrarların atılması ve liste döngüsü de iş sayar. Çok sayıda kısa komuttan oluşan birkaç megabaytlık bir metin
-// hiç adım atmadan saniyeler tutabilir. Süre denetimin başından sayılır (taramadan önceki iş de süreden düşer).
-// scanUntil yalnızca check() içindeki tarama sürerken sonludur; dışarıdan doğrudan çağrılan lex() ve invocations()
-// süreyle sınırlanmaz.
+// İkinci, daha geniş bir süre sınırı (SCAN_TOTAL_MS) taramanın bütününü kapsar: sözcüklere ayırma (lexOnce,
+// lexOnceRaw), tekrarların atılması ve liste döngüsü de iş sayar. Çok sayıda kısa komuttan oluşan birkaç megabaytlık
+// bir metin hiç adım atmadan saniyeler tutabilir. Bu sınır denetimin başından sayılır (taramadan önceki iş de süreden
+// düşer) ve seçenek taramasınınkinden geniştir: büyük ama olağan bir komutun sözcüklere ayrılması yavaş bir makinede
+// 2 saniyeyi geçer (ölçüldü: yaklaşık 3 milyon karakterlik tek bir codex komutu, yavaş CI koşucusunda 2175 ms) ve
+// kendi kararını almalıdır; seçenek taramasının dar sınırı ona uygulanmaz. scanUntil yalnızca check() içindeki
+// tarama sürerken sonludur; dışarıdan doğrudan çağrılan lex() bu sınırla sınırlanmaz.
 const SCAN_MS = 1500;
+const SCAN_TOTAL_MS = 3500;
 const SCAN_STEP_WORK = 64;
 const SCAN_CLOCK_WORK = 16384 * SCAN_STEP_WORK;
 const LEX_CHAR_WORK = 16;
@@ -474,6 +477,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   function single() {
     let s = '';
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i++];
       if (c === "'") {
         if (shell === 'ps' && src[i] === "'") { s += "'"; i++; continue; } // PowerShell: '' → '
@@ -487,6 +491,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
   function double(depth) {
     let s = '';
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i];
       if (c === '"') {
         i++;
@@ -865,6 +870,7 @@ function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
     let body = '', raw = '';
     let j = i;
     while (j < src.length && src[j] !== '`') {
+      spendWork(LEX_CHAR_WORK);
       if (src[j] === '\\' && j + 1 < src.length) {
         const n = src[j + 1];
         if (inDouble && n === '"') dq = true;
@@ -889,6 +895,7 @@ function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
   function single() {
     let s = '';
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i++];
       if (c === "'") {
         if (shell === 'ps' && src[i] === "'") { s += "'"; i++; continue; } // PowerShell: '' → '
@@ -902,6 +909,7 @@ function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
   function double(depth) {
     let s = '';
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i];
       if (c === '"') {
         i++;
@@ -1017,8 +1025,15 @@ const TEXT_TOOLS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-s
 
 // Bir kabuk komutundaki codex exec/review ve claude -p çağrılarını, kullandıkları model
 // değerleriyle döndürür: [{ kind, models: [...], profile: bool }]
-function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0 }) {
-  const spend = spendWork;
+function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0, work: 0, until: performance.now() + SCAN_MS }) {
+  // Seçenek taramasının işini sayar ve iş SCAN_CLOCK_WORK'ü geçtikçe saate bakar (dar sınır: SCAN_MS, taramanın
+  // başından). `until` taşımayan bir visited nesnesinde bu sınır yoktur (karşılaştırma hiçbir zaman doğru olmaz).
+  const spend = units => {
+    visited.work = (visited.work || 0) + units;
+    if (visited.work < SCAN_CLOCK_WORK) return;
+    visited.work = 0;
+    if (performance.now() > visited.until) tooComplex();
+  };
   // word: bu adımda taranan sözcük (varsa); uzunluğu işe eklenir.
   const step = word => {
     if (++visited.steps > SCAN_STEPS) tooComplex();
@@ -1071,7 +1086,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     }
   }
   for (const words of lists) {
-    spend(SCAN_STEP_WORK * (1 + words.length));
+    spendWork(SCAN_STEP_WORK * (1 + words.length));
     // Yönlendirme sözcüklerini (ve ayrı yazılmış hedeflerini) atlayıp j'den sonraki ilk argümanın yerini
     // verir. Kabuk yönlendirmeleri komutun argümanlarına girmez: bash -c > /dev/null '…' içinde betik
     // '…'dur. Heredoc işareti tek sözcüktür (gövdeyi lexer zaten okudu); <<< işleneni atlanır.
@@ -1805,7 +1820,7 @@ function check(input, registry, local = {}, projectDir = input && input.cwd) {
     let invs;
     heredocWork = 0;
     scanWork = 0;
-    scanUntil = started + SCAN_MS;
+    scanUntil = started + SCAN_TOTAL_MS;
     try {
       invs = invocations(ti.command, tool === 'Bash' ? 'bash' : 'ps');
     } catch (e) {
