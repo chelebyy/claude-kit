@@ -378,6 +378,12 @@ test('depodaki kural dosyaları geçerlidir; gözlem taslağı yalnızca kayıt 
   fs.writeFileSync(path.join(dir, 'deneme.json'), flipped);
   assert.throws(() => loadRules(path.join(dir, 'deneme-gozlem.json'), run), /observation draft and must be in record mode/);
   assert.strictEqual(loadRules(path.join(dir, 'deneme.json'), run).mode, 'enforce');
+  // Ad denetimi yolun yazımıyla atlatılamaz: okuyucu yalnızca dize yol kabul eder (bir file: URL nesnesinin sorgusu
+  // dosya adını değiştirmeden ad denetimini şaşırtırdı) ve adın büyük-küçük harfine bakmaz.
+  assert.throws(() => loadRules(new URL(require('node:url').pathToFileURL(path.join(dir, 'deneme-gozlem.json')).href + '?x'), run), /must be a string/);
+  assert.throws(() => loadRules(Buffer.from(path.join(dir, 'deneme-gozlem.json')), run), /must be a string/);
+  fs.writeFileSync(path.join(dir, 'deneme-GOZLEM.JSON'), flipped);
+  assert.throws(() => loadRules(path.join(dir, 'deneme-GOZLEM.JSON'), run), /observation draft and must be in record mode/);
   assert.deepStrictEqual(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).hosts, ['ab.chatgpt.com', 'chatgpt.com']);
   assert.deepStrictEqual(loadRules(path.join(RULES_DIR, 'claude-gozlem.json'), run).hosts, ['api.anthropic.com']);
   for (const [n, profile] of [['codex-gozlem.json', 'codex-eval.yaml'], ['claude-gozlem.json', 'claude-eval.yaml']]) {
