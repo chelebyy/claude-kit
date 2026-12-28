@@ -51,7 +51,7 @@ Bu kayıt aşağıdaki listeyi ("Bu taslakla yapılan bir gözlem koşusundan so
 ### Ne yapar
 
 - Görülen altı hedefi adlandırır; listede olmayan hedef kayıtta `route_not_allowed` işaretini alır. `alpha/search` yolu listede yoktur.
-- Beş yan yolu gövdesiz tanımlar. Gövde taşıyan yan istekler (analitik olayları, ölçüm verisi) kayıtta `body_not_allowed` işaretini alır: kayıt, hangi yan isteğin gövde taşıdığını böyle gösterir. Bu isteklerin gövdesinde neye izin verileceği açık bir sorudur (sözleşme, 15. bölüm, 12. açık madde).
+- Beş yan yolu gövdesiz tanımlar. Gövde taşıyan yan istekler (analitik olayları, ölçüm verisi) kayıtta `body_not_allowed` işaretini alır: kayıt, hangi yan isteğin gövde taşıdığını böyle gösterir. Kullanıcının 2026-12-28 kararıyla gövde taşıyan yan istek reddedilir (sözleşme, 6. bölüm, 7. madde).
 - Model yolunda içine bakılmayan bölüm yoktur: gövdenin bütün alan yolları kayda girsin diye. Bu yüzden model istekleri bu taslakla `field_not_allowed` işaretini alır (ör. `input[].content`); beklenen budur. Yollar bir kayıt satırında en çok 1000 tanedir ve 96 KiB'tır, bir yol en çok 256 karakter yazılır; biri aşılırsa satır `paths_truncated` taşır ve gözlem eksiktir.
 - Model ve düşünme ayarı koşunun değerlerine sabitlenir (`${model}`, `${effort}`) ve zorunludur.
 - Ayar taşıyan alanların değerlerini kayda yazar (`observe`): model, düşünme ayarı, akış, saklama, araç seçimi, hizmet katmanı, erişim programı, `include` listesi, öğe türleri ve rolleri, girdi öğesindeki düşünme ayarı (`input[].reasoning.effort`), araç türleri ve adları (iki taşınma biçiminde de).
@@ -92,7 +92,7 @@ Aşağıda "reddedilir" diye yazılan her şey, kuralın reddetme kipinde verece
   - `client_metadata.guardian_credits_requested` değerini araç, ChatGPT hesabıyla ve Codex arka ucuyla çalışan, inceleyici olmayan oturumlarda `"true"` olarak ekler (`codex-rs/core/src/client.rs`, `set_guardian_metadata`). Sağlayıcıda ne yaptığı bilinmiyor.
   - `prompt_cache_key` varsayılan olarak oturumdan türetilir; araçta özel bir değer ya da alanın hiç gönderilmemesi de seçilebilir (`codex-rs/core/src/client.rs`, `PromptCacheKey`).
   - Yönlendirme başlığının biçimi (`model=<model>`, katman verildiyse `;tier=<katman>`): yukarıda.
-- **Kullanıcı kararı (2026-12-28):** gövde taşıyan yan istek reddedilir; yan yollar gövdesiz kalır ve gövdesi serbest yan yol listeye girmez. Sözleşmenin bu soruyu açık tutan cümleleri (6. bölüm, 7. madde; 15. bölüm, 12. açık madde) bu kararla henüz güncellenmedi; ikisi ayrışırsa sözleşme geçerlidir.
+- **Kullanıcı kararı (2026-12-28):** gövde taşıyan yan istek reddedilir; yan yollar gövdesiz kalır ve gövdesi serbest yan yol listeye girmez. Sözleşme bu kararı sürüm 0.8'de yazar (6. bölüm, 7. madde; 15. bölümdeki tablo); ikisi ayrışırsa sözleşme geçerlidir.
 
 ### Ne yapar
 
@@ -111,7 +111,7 @@ Aşağıda "reddedilir" diye yazılan her şey, kuralın reddetme kipinde verece
 - **Eleman düzeyinde zorunluluk yoktur.** Sabitlenen bir alanı hiç taşımayan dizi elemanı geçer: `type` alanı olmayan bir girdi öğesi (ör. yalnızca `id` taşıyan bir öğe; sağlayıcı bunu saklanmış bir öğeye başvuru olarak okuyabilir, `store: false` bunun etkisini sınırlar), `type` ya da `name` alanı olmayan bir araç girdisi, `reasoning` alanı olmayan (ya da `null` ya da boş olan) bir `configuration_update` öğesi. Sağlayıcının böyle bir elemanı nasıl okuduğu denenmedi; efor taşımayan bir ayar öğesini "varsayılana dön" diye okuyorsa efor sabiti konuşmanın içinde atlatılabilir. Motor sonradan öğe başına kuralı kazandı; bu dosya henüz kullanmaz (aşağıda "Motorun sonradan eklenen anahtarları").
 - **`prompt_cache_key` adayın elindedir.** Değeri sınanmaz; araç onu oturumdan türetir ama başka bir değer de gönderilebilir (ör. yinelenen denemelerde aynı anahtar). Önbellek bölümlemesini, dolayısıyla süreyi ve belirteç maliyetini etkileyebilir. Motor bir alanı koşuya özgü, güvenilen bir değere bağlayamaz.
 - **Sınanmayan öteki değerler bir ayar taşıyor olabilir.** `chatgpt-account-id` başlığının değeri serbesttir (kimlik bilgisi birden çok çalışma alanı için geçerliyse aday istekleri başka bir çalışma alanına yöneltebilir; denenmedi). `x-codex-turn-metadata` ve `x-codex-turn-state` başlıklarının, gövdedeki `client_metadata.x-codex-turn-metadata` alanının ve `input[].internal_chat_message_metadata_passthrough` altındaki alanların sağlayıcıda bir şeyi değiştirip değiştirmediği bilinmiyor. Zorunlu olmayan bir başlık servisten saklanabilir (sözleşme, 6. bölüm, 7. madde, "Saklanabilen başlıklar").
-- **Yan yollar.** İki ölçüm yoluna gövdesiz bir istek geçer ve yan yollarda hiçbir başlık değeri sınanmaz (ör. `user-agent` serbest metindir). Sözleşmenin gövde taşıyan yan isteklerle ilgili açık maddesi kullanıcı kararıyla güncellenmedi.
+- **Yan yollar.** İki ölçüm yoluna gövdesiz bir istek geçer ve yan yollarda hiçbir başlık değeri sınanmaz (ör. `user-agent` serbest metindir). Gövde taşıyan yan istek kullanıcı kararıyla reddedilir (sözleşme, 6. bölüm, 7. madde); gövdesiz bir yan isteğin aday için ne kadar çıkış olabileceği ayrıca değerlendirilmedi (sözleşme, 15. bölüm, 12. açık madde).
 
 ### Bilinen sınırlar (dürüst bir isteğin reddedilebileceği yerler)
 
