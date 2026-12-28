@@ -10,13 +10,17 @@
 //   { version: 1, mode: 'enforce' | 'record', routes: [ROUTE, ...] }
 //   ROUTE = { id, host, method, path, kind: 'model' | 'side',
 //             query: 'any' | [tam sorgu metni, ...]   (yoksa yalnızca boş sorgu),
-//             headers: { allow: [ad], pins: { ad: [değer] }, tokens: { ad: [parça] }, require: [ad] }   (isteğe bağlı),
+//             headers: { allow: [ad], pins: { ad: [değer] }, tokens: { ad: [parça] }, require: [ad], observe: [ad] }   (isteğe bağlı),
 //             body: 'none' | 'any'                      (side; yoksa 'none'),
 //             body: { opaque: [yol], paths: [yol], pins: { yol: [değer] }, require: [yol], observe: [yol] }   (model),
 //             response: 'anthropic' | 'openai-responses' (model; yanıttan alan okuma biçimi),
 //             response_headers: [ad, ...] }             (kayda değeri yazılacak yanıt başlıkları)
 //   Başlık kuralı: yalnızca allow, pins, tokens ve require'da adı geçen başlıklar gönderilebilir; pins tam değeri,
-//   tokens virgülle ayrılmış parçaları sınar; require'daki her başlık bulunmalıdır.
+//   tokens virgülle ayrılmış parçaları sınar; require'daki her başlık bulunmalıdır. observe: değeri kayda yazılacak
+//   başlıklar (özellik açan başlıkların değerleri gözlem koşusunda buradan okunur); izin vermez, yalnızca izinli bir
+//   başlık gözlenebilir ve adı kimlik bilgisi taşıyabileceğini düşündüren bir başlık (authorization, cookie, key,
+//   token...) gözlenemez. Bu ad denetimi bir emniyet payıdır, güvence değildir: hangi başlığın gözleneceğine kuralı
+//   yazan karar verir.
 //   Gövde yolu: nesne anahtarları '.' ile, dizi elemanları '[]' ile yazılır (ör. 'tools[].name'). Bir dizinin skaler
 //   elemanları ancak 'yol[]' listedeyse (paths ya da pins) geçer.
 //   opaque: içine bakılmayan alt ağaçlar (mesaj içeriği gibi serbest metin). paths: bunların dışında izinli anahtar
@@ -34,12 +38,16 @@ const LIMITS = { specBytes: 60000, routes: 64, list: 512, text: 256, observedPat
   pathText: 120, pathsBytes: 96 * 1024, observedBytes: 32 * 1024,
   // OpenShell isteğin başını 128 satır ve kodlanmış 64 KiB ile sınırlar; sınıra dayanan bir baş eksik olabilir. Bayt
   // sınırı kodlama payı için düşük tutulur.
-  headerLines: 128, headerBytes: 48 * 1024 };
+  headerLines: 128, headerBytes: 48 * 1024,
+  // Gözlenen istek başlıkları: başlık başına ayrı değer sayısı ve kayıt satırına girecek toplam metin (bayt).
+  headerObservedValues: 8, headerObservedBytes: 8 * 1024 };
 const PATH = /^[^.[\]]+(\[\])*(\.[^.[\]]+(\[\])*)*$/;
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
 const ROUTE_KEYS = ['id', 'host', 'method', 'path', 'kind', 'query', 'headers', 'body', 'response', 'response_headers'];
 const BODY_KEYS = ['opaque', 'paths', 'pins', 'require', 'observe'];
-const HEADER_KEYS = ['allow', 'pins', 'tokens', 'require'];
+const HEADER_KEYS = ['allow', 'pins', 'tokens', 'require', 'observe'];
+// Adı bunlardan birini içeren başlığın değeri kayda yazdırılamaz (headers.observe).
+const CREDENTIAL_NAME = /authorization|cookie|key|token|secret|password|credential/;
 const RESPONSE_KINDS = ['anthropic', 'openai-responses'];
 const BAD_KEY = /[.[\]]/;
 
@@ -119,7 +127,7 @@ function specProblem(spec) {
     if (r.headers !== undefined) {
       const h = r.headers;
       if (!isObj(h) || !onlyKeys(h, HEADER_KEYS)) return at + ': headers has an unknown key';
-      for (const k of ['allow', 'require']) if (h[k] !== undefined && !strList(h[k])) return at + ': headers.' + k + ' must be a list of names';
+      for (const k of ['allow', 'require', 'observe']) if (h[k] !== undefined && !strList(h[k])) return at + ': headers.' + k + ' must be a list of names';
       for (const k of ['pins', 'tokens']) {
         if (h[k] === undefined) continue;
         const p = pinsProblem(h[k], 'headers.' + k);
@@ -127,7 +135,12 @@ function specProblem(spec) {
         if (!Object.values(h[k]).every(l => l.every(x => typeof x === 'string'))) return at + ': headers.' + k + ' values must be strings';
       }
       const names = [...(h.allow || []), ...(h.require || []), ...Object.keys(h.pins || {}), ...Object.keys(h.tokens || {})];
-      if (!names.every(n => /^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(n))) return at + ': header names must be lowercase tokens';
+      if (![...names, ...(h.observe || [])].every(n => /^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(n))) return at + ': header names must be lowercase tokens';
+      // Gözlemek izin vermez: gözlenen başlık ayrıca izinli yazılmış olmalıdır.
+      for (const n of h.observe || []) {
+        if (!names.includes(n)) return at + ': header ' + safeText(n, 60) + ' is observed but not allowed';
+        if (CREDENTIAL_NAME.test(n)) return at + ': header ' + safeText(n, 60) + ' may carry a credential and cannot be observed';
+      }
     }
     if (r.response_headers !== undefined && !(strList(r.response_headers, 64) && r.response_headers.every(n => /^[a-z0-9-]+$/.test(n)))) return at + ': response_headers must be a list of lowercase names';
     if (r.kind === 'side') {
@@ -173,7 +186,7 @@ function compile(spec) {
       query: r.query === 'any' ? null : new Set(r.query || ['']),
       headers: h ? { allow: new Set([...(h.allow || []), ...(h.require || []), ...Object.keys(h.pins || {}), ...Object.keys(h.tokens || {})]), require: h.require || [],
         pins: new Map(Object.entries(h.pins || {}).map(([k, v]) => [k, new Set(v)])),
-        tokens: new Map(Object.entries(h.tokens || {}).map(([k, v]) => [k, new Set(v)])) } : null,
+        tokens: new Map(Object.entries(h.tokens || {}).map(([k, v]) => [k, new Set(v)])), observe: new Set(h.observe || []) } : null,
       responseHeaders: new Set(r.response_headers || []), response: r.response || null };
     if (r.kind === 'side') c.body = r.body || 'none';
     else {
@@ -201,15 +214,21 @@ function ows(s) {
   return s.slice(a, b);
 }
 
+// İsteğin başı OpenShell'in sınırına dayanmış mı (kesilmiş olabilir: görülmeyen satır sınanamaz ve gözlenemez). Dönen:
+// null ya da hangi sınır ('lines' | 'bytes'). Bayt sınırı kodlanmış bayt cinsindendir: UTF-8 uzunluğu ve satır başına
+// kodlama payı sayılır.
+function headFull(headers) {
+  if (headers.length >= LIMITS.headerLines) return 'lines';
+  let bytes = 0;
+  for (const x of headers) bytes += Buffer.byteLength(String((x && x.name) || ''), 'utf8') + Buffer.byteLength(String((x && x.value) || ''), 'utf8') + 16;
+  return bytes >= LIMITS.headerBytes ? 'bytes' : null;
+}
+
 function headerVerdict(route, headers) {
   const h = route.headers;
   if (!h) return null;
-  // Sınıra dayanan bir baş kesilmiş olabilir: görülmeyen satır sınanamaz.
-  if (headers.length >= LIMITS.headerLines) return { reason: 'too_many_headers', detail: String(headers.length) };
-  // Sınır kodlanmış bayt cinsindendir: UTF-8 uzunluğu ve satır başına kodlama payı sayılır.
-  let bytes = 0;
-  for (const x of headers) bytes += Buffer.byteLength(String((x && x.name) || ''), 'utf8') + Buffer.byteLength(String((x && x.value) || ''), 'utf8') + 16;
-  if (bytes >= LIMITS.headerBytes) return { reason: 'too_many_headers', detail: 'bytes' };
+  const full = headFull(headers);
+  if (full) return { reason: 'too_many_headers', detail: full === 'lines' ? String(headers.length) : 'bytes' };
   const seen = new Set();
   const pinned = new Set();
   for (const { name, value } of headers.map(x => x || {})) {
@@ -232,6 +251,37 @@ function headerVerdict(route, headers) {
   }
   for (const n of h.require) if (!seen.has(n)) return { reason: 'header_missing', detail: n };
   return null;
+}
+
+// Kuralın headers.observe listesindeki başlıkların istekteki değerleri (kayıt için). Karardan bağımsızdır: kuralın
+// reddedeceği istekte de döner. Değerler safeText'ten geçer; başlık başına ayrı değer sayısı ve toplam metin
+// sınırlıdır. Sığmayan, kısaltılan ya da karakteri değiştirilen değer `truncated` ile işaretlenir; başı OpenShell'in
+// sınırına (satır ya da bayt) dayanan istekte de işaretlenir (görülmeyen satır olabilir). Bu, kuralın kararından
+// bağımsızdır: sorgu şartına takılan istekte başlık kuralı hiç sınanmaz, işaret yine konur.
+function headerObserved(route, headers) {
+  const h = route && route.headers;
+  const out = { observed: {}, truncated: false };
+  if (!h || !h.observe.size) return out;
+  const list = headers || [];
+  if (headFull(list)) out.truncated = true;
+  const seen = new Map();
+  let bytes = 0;
+  for (const x of list.slice(0, LIMITS.headerLines)) {
+    const n = String((x && x.name) || '').toLowerCase();
+    if (!h.observe.has(n)) continue;
+    const raw = String(x.value === undefined || x.value === null ? '' : x.value);
+    const v = safeText(raw);
+    if (v !== raw) out.truncated = true;
+    const values = seen.get(n) || [];
+    if (values.includes(v)) continue;
+    const cost = v.length + n.length + 8;
+    if (values.length >= LIMITS.headerObservedValues || bytes + cost > LIMITS.headerObservedBytes) { out.truncated = true; continue; }
+    values.push(v); bytes += cost;
+    seen.set(n, values);
+  }
+  // Map'ten kurulur: '__proto__' gibi bir ad da nesnenin kendi alanı olur.
+  out.observed = Object.fromEntries(seen);
+  return out;
 }
 
 // İsteğin başına bakar (gövde gelmeden). Dönen `next`:
@@ -373,4 +423,4 @@ function inexactNumber(root) {
 // Yanıtın hangi kurala ait olduğunu bulur. Yanıt başında sorgu gizlenmiş gelir; eşleşme makine, yöntem ve yolladır.
 const responseRoute = (rules, target) => routeFor(rules, target);
 
-module.exports = { LIMITS, REASON, specProblem, compile, requestHead, requestBody, responseRoute, safeText };
+module.exports = { LIMITS, REASON, specProblem, compile, requestHead, requestBody, headerObserved, responseRoute, safeText };

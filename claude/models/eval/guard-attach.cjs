@@ -277,7 +277,12 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
         // Güvenli tamsayı aralığını aşan toplam yanlış bir sayı olurdu: o alan yazılmaz ve işaretlenir.
         if (Number.isSafeInteger(sum)) p.usage[k] = sum; else { inexact.add(k); delete p.usage[k]; p.usageInexact = true; }
       }
-    } else if (j.kind === 'request_end') out.requestEnds++;
+    } else if (j.kind === 'request_end') {
+      out.requestEnds++;
+      // Karar verilmeden biten istek "total" içinde değildir; kuralın işareti (record kipinde baş şartına takılıp gövdesi
+      // gelmeden biten istek) yine sayılır: "wouldDeny" sıfırsa kural hiçbir isteği işaretlememiştir.
+      if (j.would_deny !== undefined) { out.requests.wouldDeny++; bump(out.requests.reasons, j.would_deny); }
+    }
   }
   out.responses.models.sort();
   out.modelRequests.admitted = admittedTotal;

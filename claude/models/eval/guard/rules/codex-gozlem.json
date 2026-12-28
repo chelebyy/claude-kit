@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "mode": "record",
+  "routes": [
+    {
+      "id": "codex-responses",
+      "host": "chatgpt.com",
+      "method": "POST",
+      "path": "/backend-api/codex/responses",
+      "kind": "model",
+      "response": "openai-responses",
+      "headers": {
+        "allow": ["accept", "accept-encoding", "chatgpt-account-id", "content-type", "originator", "session-id", "thread-id", "user-agent", "version",
+          "x-client-request-id", "x-codex-beta-features", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-window-id",
+          "x-openai-internal-codex-responses-lite"],
+        "observe": ["accept", "accept-encoding", "content-type", "originator", "user-agent", "version", "x-codex-beta-features", "x-codex-routing-hint",
+          "x-openai-internal-codex-responses-lite"]
+      },
+      "body": {
+        "paths": ["model", "stream", "store", "tool_choice", "parallel_tool_calls", "prompt_cache_key", "service_tier",
+          "reasoning.effort", "reasoning.context", "reasoning.summary", "text.verbosity", "include[]", "access_programs.cyber",
+          "client_metadata.guardian_credits_requested", "client_metadata.mcp_attribution", "client_metadata.root_turn_id", "client_metadata.session_id",
+          "client_metadata.thread_id", "client_metadata.turn_id", "client_metadata.x-codex-installation-id", "client_metadata.x-codex-turn-metadata",
+          "client_metadata.x-codex-window-id",
+          "input[].type", "input[].role", "input[].tools[].type", "input[].tools[].name", "input[].tools[].tools[].type", "input[].tools[].tools[].name",
+          "tools[].type", "tools[].name"],
+        "pins": { "model": ["${model}"], "reasoning.effort": ["${effort}"] },
+        "require": ["model", "reasoning.effort"],
+        "observe": ["model", "stream", "store", "tool_choice", "parallel_tool_calls", "service_tier",
+          "reasoning.effort", "reasoning.context", "reasoning.summary", "text.verbosity", "include[]", "access_programs.cyber",
+          "client_metadata.guardian_credits_requested", "client_metadata.mcp_attribution",
+          "input[].type", "input[].role", "input[].tools[].type", "input[].tools[].name", "input[].tools[].tools[].type", "input[].tools[].tools[].name",
+          "tools[].type", "tools[].name"]
+      }
+    },
+    {
+      "id": "codex-models",
+      "host": "chatgpt.com",
+      "method": "GET",
+      "path": "/backend-api/codex/models",
+      "kind": "side",
+      "query": ["client_version=0.172.0"],
+      "headers": {
+        "allow": ["accept", "accept-encoding", "chatgpt-account-id", "originator", "user-agent", "version"],
+        "observe": ["accept", "accept-encoding", "originator", "user-agent", "version"]
+      }
+    },
+    {
+      "id": "codex-analytics",
+      "host": "chatgpt.com",
+      "method": "POST",
+      "path": "/backend-api/codex/analytics-events/events",
+      "kind": "side",
+      "headers": {
+        "allow": ["accept", "accept-encoding", "chatgpt-account-id", "content-type", "originator", "user-agent"],
+        "observe": ["accept", "accept-encoding", "content-type", "originator", "user-agent"]
+      }
+    },
+    {
+      "id": "wham-accounts-check",
+      "host": "chatgpt.com",
+      "method": "GET",
+      "path": "/backend-api/wham/accounts/check",
+      "kind": "side",
+      "headers": {
+        "allow": ["accept", "accept-encoding", "chatgpt-account-id", "user-agent"],
+        "observe": ["accept", "accept-encoding", "user-agent"]
+      }
+    },
+    {
+      "id": "wham-settings-user",
+      "host": "chatgpt.com",
+      "method": "GET",
+      "path": "/backend-api/wham/settings/user",
+      "kind": "side",
+      "headers": {
+        "allow": ["accept", "accept-encoding", "cache-control", "chatgpt-account-id", "user-agent"],
+        "observe": ["accept", "accept-encoding", "cache-control", "user-agent"]
+      }
+    },
+    {
+      "id": "otlp-metrics",
+      "host": "ab.chatgpt.com",
+      "method": "POST",
+      "path": "/otlp/v1/metrics",
+      "kind": "side",
+      "headers": {
+        "allow": ["accept", "accept-encoding", "content-encoding", "content-type", "statsig-api-key", "user-agent"],
+        "observe": ["accept", "accept-encoding", "content-encoding", "content-type", "user-agent"]
+      }
+    }
+  ]
+}

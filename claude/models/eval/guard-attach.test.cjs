@@ -213,6 +213,18 @@ test('kayıt: sandbox kimliğinden bulunur ve sayılır; yorum yapılmaz', () =>
   assert.ok(!JSON.stringify(r).includes(d));
 });
 
+test('kayıt: karar verilmeden biten isteğin "reddedilecek" işareti de sayılır', () => {
+  const d = tmp();
+  const text = line({ kind: 'request', request_id: 'r1', sandbox: 'mev-aa-1', route: 'responses', decision: 'allow' })
+    + line({ kind: 'request_end', request_id: 'r2', sandbox: 'mev-aa-1', route: 'responses', reason: 'stream_end', would_deny: 'query_not_allowed' })
+    + line({ kind: 'request_end', request_id: 'r3', sandbox: 'mev-aa-1', route: 'responses', reason: 'downstream_disconnect' });
+  fs.writeFileSync(path.join(d, 'id-1.jsonl'), text);
+  const r = readRecord(d, { id: 'id-1', name: 'mev-aa-1', modelRoutes: ['responses'] });
+  // Biten istekler "total" içinde değildir (kararları yoktur); işaretleri ve nedenleri sayılır ki tek bir sayı
+  // ("wouldDeny") kuralın hiçbir isteği işaretlemediğini söyleyebilsin.
+  assert.deepStrictEqual([r.requests, r.requestEnds], [{ total: 1, allowed: 1, denied: 0, wouldDeny: 1, reasons: { query_not_allowed: 1 } }, 2]);
+});
+
 test('kayıt: işaret dosyası sayılır; dosya kimlikle bulunamazsa ilk satırdaki sandbox adıyla, tek ise bulunur', () => {
   const d = tmp();
   fs.writeFileSync(path.join(d, 'x-77.jsonl'), sample());
@@ -316,4 +328,101 @@ test('kayıt: bağlantı izlenmez', { skip: !POSIX }, () => {
   fs.symlinkSync(outside, path.join(d, 'id-1.jsonl'));
   // Kimlikten türeyen ad bir bağlantıysa dosya sayılmaz; adla aramada da bağlantının hedefi okunmaz.
   assert.deepStrictEqual(readRecord(d, { id: 'id-1', name: 'mev-aa-1' }), { found: false, problem: 'not_found' });
+});
+
+// --- Depodaki kural dosyaları (guard/rules/) ---
+const { compile, requestHead, requestBody, headerObserved } = require('./guard/rules.cjs');
+const RULES_DIR = path.join(__dirname, 'guard', 'rules');
+// 2026-12-27 gözlem koşusunda (Codex CLI 0.172.0, tek görev) görülen isteklerin biçimi: hedef, sorgu, başlık adları ve
+// bildirilen gövde boyutu. Değerler uydurmadır; gövdeler ve başlık değerleri o kayıtta yoktur.
+const SEEN_CODEX = [
+  { id: 'codex-models', method: 'GET', host: 'chatgpt.com', path: '/backend-api/codex/models', query: 'client_version=0.172.0', declared: 0,
+    names: ['accept', 'accept-encoding', 'chatgpt-account-id', 'originator', 'user-agent', 'version'] },
+  { id: 'wham-accounts-check', method: 'GET', host: 'chatgpt.com', path: '/backend-api/wham/accounts/check', query: '', declared: 0,
+    names: ['accept', 'accept-encoding', 'chatgpt-account-id', 'user-agent'] },
+  { id: 'wham-settings-user', method: 'GET', host: 'chatgpt.com', path: '/backend-api/wham/settings/user', query: '', declared: 0,
+    names: ['accept', 'accept-encoding', 'cache-control', 'chatgpt-account-id', 'user-agent'] },
+  { id: 'codex-analytics', method: 'POST', host: 'chatgpt.com', path: '/backend-api/codex/analytics-events/events', query: '', declared: 671,
+    names: ['accept', 'accept-encoding', 'chatgpt-account-id', 'content-type', 'originator', 'user-agent'] },
+  { id: 'otlp-metrics', method: 'POST', host: 'ab.chatgpt.com', path: '/otlp/v1/metrics', query: '', declared: 13717, encoded: true,
+    names: ['accept', 'accept-encoding', 'content-encoding', 'content-type', 'statsig-api-key', 'user-agent'] },
+  { id: 'codex-responses', method: 'POST', host: 'chatgpt.com', path: '/backend-api/codex/responses', query: '', declared: 68553,
+    names: ['accept', 'accept-encoding', 'chatgpt-account-id', 'content-type', 'originator', 'session-id', 'thread-id', 'user-agent', 'version', 'x-client-request-id',
+      'x-codex-beta-features', 'x-codex-routing-hint', 'x-codex-turn-metadata', 'x-codex-window-id', 'x-openai-internal-codex-responses-lite'] }];
+const seenHead = q => ({ host: q.host, method: q.method, path: q.path, query: q.query, declared: q.declared, headers: q.names.map(name => ({ name, value: 'v-' + name })),
+  // Gövdesiz istekte OpenShell "bodyless" bildirir; sıkıştırılmış gövdede hiçbir biçim sunmaz.
+  modes: q.declared && !q.encoded ? ['whole', 'duplex'] : [], unavailable: q.declared ? (q.encoded ? ['encoded'] : []) : ['bodyless', 'bodyless'] });
+// O koşunun model isteğinde görülen üst düzey yollar; `input` öğelerinin biçimi Codex CLI 0.172.0 kaynağındandır
+// (protocol/src/models.rs ResponseItem::AdditionalTools, tools/src/tool_spec.rs). Değerler uydurmadır.
+const seenBody = (over = {}) => ({ model: 'gpt-fake', stream: true, store: false, tool_choice: 'auto', parallel_tool_calls: true, prompt_cache_key: 'k',
+  reasoning: { effort: 'low', context: 'c' }, text: { verbosity: 'low' }, include: ['reasoning.encrypted_content'], access_programs: { cyber: 'standard' },
+  client_metadata: { guardian_credits_requested: 'false', mcp_attribution: 'a', root_turn_id: 'r', session_id: 's', thread_id: 't', turn_id: 'u',
+    'x-codex-installation-id': 'i', 'x-codex-turn-metadata': 'm', 'x-codex-window-id': 'w' },
+  input: [{ type: 'additional_tools', role: 'developer', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'function', name: 'shell' }, { type: 'custom', name: 'apply_patch' }] }] },
+    { type: 'message', role: 'user' }], ...over });
+
+test('depodaki kural dosyaları geçerlidir; gözlem taslağı yalnızca kayıt kipindedir', () => {
+  const files = fs.readdirSync(RULES_DIR).filter(n => n.endsWith('.json')).sort();
+  assert.deepStrictEqual(files, ['codex-gozlem.json']);
+  for (const n of files) {
+    const r = loadRules(path.join(RULES_DIR, n), run);
+    assert.ok(r.modelRoutes.length > 0, n);
+    // Adı "gozlem" ile biten dosya bir taslaktır: hiçbir isteği reddetmez ve ölçüm kuralı olarak kullanılmaz.
+    if (/-gozlem\.json$/.test(n)) assert.strictEqual(r.mode, 'record', n);
+  }
+  const r = loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run);
+  assert.deepStrictEqual(r.hosts, ['ab.chatgpt.com', 'chatgpt.com']);
+  // Gözlem taslağında içine bakılmayan bölüm yoktur: gövdenin bütün yolları kayda girsin.
+  for (const route of r.spec.routes) assert.ok(!(route.body && route.body.opaque), route.id);
+  // Kimlik taşıyan alan ve başlıklar gözlenmez (hesap, oturum, kurulum kimlikleri).
+  const observed = r.spec.routes.flatMap(route => [...((route.headers || {}).observe || []), ...((route.body || {}).observe || [])]);
+  assert.deepStrictEqual(observed.filter(n => /account|session|thread|installation|window|request-id|turn|cache_key|key$/.test(n)), []);
+});
+
+test('Codex gözlem taslağı: 2026-12-27 koşusunda görülen her isteğin yolu, sorgusu ve başlık adları tanımlıdır', () => {
+  const r = compile(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).spec);
+  const got = SEEN_CODEX.map(q => { const h = requestHead(r, seenHead(q)); return [q.id, h.route && h.route.id, h.next, h.reason]; });
+  assert.deepStrictEqual(got, [
+    ['codex-models', 'codex-models', 'continue', undefined],
+    ['wham-accounts-check', 'wham-accounts-check', 'continue', undefined],
+    ['wham-settings-user', 'wham-settings-user', 'continue', undefined],
+    // Gövde taşıyan yan istekler taslakta gövdesiz tanımlıdır: kayıt, gövde taşıdıklarını bu işaretle gösterir.
+    ['codex-analytics', 'codex-analytics', 'deny', 'body_not_allowed'],
+    ['otlp-metrics', 'otlp-metrics', 'deny', 'body_not_allowed'],
+    ['codex-responses', 'codex-responses', 'whole', undefined]]);
+  // Görülmeyen bir yol, sorgu ya da başlık adı taslakta da işaretlenir.
+  const model = SEEN_CODEX[5];
+  assert.strictEqual(requestHead(r, seenHead({ ...model, path: '/backend-api/codex/alpha/search' })).reason, 'route_not_allowed');
+  assert.strictEqual(requestHead(r, seenHead({ ...SEEN_CODEX[0], query: 'client_version=0.180.0' })).reason, 'query_not_allowed');
+  assert.strictEqual(requestHead(r, seenHead({ ...model, names: [...model.names, 'x-new-feature'] })).reason, 'header_not_allowed');
+  // Gözlenen başlıklar: özellik açan başlıkların değeri kayda girer, kimlik taşıyanlarınki girmez.
+  const seen = headerObserved(r.byTarget.get('chatgpt.com POST /backend-api/codex/responses'), seenHead(model).headers).observed;
+  assert.deepStrictEqual(Object.keys(seen).sort(), ['accept', 'accept-encoding', 'content-type', 'originator', 'user-agent', 'version', 'x-codex-beta-features',
+    'x-codex-routing-hint', 'x-openai-internal-codex-responses-lite']);
+});
+
+test('Codex gözlem taslağı: görülen gövde alanları tanımlıdır; araç türleri ve ayarlar gözlenir, kimlikler gözlenmez', () => {
+  const r = compile(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).spec);
+  const route = r.byTarget.get('chatgpt.com POST /backend-api/codex/responses');
+  const ok = requestBody(r, route, Buffer.from(JSON.stringify(seenBody())));
+  assert.deepStrictEqual([ok.reason, ok.pathsTruncated, ok.observedTruncated], [null, false, undefined]);
+  assert.deepStrictEqual(ok.observed['input[].tools[].type'], ['namespace']);
+  assert.deepStrictEqual(ok.observed['input[].tools[].tools[].type'], ['custom', 'function']);
+  assert.deepStrictEqual(ok.observed['input[].type'], ['additional_tools', 'message']);
+  assert.deepStrictEqual([ok.observed.model, ok.observed['reasoning.effort'], ok.observed['access_programs.cyber']], [['gpt-fake'], ['low'], ['standard']]);
+  assert.ok(!Object.keys(ok.observed).some(k => /_id$|installation|window|turn-metadata|cache_key/.test(k)));
+  // Başka model ya da efor kuralın kararında görünür.
+  assert.deepStrictEqual([requestBody(r, route, Buffer.from(JSON.stringify(seenBody({ model: 'gpt-other' })))).reason,
+    requestBody(r, route, Buffer.from(JSON.stringify(seenBody({ reasoning: { effort: 'high', context: 'c' } })))).reason], ['value_not_allowed', 'value_not_allowed']);
+  // Arama aracının iki biçimi de kayda girer: sağlayıcıda çalışan araç (üst düzey `tools`, tür `web_search`) ve istemcinin
+  // çalıştırdığı araç (`input` içindeki araç öğesinde `web` ad alanı).
+  const hosted = requestBody(r, route, Buffer.from(JSON.stringify(seenBody({ tools: [{ type: 'web_search', external_web_access: false }] }))));
+  assert.deepStrictEqual(hosted.observed['tools[].type'], ['web_search']);
+  assert.ok(hosted.paths.includes('tools[].external_web_access'));
+  const lite = requestBody(r, route, Buffer.from(JSON.stringify(seenBody({ input: [{ type: 'additional_tools', role: 'developer', tools: [{ type: 'namespace', name: 'web', tools: [{ type: 'function', name: 'run' }] }] }] }))));
+  assert.deepStrictEqual([lite.observed['input[].tools[].name'], lite.observed['input[].tools[].tools[].name']], [['web'], ['run']]);
+  // Tanımlı olmayan bir alan işaretlenir ve yolu kayda girer.
+  const extra = requestBody(r, route, Buffer.from(JSON.stringify(seenBody({ input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'x' }] }] }))));
+  assert.deepStrictEqual([extra.reason, extra.detail], ['field_not_allowed', 'input[].content']);
+  assert.ok(extra.paths.includes('input[].content[].text'));
 });
