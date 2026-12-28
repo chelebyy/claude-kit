@@ -513,6 +513,22 @@ test('tekrarlanan kabuk seçenekleri taramayı karesel yavaşlatıp hook zaman a
   allowed(bash('set -o pipefail; bash -o errexit -c "ls"; codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
 });
 
+test('seçenek taraması saatle de sınırlıdır: adım bütçesi yavaş bir makinede hook zaman aşımını geçemez', () => {
+  // Adım bütçesi (SCAN_STEPS) işi sayar, süreyi değil: aynı 20 milyon adım hızlı bir makinede bir saniyeden az,
+  // yavaş bir makinede hook'un 5 sn zaman aşımına yakın sürer. Tarama bu yüzden saate de bakar. Burada saat
+  // sahtedir (her okunuşta 1 sn ilerler): adım bütçesinin çok altında kalan bir girdi, süresi dolduğu için
+  // "zamanında denetlenemez" diye engellenir. Gerçek saatle aynı girdi olağan kararını alır.
+  const cmd = bash('sh -o '.repeat(1000) + '; codex exec -m gpt-0-unapproved -');
+  denied(cmd, /unapproved/);
+  const realNow = Date.now;
+  let fake = realNow();
+  Date.now = () => (fake += 1000);
+  try {
+    denied(cmd, /too large or too deeply nested to check/);
+  } finally { Date.now = realNow; }
+  denied(cmd, /unapproved/);
+});
+
 test('yorum içine yazılmış onaysız çağrı da engellenir (güvenli tarafta kalır)', () => {
   // Bilerek: yorumlar atlanmadan da taranır (bkz. lex). Bunun bedeli, çalışmayacak bir yorumdaki
   // çağrının da engellenmesidir (README "Engelin kapsamı").

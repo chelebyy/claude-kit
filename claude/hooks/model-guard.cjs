@@ -27,6 +27,11 @@ const SCAN_BUDGET = 4000000;
 // Seçenek taramalarındaki toplam adım: aynı sözcük listesinde tekrarlanan kabuk adları (sh -o x sh -o x …)
 // taramayı karesel yapabilir; adımlar da sınırlıdır.
 const SCAN_STEPS = 20000000;
+// Adım bütçesi işi sayar, süreyi değil: 20 milyon adım hızlı bir makinede bir saniyeden az, yavaş bir makinede hook'un
+// 5 sn zaman aşımına (installer/core.mjs) yakın sürer. Seçenek taramaları bu yüzden saatle de sınırlıdır: süre dolunca
+// çağrı aynı iletiyle engellenir. Saat her SCAN_CLOCK_EVERY adımda bir okunur (2'nin kuvveti).
+const SCAN_MS = 2000;
+const SCAN_CLOCK_EVERY = 16384;
 function tooComplex() { const e = new Error('command too complex'); e.tooComplex = true; throw e; }
 // Bir bash heredoc'u güvenle okunamadığında (ayırıcı okunamaz, bitiş satırı yok ya da yalnızca \r'siz eşleşir, <<
 // bir genişletme ya da aritmetik içinde olabilir) gövdenin nerede bittiği bilinemez: gövdeyi komut gibi okumak da
@@ -982,8 +987,11 @@ const TEXT_TOOLS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-s
 
 // Bir kabuk komutundaki codex exec/review ve claude -p çağrılarını, kullandıkları model
 // değerleriyle döndürür: [{ kind, models: [...], profile: bool }]
-function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0 }) {
-  const step = () => { if (++visited.steps > SCAN_STEPS) tooComplex(); };
+function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0, until: Date.now() + SCAN_MS }) {
+  const step = () => {
+    if (++visited.steps > SCAN_STEPS) tooComplex();
+    if ((visited.steps & (SCAN_CLOCK_EVERY - 1)) === 0 && Date.now() > visited.until) tooComplex();
+  };
   // Aynı (kabuk, betik) çifti bir denetimde bir kez taranır; toplam taranan metin bütçeyle sınırlıdır.
   const src = String(rawCommand);
   const key = `${shell}\0${src}`;
