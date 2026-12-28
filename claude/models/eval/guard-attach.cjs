@@ -23,6 +23,8 @@ const DROPPED_MAX = 128 * 1024;
 const SCAN_MAX_FILES = 20000;
 const FIRST_LINE_MAX = 300 * 1024;
 const PLACEHOLDER = /^\$\{([^}]*)\}$/;
+const HEADER_PLACEHOLDER = /\$\{([^${}]*)\}/g;
+const HEADER_FILL = /^[A-Za-z0-9._-]{1,128}$/;
 const MODELS_MAX = 16;
 const USAGE_KEYS = ['input_tokens', 'output_tokens', 'total_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
 
@@ -32,7 +34,11 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x
   ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x));
 
 // Kural dosyasını okur. Gövde sabitlerindeki '${model}' ve '${effort}' değerleri koşunun değerleriyle doldurulur; başka
-// bir '${…}' değeri hatadır (yanlış yazılmış bir yer tutucu, hiçbir isteğin taşımadığı bir değeri sabitlerdi). Kural
+// bir '${…}' değeri hatadır (yanlış yazılmış bir yer tutucu, hiçbir isteğin taşımadığı bir değeri sabitlerdi).
+// Başlık sabitlerinde (headers.pins, her yolda) yer tutucu değerin içinde de geçebilir ('model=${model}'): bir başlık
+// modeli başka bir metnin parçası olarak taşıyabilir. Orada doldurulan değer yalnızca harf, rakam, '.', '_' ve '-'
+// taşıyabilir: ayırıcı taşıyan bir değer başlığa ikinci bir ayar (ör. ';tier=…') ekleyemesin. Başlığın parça listesinde
+// (headers.tokens) yer tutucu doldurulmaz ve orada '${' hatadır. Kural
 // açıkken ('enforce') en az bir model yolu olmalı ve her model yolunda gövdenin 'model' alanı tam olarak ["${model}"]
 // değerine sabitlenmiş ve zorunlu olmalıdır (iki sağlayıcının model isteğinde de model bu alandadır): başka bir modele
 // ya da başka bir alana sabitlenmiş, ya da hiç model yolu olmayan bir kuralla hiçbir sandbox açılmaz. Denetim yalnızca
@@ -54,11 +60,16 @@ function loadRules(file, { model, effort }) {
   // Gözlem taslağı (adı -gozlem.json ile biten dosya) ölçüm kuralı olarak yüklenemez: kipi değiştirilmiş bir taslak,
   // gözlem için yazılmış listeleriyle reddeden bir kural gibi kullanılmasın. Denetim dosyanın adına bakar; başka bir
   // adla kopyalanan dosyayı kapsamaz.
+  // Adı -kayit.json ile biten dosya kayıt kipinde tutulan bir kural dosyasıdır (ör. reddetme kipine henüz geçirilemeyen
+  // bir kural adayı: canlıda, hiçbir isteği reddetmeden doğrulanır); o da yalnızca kayıt kipinde yüklenir.
   if (/-gozlem\.json$/i.test(path.basename(file)) && spec.mode !== 'record') throw new Error('a rule file named *-gozlem.json is an observation draft and must be in record mode');
+  if (/-kayit\.json$/i.test(path.basename(file)) && spec.mode !== 'record') throw new Error('a rule file named *-kayit.json is a record-mode rule file and must be in record mode');
   const values = { model, effort };
   const modelRoutes = [];
   for (const r of spec.routes) {
-    if (!isObj(r) || r.kind !== 'model') continue;
+    if (!isObj(r)) continue;
+    fillHeaderPins(r, values);
+    if (r.kind !== 'model') continue;
     if (typeof r.id === 'string') modelRoutes.push(r.id);
     const pins = isObj(r.body) && isObj(r.body.pins) ? r.body.pins : {};
     const modelPinned = Object.hasOwn(pins, 'model') && canon(pins.model) === canon(['${model}']) &&
@@ -80,6 +91,33 @@ function loadRules(file, { model, effort }) {
   if (problem) throw new Error('the rule file is not a valid rule: ' + problem);
   const hosts = [...new Set(spec.routes.map(r => r.host))].sort();
   return { spec, mode: spec.mode, digest: sha256(raw), modelRoutes, hosts };
+}
+
+// Bir yolun başlık sabitlerindeki ve parça listesindeki yer tutucular (loadRules'un başındaki açıklama). Biçimi bozuk
+// bir başlık kuralına dokunmaz: onu specProblem reddeder.
+function fillHeaderPins(r, values) {
+  const h = isObj(r.headers) ? r.headers : {};
+  const at = 'route ' + safeText(r.id, 40);
+  for (const [key, list] of Object.entries(isObj(h.tokens) ? h.tokens : {})) {
+    if (Array.isArray(list) && list.some(v => typeof v === 'string' && v.includes('${'))) throw new Error(at + ': a placeholder is not filled in headers.tokens.' + safeText(key, 60));
+  }
+  for (const [key, list] of Object.entries(isObj(h.pins) ? h.pins : {})) {
+    if (!Array.isArray(list)) continue;
+    for (let i = 0; i < list.length; i++) {
+      if (typeof list[i] !== 'string' || !list[i].includes('${')) continue;
+      const where = at + ': headers.pins.' + safeText(key, 60);
+      const filled = list[i].replace(HEADER_PLACEHOLDER, (whole, name) => {
+        if (!Object.prototype.hasOwnProperty.call(values, name)) throw new Error(where + ' has an unknown placeholder (only ${model} and ${effort})');
+        const v = values[name];
+        if (typeof v !== 'string' || !v) throw new Error(at + ': this run has no value for ${' + name + '}');
+        if (!HEADER_FILL.test(v)) throw new Error(where + ': the value of ${' + name + '} cannot be written into a header pin (letters, digits, ".", "_" and "-" only)');
+        return v;
+      });
+      // Kapanmamış ya da iç içe bir yer tutucu: doldurulmadan kalan '${' hiçbir isteğin taşımadığı bir değeri sabitlerdi.
+      if (filled.includes('${')) throw new Error(where + ' has an unknown placeholder (only ${model} and ${effort})');
+      list[i] = filled;
+    }
+  }
 }
 
 // Sağlayıcı profilinin açtığı makineler (openshell profile export … -o json çıktısından). Denetim girdisi bunların
