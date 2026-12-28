@@ -2,7 +2,7 @@
 
 Denetim servisinin (`../service.cjs`) kural dosyaları. Biçim `../rules.cjs` dosyasının başında, kullanım `claude/models/README.md` dosyasının "Denetim servisi" bölümünde yazılıdır. Çalıştırıcıya `--guard-rules <dosya>` ile verilir.
 
-Bu klasördeki hiçbir dosya bir ölçüm kuralı değildir. Ölçümde kullanılacak izin listesi tur ekinde dondurulur (`../../SOZLESME.md`, 6. bölüm, 7. madde ve 14. bölüm); burada yalnızca o listeyi yazmak için yapılan gözlem koşularının taslakları durur. Adı `-gozlem.json` ile biten dosya yalnızca kayıt kipinde (`mode: "record"`) olabilir: hiçbir isteği reddetmez.
+Bu klasördeki hiçbir dosya bir ölçüm kuralı değildir. Ölçümde kullanılacak izin listesi tur ekinde dondurulur (`../../SOZLESME.md`, 6. bölüm, 7. madde ve 14. bölüm); burada yalnızca o listeyi yazmak için yapılan gözlem koşularının taslakları durur. Adı `-gozlem.json` ile biten dosya yalnızca kayıt kipinde (`mode: "record"`) olabilir: hiçbir isteği reddetmez. Çalıştırıcının kural okuyucusu bu adı taşıyan ve başka kipte olan dosyayı yüklemez; denetim dosyanın adına bakar, başka bir adla kopyalanan dosyayı kapsamaz. Ters yön kapalı değildir: bir gözlem taslağıyla yapılan koşu hiçbir isteği reddetmez ve bunu yalnızca sonuç klasöründeki ortam kaydı (kip: `record`) gösterir.
 
 ## `codex-gozlem.json`
 
@@ -33,7 +33,7 @@ Kaynak kodu bir okumadır, gözlem değildir: yukarıdakilerin hiçbiri canlı b
 
 ### Bu taslakla yapılan bir gözlem koşusundan sonra
 
-Kayıt şunları göstermelidir (sözleşmenin "eksiksiz gözlem" şartları, 6. bölüm, 7. madde): her isteğin yolu taslakta tanımlıdır (`route_not_allowed` yok); her model isteğinin gövdesi okunmuş ve yolları kesilmeden yazılmıştır; her yan istekte gövde taşıyıp taşımadığı görünür. Bunlardan biri sağlanmıyorsa taslak düzeltilir ve gözlem yinelenir.
+Kayıt şunları göstermelidir (sözleşmenin "eksiksiz gözlem" şartları, 6. bölüm, 7. madde): her isteğin yolu taslakta tanımlıdır (`route_not_allowed` yok); her model isteğinin gövdesi okunmuş ve yolları kesilmeden yazılmıştır (`paths_truncated` yok); model isteklerinin gözlenen başlık değerleri kesilmemiştir (`header_values_truncated` yok; bir başlık değeri en çok 1024 karakter yazılır); her yan istekte gövde taşıyıp taşımadığı görünür. Bunlardan biri sağlanmıyorsa taslak düzeltilir ve gözlem yinelenir.
 
 Kalıcı kural bu dosyanın kipi değiştirilerek elde edilmez. Ayrı bir dosya olarak, kayıttan yazılır: görülen yollar tek tek listelenir, içine bakılmayan her bölüm gerekçesiyle sayılır (araç girdilerinin bulunduğu bölüm işaretlenemez), ayar taşıyan her alan sabitlenir ve zorunlu tutulur, özellik seçen başlıklar zorunlu tutulur ve değerleri sınırlanır.
 
@@ -49,10 +49,11 @@ Claude Code **2.1.356** için gözlem taslağı. Codex taslağından daha az gö
 
 ### Ne yapar
 
-- Model yolunda içine bakılmayan bölüm yoktur; model ve düşünme ayarı (`output_config.effort`) koşunun değerlerine sabitlenir ve zorunludur.
-- Ayar ve araç taşıyan alanların değerlerini kayda yazar: model, `max_tokens`, akış, örnekleme ayarları, hizmet katmanı, `thinking`, `output_config`, araç seçimi, araç türleri ve adları (sağlayıcıda çalışan bir aracın türü burada görünür, ör. web araması), `mcp_servers` (uzak araç sunucuları), bağlam yönetimi, mesaj rolleri ve içerik bloklarının türleri (sağlayıcıda çalışan bir aracın çağrısı ve sonucu blok türü olarak görünür).
-- Mesaj metni, sistem metni, araç açıklamaları ve şemaları, `metadata.user_id` kayda girmez; yalnızca alan yolları girer.
-- Başlık kuralı bilerek dardır (yedi ad). Görülen başka her başlık adı isteği `header_not_allowed` ile işaretler; başlık adlarının tamamı yine kayda girer ve gövde yine okunur (kayıt kipi, baş şartına takılan model isteğinin gövdesini de okur). İlk gözlemden sonra başlık listesi kayıttan tamamlanır. Gözlenen başlıklar: `anthropic-beta` (özellik açar), `anthropic-version`, `user-agent`, `x-app`, içerik türü ve kodlaması.
+- Model yolunda içine bakılmayan bölüm yoktur; model ve düşünme ayarı (`output_config.effort`) koşunun değerlerine sabitlenir ve zorunludur. Bir isteğin kayıttaki işareti (`would_deny`) tek bir uyuşmazlığı taşır: başlık listesi tamamlanana kadar her model isteği `header_not_allowed` işaretini alır ve gövdenin kendi kararı yazılmaz; sonrasında da listede olmayan bir gövde alanı (mesaj metni her istekte vardır) eksik bir efor alanının önüne geçer. Başka bir model, başka bir efor ya da hiç gönderilmeyen efor bu yüzden işarette görünmeyebilir; sabitlerin tutup tutmadığı gözlenen değerlerden (`observed` içinde `model` ve `output_config.effort`) okunur, efor alanı hiç gönderilmediyse o anahtar yoktur.
+- Ayar ve araç taşıyan alanların değerlerini kayda yazar: model, `max_tokens`, akış, örnekleme ayarları, hizmet katmanı, `thinking`, `output_config`, araç seçimi, araç türleri ve adları (sağlayıcıda çalışan bir aracın türü burada görünür, ör. web araması), `mcp_servers` içindeki uzak araç sunucularının türü ve adı (adresi değil: bir adres kimlik bilgisi taşıyabilir; adres alanının varlığı yine yol olarak görünür), bağlam yönetimi, mesaj rolleri ve içerik bloklarının türleri (sağlayıcıda çalışan bir aracın çağrısı ve sonucu blok türü olarak görünür).
+- Mesaj metninin, sistem metninin, araç açıklamalarının, araç şemalarındaki değerlerin ve `metadata.user_id` alanının değeri gözlenmez. Alan yolları kayda girer; bir araç şemasındaki alan adları ve gövdedeki beklenmeyen her anahtar da yolun parçası olarak girer (yol başına en çok 120 karakter).
+- Kayıt, adayın yazdığı metni taşır ve buna göre saklanır (yerel dosya, depoya girmez). Gözlenen her alan ve başlık değeri adayın gönderdiği metindir (alan değeri en çok 160, başlık değeri en çok 1024 karakter); servis değerleri ayıklamaz ve karartmaz. Aday bir araç adına, gözlenen bir başlığa ya da bir anahtar adına istediği metni (mesaj metni, bir kimlik) koyarsa o metin bu sınırlar içinde kayda girer. Bu bir bilinen sınırdır, gözlemin kendisinden gelir.
+- Başlık kuralı bilerek dardır (yedi ad) ve dört yolda da aynıdır. Görülen başka her başlık adı isteği `header_not_allowed` ile işaretler; başlık adlarının tamamı yine kayda girer ve gövde yine okunur (kayıt kipi, baş şartına takılan model isteğinin gövdesini de okur). İlk gözlemden sonra başlık listesi kayıttan tamamlanır. Gözlenen başlıklar: `anthropic-beta` (özellik açar; virgülle ayrılmış bir listedir), `anthropic-version`, `user-agent`, `x-app`, `accept`, `accept-encoding` ve `content-type`.
 - Belirteç sayma yolu (`/v1/messages/count_tokens`) ve iki ayar sorgusu yan yoldur ve gövdesiz tanımlıdır; belirteç sayma isteği gövde taşır ve `body_not_allowed` işaretini alır. O isteğin gövdesi okunmaz (yan yol).
 
 Gözlem koşusundan sonra yapılacaklar Codex taslağındakiyle aynıdır.

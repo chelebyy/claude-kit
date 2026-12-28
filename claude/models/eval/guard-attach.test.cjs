@@ -331,7 +331,7 @@ test('kayıt: bağlantı izlenmez', { skip: !POSIX }, () => {
 });
 
 // --- Depodaki kural dosyaları (guard/rules/) ---
-const { compile, requestHead, requestBody, headerObserved } = require('./guard/rules.cjs');
+const { compile, requestHead, requestBody, headerObserved, LIMITS } = require('./guard/rules.cjs');
 const RULES_DIR = path.join(__dirname, 'guard', 'rules');
 // 2026-12-27 gözlem koşusunda (Codex CLI 0.172.0, tek görev) görülen isteklerin biçimi: hedef, sorgu, başlık adları ve
 // bildirilen gövde boyutu. Değerler uydurmadır; gövdeler ve başlık değerleri o kayıtta yoktur.
@@ -370,6 +370,14 @@ test('depodaki kural dosyaları geçerlidir; gözlem taslağı yalnızca kayıt 
     // Adı "gozlem" ile biten dosya bir taslaktır: hiçbir isteği reddetmez ve ölçüm kuralı olarak kullanılmaz.
     if (/-gozlem\.json$/.test(n)) assert.strictEqual(r.mode, 'record', n);
   }
+  // Kipi değiştirilmiş bir taslak yüklenmez (okuyucu dosyanın adına bakar); aynı içerik başka adla okuyucunun olağan
+  // şartlarına tabidir.
+  const dir = tmp();
+  const flipped = JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(RULES_DIR, 'claude-gozlem.json'), 'utf8')), mode: 'enforce' });
+  fs.writeFileSync(path.join(dir, 'deneme-gozlem.json'), flipped);
+  fs.writeFileSync(path.join(dir, 'deneme.json'), flipped);
+  assert.throws(() => loadRules(path.join(dir, 'deneme-gozlem.json'), run), /observation draft and must be in record mode/);
+  assert.strictEqual(loadRules(path.join(dir, 'deneme.json'), run).mode, 'enforce');
   assert.deepStrictEqual(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).hosts, ['ab.chatgpt.com', 'chatgpt.com']);
   assert.deepStrictEqual(loadRules(path.join(RULES_DIR, 'claude-gozlem.json'), run).hosts, ['api.anthropic.com']);
   for (const [n, profile] of [['codex-gozlem.json', 'codex-eval.yaml'], ['claude-gozlem.json', 'claude-eval.yaml']]) {
@@ -399,6 +407,14 @@ test('Claude gözlem taslağı: profilin açtığı dört yol tanımlıdır; aya
   assert.deepStrictEqual(verdict(head('POST', '/v1/messages')), ['claude-messages', 'whole', undefined]);
   assert.deepStrictEqual(verdict(head('POST', '/v1/messages', { query: 'beta=true' })), ['claude-messages', 'whole', undefined]);
   assert.deepStrictEqual(verdict(head('GET', '/api/claude_code/settings')), ['claude-code-settings', 'continue', undefined]);
+  // Yan yollar da başlık kuralını taşır: beklenmeyen ad işaretlenir, özellik başlığının değeri orada da gözlenir.
+  for (const [method, p] of allowed) {
+    const h = head(method, p);
+    h.headers.push({ name: 'x-unexpected', value: '1' });
+    const v = requestHead(r, h);
+    assert.deepStrictEqual([v.reason, v.detail], ['header_not_allowed', 'x-unexpected'], p);
+    assert.deepStrictEqual(headerObserved(v.route, h.headers).observed['anthropic-beta'], ['v-anthropic-beta'], p);
+  }
   // Belirteç sayma isteği gövde taşır: taslakta gövdesiz tanımlı yan yoldur ve kayıtta bununla işaretlenir.
   assert.deepStrictEqual(verdict(head('POST', '/v1/messages/count_tokens')), ['claude-count-tokens', 'deny', 'body_not_allowed']);
   // Görülmeyen yol, sorgu ve başlık adı işaretlenir.
@@ -425,13 +441,25 @@ test('Claude gözlem taslağı: profilin açtığı dört yol tanımlıdır; aya
   // Sağlayıcıda çalışan araç (web araması), uzak araç sunucusu ve sağlayıcı aracının çağrı bloğu kayıtta görünür.
   const hosted = requestBody(r, route, Buffer.from(JSON.stringify(body({ tools: [{ type: 'web_search_20250305', name: 'web_search' }], mcp_servers: [{ type: 'url', name: 'x', url: 'https://mcp.example.test' }],
     messages: [{ role: 'assistant', content: [{ type: 'server_tool_use' }] }] }))));
-  assert.deepStrictEqual([hosted.observed['tools[].type'], hosted.observed['mcp_servers[].url'], hosted.observed['messages[].content[].type']],
-    [['web_search_20250305'], ['https://mcp.example.test'], ['server_tool_use']]);
+  assert.deepStrictEqual([hosted.observed['tools[].type'], hosted.observed['mcp_servers[].name'], hosted.observed['messages[].content[].type']],
+    [['web_search_20250305'], ['x'], ['server_tool_use']]);
+  // Uzak araç sunucusunun adresi gözlenmez (adres kimlik bilgisi taşıyabilir); alanın varlığı yol olarak görünür.
+  const withUrl = requestBody(r, route, Buffer.from(JSON.stringify(body({ mcp_servers: [{ type: 'url', name: 'x', url: 'https://u:GIZLIPAROLA@mcp.example.test/?token=GIZLIBELIRTEC' }] }))));
+  assert.ok(!JSON.stringify(withUrl.observed).includes('GIZLI') && !withUrl.paths.join(' ').includes('GIZLI'));
+  assert.ok(withUrl.paths.includes('mcp_servers[].url'));
   // Mesaj ve sistem metni, kullanıcı kimliği gözlenmez; alan yolları kayda girer.
   const text = requestBody(r, route, Buffer.from(JSON.stringify(body({ system: [{ type: 'text', text: 'gizli sistem metni' }], metadata: { user_id: 'kimlik' },
     messages: [{ role: 'user', content: [{ type: 'text', text: 'gizli görev metni' }] }] }))));
   assert.ok(!JSON.stringify(text.observed).includes('gizli') && !JSON.stringify(text.observed).includes('kimlik'));
   assert.ok(text.paths.includes('messages[].content[].text') && text.paths.includes('system[].text'));
+  // Kayıttaki işaret tek bir uyuşmazlığı taşır: mesaj metni taşıyan gerçek bir istekte hiç gönderilmeyen efor
+  // işarette görünmez (listede olmayan alan öne geçer); gözlenen değerlerde o anahtarın yokluğundan okunur.
+  const real = requestBody(r, route, Buffer.from(JSON.stringify({ messages: [{ role: 'user', content: [{ type: 'text', text: 't' }] }], model: 'gpt-fake', max_tokens: 32000 })));
+  assert.deepStrictEqual([real.reason, real.detail, Object.hasOwn(real.observed, 'output_config.effort'), real.observed.model], ['field_not_allowed', 'messages[].content[].text', false, ['gpt-fake']]);
+  // Bilinen sınır: gözlenen bir alana (araç adı) ya da bir anahtar adına yazılan metin kayda girer, ama sınırlıdır.
+  const stuffed = requestBody(r, route, Buffer.from(JSON.stringify(body({ tools: [{ name: 'M'.repeat(5000) }], messages: [{ role: 'user', content: [{ type: 'text', ['K'.repeat(5000)]: 1 }] }] }))));
+  assert.deepStrictEqual(stuffed.observed['tools[].name'].map(v => v.length), [LIMITS.value]);
+  assert.ok(stuffed.paths.every(p => p.length <= LIMITS.pathText));
 });
 
 test('Codex gözlem taslağı: 2026-12-27 koşusunda görülen her isteğin yolu, sorgusu ve başlık adları tanımlıdır', () => {
