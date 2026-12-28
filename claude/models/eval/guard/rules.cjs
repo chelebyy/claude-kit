@@ -35,7 +35,11 @@
 
 const LIMITS = { specBytes: 60000, routes: 64, list: 512, text: 256, observedPaths: 1000, observedValues: 64, value: 160,
   // Kayıt satırına girecek metnin bütçeleri (bayt): görülen yollar ve gözlenen değerler. Satır sınırının (256 KiB) altında kalır.
-  pathText: 120, pathsBytes: 96 * 1024, observedBytes: 32 * 1024,
+  // pathText (bir yolun kayda yazılan en uzun hali) `text` ile aynıdır: bir kuralın listeleyebildiği her yol (en çok
+  // `text` karakter) kayda kesilmeden girer ve içine inilen en uzun kap yolu da odur. Daha kısa bir sınır, gerçek bir
+  // araç şemasındaki 121 karakterlik yolu kesiyor ve gözlemi eksik bırakıyordu (2026-12-28). Satırın boyutunu bu değil,
+  // pathsBytes sınırlar. detail: ret nedeninin ayrıntısı (kısa bir ipucu; kesilmesi işaretlenmez).
+  pathText: 256, detail: 120, pathsBytes: 96 * 1024, observedBytes: 32 * 1024,
   // OpenShell isteğin başını 128 satır ve kodlanmış 64 KiB ile sınırlar; sınıra dayanan bir baş eksik olabilir. Bayt
   // sınırı kodlama payı için düşük tutulur.
   headerLines: 128, headerBytes: 48 * 1024,
@@ -325,7 +329,7 @@ function requestBody(rules, route, buf) {
   const b = route.body;
   const out = { reason: null, detail: '', observed: {}, replacement: null };
   const record = rules.mode === 'record';
-  const fail = (reason, detail) => { if (!out.reason) { out.reason = reason; out.detail = safeText(detail || '', LIMITS.pathText); } };
+  const fail = (reason, detail) => { if (!out.reason) { out.reason = reason; out.detail = safeText(detail || '', LIMITS.detail); } };
 
   let text;
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { fail('body_not_utf8'); return out; }
@@ -395,7 +399,7 @@ function requestBody(rules, route, buf) {
     for (const [k, x] of Object.entries(node)) {
       // Yol ayırıcı taşıyan ya da boş bir anahtar başka bir yolun yerine geçebilirdi.
       // Böyle bir anahtar görülen yollar listesine de girmez: liste eksiktir ve bunu söyler.
-      if (k === '' || BAD_KEY.test(k)) { fail('field_not_allowed', (p ? p + '.' : '') + k.slice(0, LIMITS.pathText)); if (seen) out.pathsTruncated = true; continue; }
+      if (k === '' || BAD_KEY.test(k)) { fail('field_not_allowed', (p ? p + '.' : '') + k.slice(0, LIMITS.detail)); if (seen) out.pathsTruncated = true; continue; }
       visit(p ? p + '.' + k : k, x);
     }
   }

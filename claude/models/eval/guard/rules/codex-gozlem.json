@@ -11,7 +11,7 @@
       "response": "openai-responses",
       "headers": {
         "allow": ["accept", "accept-encoding", "chatgpt-account-id", "content-type", "originator", "session-id", "thread-id", "user-agent", "version",
-          "x-client-request-id", "x-codex-beta-features", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-window-id",
+          "x-client-request-id", "x-codex-beta-features", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-turn-state", "x-codex-window-id",
           "x-openai-internal-codex-responses-lite"],
         "observe": ["accept", "accept-encoding", "content-type", "originator", "user-agent", "version", "x-codex-beta-features", "x-codex-routing-hint",
           "x-openai-internal-codex-responses-lite"]
@@ -22,15 +22,15 @@
           "client_metadata.guardian_credits_requested", "client_metadata.mcp_attribution", "client_metadata.root_turn_id", "client_metadata.session_id",
           "client_metadata.thread_id", "client_metadata.turn_id", "client_metadata.x-codex-installation-id", "client_metadata.x-codex-turn-metadata",
           "client_metadata.x-codex-window-id",
-          "input[].type", "input[].role", "input[].tools[].type", "input[].tools[].name", "input[].tools[].tools[].type", "input[].tools[].tools[].name",
-          "tools[].type", "tools[].name"],
+          "input[].type", "input[].role", "input[].reasoning.effort", "input[].tools[].type", "input[].tools[].name", "input[].tools[].tools[].type",
+          "input[].tools[].tools[].name", "tools[].type", "tools[].name"],
         "pins": { "model": ["${model}"], "reasoning.effort": ["${effort}"] },
         "require": ["model", "reasoning.effort"],
         "observe": ["model", "stream", "store", "tool_choice", "parallel_tool_calls", "service_tier",
           "reasoning.effort", "reasoning.context", "reasoning.summary", "text.verbosity", "include[]", "access_programs.cyber",
-          "client_metadata.guardian_credits_requested", "client_metadata.mcp_attribution",
-          "input[].type", "input[].role", "input[].tools[].type", "input[].tools[].name", "input[].tools[].tools[].type", "input[].tools[].tools[].name",
-          "tools[].type", "tools[].name"]
+          "client_metadata.guardian_credits_requested",
+          "input[].type", "input[].role", "input[].reasoning.effort", "input[].tools[].type", "input[].tools[].name", "input[].tools[].tools[].type",
+          "input[].tools[].tools[].name", "tools[].type", "tools[].name"]
       }
     },
     {
