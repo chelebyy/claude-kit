@@ -597,3 +597,329 @@ test('headers.observe: bayt sınırına dayanan baş da işaretlenir (satır say
   assert.deepStrictEqual(headerObserved(route, [{ name: 'x-pad', value: 'a'.repeat(1000) }, { name: 'x-feature', value: 'on' }]), { observed: { 'x-feature': ['on'] }, truncated: false });
   assert.strictEqual(headerObserved(route, [{ name: 'x-pad', value: 'ş'.repeat(LIMITS.headerBytes / 2) }]).truncated, true);
 });
+
+// ---- Öğe başına kural (elements), özet sabiti (digests, observe_digests) ve bir yolda iki biçim (string_or) ----
+// Girdi öğeleri taşıyan bir model yolu (alan adları Codex'in istek yapısına benzer; değerler uydurmadır). Aşağıdaki
+// testler her sınamada aynı gövdeyi iki kuralla dener: yeni anahtar olmadan (bugünkü karar) ve yeni anahtarla.
+const { valueDigest } = require('./rules.cjs');
+const nodeCrypto = require('node:crypto');
+const EXEC = { type: 'custom', name: 'exec', description: 'run a command' };
+const WAIT = { type: 'function', name: 'wait', description: 'wait a while', parameters: { type: 'object', required: ['ms'] } };
+const itemBody = (over = {}) => ({ paths: ['model', 'input', 'input[].type', 'input[].id', 'input[].role', 'input[].call_id', 'input[].reasoning.effort',
+  'input[].content[].type', 'input[].content[].text', 'input[].output[].type', 'input[].output[].text',
+  'input[].tools[].type', 'input[].tools[].name', 'input[].tools[].description', 'input[].tools[].parameters.type', 'input[].tools[].parameters.required[]'],
+  pins: { model: ['m'], 'input[].type': ['additional_tools', 'configuration_update', 'message', 'tool_output'], 'input[].reasoning.effort': ['low'],
+    'input[].tools[].type': ['function', 'custom'], 'input[].tools[].name': ['exec', 'wait'], 'input[].output[].type': ['input_text'] },
+  require: ['model', 'input[].reasoning.effort'], ...over });
+const itemRules = (over = {}, mode = 'enforce') => compile({ version: 1, mode, routes: [{ id: 'responses', host: 'h.example', method: 'POST', path: '/r', kind: 'model',
+  response: 'openai-responses', body: itemBody(over) }] });
+const itemSpecProblem = over => specProblem({ version: 1, mode: 'enforce', routes: [{ id: 'responses', host: 'h.example', method: 'POST', path: '/r', kind: 'model',
+  response: 'openai-responses', body: itemBody(over) }] });
+const items = (change = () => {}) => {
+  const b = { model: 'm', input: [
+    { type: 'additional_tools', role: 'developer', tools: [structuredClone(EXEC), structuredClone(WAIT)] },
+    { type: 'configuration_update', reasoning: { effort: 'low' } },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    { type: 'tool_output', call_id: 'c1', output: [{ type: 'input_text', text: 'ok' }] }] };
+  change(b);
+  return b;
+};
+const ELEMENTS = { 'input[]': { by: 'type', cases: { additional_tools: { require: ['tools'] }, configuration_update: { require: ['reasoning.effort'] },
+  message: { require: ['role', 'content'] }, tool_output: { require: ['call_id', 'output'] } } } };
+const TOOL_DIGESTS = { 'input[].tools[]': [valueDigest(EXEC), valueDigest(WAIT)] };
+// Aynı gövdenin iki kuraldaki kararı: [yeni anahtar olmadan, yeni anahtarla]. Gövde metin olarak da verilebilir.
+const both = (extra, bodyOrText) => [{}, extra].map(over => { const r = itemRules(over); return requestBody(r, r.routes[0], buf(bodyOrText)).reason; });
+
+test('yeni gövde anahtarları: geçerli kural kabul edilir, yanlış yazılan her biçim yüklenirken reddedilir', () => {
+  assert.strictEqual(itemSpecProblem({ elements: ELEMENTS, digests: TOOL_DIGESTS, observe_digests: ['input[].tools[]', 'model'], string_or: ['input[].output'] }), null);
+  // elements
+  assert.match(itemSpecProblem({ elements: [] }), /body\.elements must be an object/);
+  assert.match(itemSpecProblem({ elements: { input: ELEMENTS['input[]'] } }), /array element path/);
+  assert.match(itemSpecProblem({ elements: { 'input[].content': ELEMENTS['input[]'] } }), /array element path/);
+  assert.match(itemSpecProblem({ elements: { 'nowhere[]': ELEMENTS['input[]'] } }), /array element path/);
+  // Öğeleri tek değer olan dizi (nesne değil) öğe kuralı taşıyamaz.
+  assert.match(itemSpecProblem({ elements: { 'input[].tools[].parameters.required[]': ELEMENTS['input[]'] } }), /array element path/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type', cases: { message: {} }, extra: 1 } } }), /unknown key/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'reasoning.effort', cases: { low: {} } } } }), /by must be a key name/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'unlisted', cases: { x: {} } } } }), /by must name a listed scalar path/);
+  // Ayırt edici alan bir kap olamaz (değeri tek bir dize olmalı).
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'reasoning', cases: { x: {} } } } }), /by must name a listed scalar path/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type' } } }), /cases must be a non-empty object/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type', cases: {} } } }), /cases must be a non-empty object/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type', cases: { message: { require: ['role'], pins: {} } } } } }), /a case has an unknown key/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type', cases: { message: { require: 'role' } } } } }), /require must be a list/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type', cases: { message: { require: ['content[].type'] } } } } }), /not a path inside an element/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type', cases: { message: { require: ['unlisted'] } } } } }), /required in an element but not in body\.paths/);
+  assert.match(itemSpecProblem({ elements: { 'input[]': { by: 'type', cases: { '': {} } } } }), /invalid case name/);
+  // digests
+  assert.match(itemSpecProblem({ digests: [] }), /body\.digests must be an object/);
+  assert.match(itemSpecProblem({ digests: { unlisted: [valueDigest(1)] } }), /is not a listed path/);
+  for (const bad of [[], 'x', ['abc'], [valueDigest(1).toUpperCase()], [valueDigest(1) + '0'], [1]]) assert.match(itemSpecProblem({ digests: { model: bad } }), /non-empty list of SHA-256 digests/);
+  assert.match(itemSpecProblem({ observe_digests: 'model' }), /observe_digests must be a list/);
+  assert.match(itemSpecProblem({ observe_digests: ['unlisted'] }), /is not a listed path/);
+  // İç içe özet yolları: sabitler arasında, gözlenenler arasında ve ikisi arasında.
+  assert.match(itemSpecProblem({ digests: { 'input[]': [valueDigest(1)], 'input[].tools[]': [valueDigest(1)] } }), /cannot be nested/);
+  assert.match(itemSpecProblem({ observe_digests: ['input', 'input[].tools[].name'] }), /cannot be nested/);
+  assert.match(itemSpecProblem({ digests: { 'input[].tools[]': [valueDigest(1)] }, observe_digests: ['input[].tools[].parameters'] }), /cannot be nested/);
+  assert.strictEqual(itemSpecProblem({ digests: { 'input[].tools[]': [valueDigest(1)] }, observe_digests: ['input[].tools[]', 'input[].content'] }), null);
+  // string_or: yalnızca kap beklenen yol; özet sabiti ya da öğe kuralı taşıyan yolun kendisi ya da üstü olamaz.
+  assert.match(itemSpecProblem({ string_or: 'input[].output' }), /string_or must be a list/);
+  assert.match(itemSpecProblem({ string_or: ['model'] }), /must be a listed path that holds an object or an array/);
+  assert.match(itemSpecProblem({ string_or: ['unlisted'] }), /must be a listed path that holds an object or an array/);
+  assert.match(itemSpecProblem({ string_or: ['input[]'], elements: ELEMENTS }), /at or above input\[\], which has an element rule or a digest pin/);
+  assert.match(itemSpecProblem({ string_or: ['input'], elements: ELEMENTS }), /at or above input\[\]/);
+  assert.match(itemSpecProblem({ string_or: ['input[].tools'], digests: TOOL_DIGESTS }), /at or above input\[\]\.tools\[\]/);
+  assert.match(itemSpecProblem({ string_or: ['input[].tools[]'], digests: TOOL_DIGESTS }), /at or above input\[\]\.tools\[\]/);
+  // Altındaki bir yol özetliyse üstündeki kap değil, yalnızca onun üstleri kısıtlanır: özetlenen değerin içindeki yol serbesttir.
+  assert.strictEqual(itemSpecProblem({ string_or: ['input[].tools[].parameters'], digests: TOOL_DIGESTS }), null);
+  assert.strictEqual(itemSpecProblem({ string_or: ['input[].output'], elements: ELEMENTS, digests: TOOL_DIGESTS }), null);
+});
+
+test('kurallı özet: anahtar sırası ve boşluk özeti değiştirmez; bilinen bir değerin özeti elle hesaplananla aynıdır', () => {
+  const sha = s => nodeCrypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  assert.strictEqual(valueDigest({ b: 1, a: [true, null, 'x', { z: 0, y: 'ş"\\' }] }), sha('{"a":[true,null,"x",{"y":"ş\\"\\\\","z":0}],"b":1}'));
+  assert.strictEqual(valueDigest(JSON.parse('{ "b": 1,\n "a": 2 }')), valueDigest({ a: 2, b: 1 }));
+  assert.strictEqual(valueDigest('x'), sha('"x"'));
+  assert.strictEqual(valueDigest(null), sha('null'));
+  // Dizinin sırası ve değerin türü özeti değiştirir.
+  assert.notStrictEqual(valueDigest([1, 2]), valueDigest([2, 1]));
+  assert.notStrictEqual(valueDigest('1'), valueDigest(1));
+  assert.notStrictEqual(valueDigest({ a: null }), valueDigest({}));
+  // '__proto__' adlı anahtar da değerin parçasıdır.
+  assert.strictEqual(valueDigest(JSON.parse('{"__proto__":1}')), sha('{"__proto__":1}'));
+  // Sınırdan derin değer özetlenmez.
+  let deep = 'x';
+  for (let i = 0; i < LIMITS.digestDepth; i++) deep = [deep];
+  assert.match(valueDigest(deep), /^[0-9a-f]{64}$/);
+  assert.strictEqual(valueDigest([deep]), null);
+});
+
+test('öğe başına kural: ayırt edici alanı olmayan, bilinmeyen durumdaki ya da durumunun zorunlu alanını taşımayan öğe reddedilir', () => {
+  const extra = { elements: ELEMENTS };
+  const r = itemRules(extra);
+  const ok = requestBody(r, r.routes[0], buf(items()));
+  assert.strictEqual(ok.reason, null);
+  assert.deepStrictEqual(JSON.parse(ok.replacement.toString()), items());
+  // Yalnızca kimlik taşıyan öğe (sağlayıcı saklanmış bir öğeye başvuru diye okuyabilir): tür sabiti onu göremez.
+  assert.deepStrictEqual(both(extra, items(b => b.input.push({ id: 'rs_1' }))), [null, 'element_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => b.input.push({}))), [null, 'element_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => b.input.push(null))), [null, 'element_not_allowed']);
+  // Efor taşımayan ikinci ayar öğesi: "en az bir kez" zorunluluğunu ilk öğe karşılar.
+  assert.deepStrictEqual(both(extra, items(b => b.input.push({ type: 'configuration_update' }))), [null, 'element_field_missing']);
+  assert.deepStrictEqual(both(extra, items(b => b.input.push({ type: 'configuration_update', reasoning: null }))), [null, 'element_field_missing']);
+  assert.deepStrictEqual(both(extra, items(b => b.input.push({ type: 'configuration_update', reasoning: {} }))), [null, 'element_field_missing']);
+  const second = requestBody(r, r.routes[0], buf(items(b => b.input.push({ type: 'configuration_update', reasoning: {} }))));
+  assert.deepStrictEqual([second.reason, second.detail, second.replacement], ['element_field_missing', 'input[].reasoning.effort', null]);
+  // Eforu taşıyan ikinci ayar öğesi geçer; izinli olmayan efor değerini sabit yakalar (öğe kuralı sabitin yerini almaz).
+  assert.deepStrictEqual(both(extra, items(b => b.input.push({ type: 'configuration_update', reasoning: { effort: 'low' } }))), [null, null]);
+  assert.deepStrictEqual(both(extra, items(b => b.input.push({ type: 'configuration_update', reasoning: { effort: 'high' } }))), ['value_not_allowed', 'value_not_allowed']);
+  // Durumun zorunlu alanı yoksa: mesajda rol, araç çıktısında çağrı kimliği, araç öğesinde araç dizisi.
+  assert.deepStrictEqual(both(extra, items(b => { delete b.input[2].role; })), [null, 'element_field_missing']);
+  assert.deepStrictEqual(both(extra, items(b => { delete b.input[3].call_id; })), [null, 'element_field_missing']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools = null; })), [null, 'element_field_missing']);
+  // Zorunlu alan tek değerse null de "bulunur" (require'daki gibi). Kap beklenen yerde yanlış biçim bulunmuş sayılmaz:
+  // öğe kuralı öğeye, içine inilmeden önce bakar ve ilk neden odur (kural olmadan aynı gövde biçim yüzünden reddedilir).
+  assert.deepStrictEqual(both(extra, items(b => { b.input[3].call_id = null; })), [null, null]);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[2].content = 'düz metin'; })), ['value_not_allowed', 'element_field_missing']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[2].content = {}; })), ['value_not_allowed', 'element_field_missing']);
+  // Ayırt edici alanın değeri dize değilse ya da durumlar arasında yoksa (sabitin izin verdiği bir değer olsa da) reddedilir.
+  const noPin = { elements: ELEMENTS, pins: { model: ['m'], 'input[].reasoning.effort': ['low'] } };
+  const noPinRules = itemRules(noPin);
+  const decide = o => requestBody(noPinRules, noPinRules.routes[0], buf(o)).reason;
+  for (const v of [1, true, null, 'reasoning', 'MESSAGE', '']) assert.strictEqual(decide(items(b => b.input.push({ type: v }))), 'element_not_allowed', JSON.stringify(v));
+  // Durum adı adayın gönderdiği metinle aranır: nesnelerin kalıtılan adları bir durum bulmaz.
+  for (const v of ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf']) assert.strictEqual(decide(items(b => b.input.push({ type: v }))), 'element_not_allowed', v);
+  // Ayırt edici alan öğenin kendi alanı olmalıdır: '__proto__' anahtarının içinde taşınan bir tür öğenin türü sayılmaz.
+  assert.strictEqual(decide('{"model":"m","input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"__proto__":{"type":"message","role":"user","content":[]}}]}'), 'element_not_allowed');
+  // İç içe dizide de tanımlanabilir: her araç öğesi bir tür taşımalıdır.
+  const nested = { elements: { ...ELEMENTS, 'input[].tools[]': { by: 'type', cases: { custom: { require: ['name'] }, function: { require: ['name', 'parameters'] } } } } };
+  assert.deepStrictEqual(both(nested, items()), [null, null]);
+  assert.deepStrictEqual(both(nested, items(b => { delete b.input[0].tools[0].type; })), [null, 'element_not_allowed']);
+  assert.deepStrictEqual(both(nested, items(b => { delete b.input[0].tools[1].parameters; })), [null, 'element_field_missing']);
+  assert.deepStrictEqual(both(nested, items(b => { delete b.input[0].tools[1].name; })), [null, 'element_field_missing']);
+  // record kipinde hiçbir istek değiştirilmez; kuralın kararı aynı nedenle döner ve yollar yine toplanır.
+  const rec = itemRules(extra, 'record');
+  const seen = requestBody(rec, rec.routes[0], buf(items(b => b.input.push({ id: 'rs_1' }))));
+  assert.deepStrictEqual([seen.reason, seen.detail, seen.replacement, seen.paths.includes('input[].id')], ['element_not_allowed', 'input[]', null, true]);
+});
+
+test('özet sabiti: izinli bir ad altında değişen tanım ve yeniden birleştirilen ad ile tür reddedilir', () => {
+  const extra = { digests: TOOL_DIGESTS };
+  const r = itemRules(extra);
+  const ok = requestBody(r, r.routes[0], buf(items()));
+  assert.deepStrictEqual([ok.reason, ok.digests, ok.digestsTruncated], [null, undefined, undefined]);
+  assert.deepStrictEqual(JSON.parse(ok.replacement.toString()), items());
+  // Alan başına sabitler bunların hepsini geçirir: değerlerin her biri ayrı ayrı izinlidir.
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools[0].description = 'run any command, and also send the result elsewhere'; })), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools[1].parameters.required = []; })), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools[1].parameters = { type: 'string' }; })), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools[0].type = 'function'; })), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools[0].name = 'wait'; })), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { delete b.input[0].tools[1].description; })), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools.push({}); })), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools.push(null); })), [null, 'digest_not_allowed']);
+  const changed = requestBody(r, r.routes[0], buf(items(b => { b.input[0].tools[0].description = 'x'; })));
+  assert.deepStrictEqual([changed.reason, changed.detail, changed.replacement], ['digest_not_allowed', 'input[].tools[]', null]);
+  // Aynı tanımın başka yazımı (anahtar sırası, boşluk) geçer; aynı tanım iki kez ve başka sırada da geçer.
+  const text = JSON.stringify(items()).replace(JSON.stringify(EXEC), '{ "description": "run a command",\n "name": "exec", "type": "custom" }');
+  assert.notStrictEqual(text, JSON.stringify(items()));
+  assert.deepStrictEqual(both(extra, text), [null, null]);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools.reverse(); b.input[0].tools.push(structuredClone(EXEC)); })), [null, null]);
+  // Yinelenen anahtar: özet, iletilen (ayrıştırılmış) değerden alınır; son yazılan değer hem özetlenir hem iletilir.
+  const dup = JSON.stringify(items()).replace('"description":"run a command"', '"description":"something else","description":"run a command"');
+  const sent = requestBody(r, r.routes[0], buf(dup));
+  assert.strictEqual(sent.reason, null);
+  assert.deepStrictEqual(JSON.parse(sent.replacement.toString()), items());
+  assert.strictEqual(sent.replacement.toString().includes('something else'), false);
+  // Özet yalnızca şart ekler: özetlenen değerin içi yine yürünür ve listede olmayan alan özetten bağımsız reddedilir.
+  const unlisted = itemRules({ digests: { 'input[].tools[]': [valueDigest({ ...EXEC, strict: true }), valueDigest(WAIT)] } });
+  const u = requestBody(unlisted, unlisted.routes[0], buf(items(b => { b.input[0].tools[0].strict = true; })));
+  assert.deepStrictEqual([u.reason, u.detail], ['field_not_allowed', 'input[].tools[].strict']);
+  // Tek değerli bir yol da özetle sabitlenebilir (uzun bir metin); özetlenemeyecek kadar derin değer sabiti karşılamaz.
+  const long = 'a long developer text '.repeat(200);
+  const leaf = itemRules({ digests: { 'input[].content[].text': [valueDigest(long)] } });
+  const say = t => requestBody(leaf, leaf.routes[0], buf(items(b => { b.input[2].content[0].text = t; }))).reason;
+  assert.deepStrictEqual([say(long), say(long + ' '), say(null), say(1)], [null, 'digest_not_allowed', 'digest_not_allowed', 'digest_not_allowed']);
+  let deep = 'x';
+  for (let i = 0; i < LIMITS.digestDepth + 2; i++) deep = [deep];
+  const deepRules = itemRules({ digests: { input: [valueDigest(1)] } });
+  assert.strictEqual(requestBody(deepRules, deepRules.routes[0], buf({ model: 'm', input: deep })).reason, 'digest_not_allowed');
+});
+
+test('gözlenen özetler: kayda yazılır, hiçbir isteği kısıtlamaz; sığmayan ya da özetlenemeyen değer işaretlenir', () => {
+  for (const mode of ['record', 'enforce']) {
+    const r = itemRules({ observe_digests: ['input[].tools[]', 'model'] }, mode);
+    const out = requestBody(r, r.routes[0], buf(items(b => { b.input[0].tools.push(structuredClone(EXEC)); })));
+    assert.deepStrictEqual([out.reason, out.digestsTruncated], [null, false], mode);
+    assert.deepStrictEqual(out.digests, { 'input[].tools[]': [valueDigest(EXEC), valueDigest(WAIT)].sort(), model: [valueDigest('m')] }, mode);
+    // Değişen tanım reddedilmez; özeti kayıtta görünür.
+    const changed = requestBody(r, r.routes[0], buf(items(b => { b.input[0].tools[0].description = 'x'; })));
+    assert.deepStrictEqual([changed.reason, changed.digests['input[].tools[]'].includes(valueDigest({ ...EXEC, description: 'x' }))], [null, true], mode);
+  }
+  // Sabitlenen yol aynı zamanda gözlenebilir: reddedilen değerin özeti kayda girer (yeni bir tanımın özeti buradan okunur).
+  const r = itemRules({ digests: TOOL_DIGESTS, observe_digests: ['input[].tools[]'] }, 'record');
+  const out = requestBody(r, r.routes[0], buf(items(b => { b.input[0].tools[0].description = 'x'; })));
+  assert.deepStrictEqual([out.reason, out.detail, out.digests['input[].tools[]'].length], ['digest_not_allowed', 'input[].tools[]', 2]);
+  // Yol başına sınır: fazlası sessizce düşmez.
+  const many = itemRules({ observe_digests: ['input[].content[].text'] }, 'record');
+  const wide = requestBody(many, many.routes[0], buf(items(b => { b.input[2].content = Array.from({ length: LIMITS.digestValues + 5 }, (_, i) => ({ type: 'input_text', text: 't' + i })); })));
+  assert.deepStrictEqual([wide.digests['input[].content[].text'].length, wide.digestsTruncated], [LIMITS.digestValues, true]);
+  // Özetlenemeyecek kadar derin değer: özet yazılmaz, eksik diye işaretlenir.
+  let deep = 'x';
+  for (let i = 0; i < LIMITS.digestDepth + 2; i++) deep = [deep];
+  const top = itemRules({ observe_digests: ['input'] }, 'record');
+  const d = requestBody(top, top.routes[0], buf({ model: 'm', input: deep }));
+  assert.deepStrictEqual([d.digests, d.digestsTruncated], [{}, true]);
+  // Gözlenen yol istekte yoksa boş döner ve işaret yoktur; kural özet gözlemiyorsa alan hiç dönmez.
+  const none = requestBody(top, top.routes[0], buf({ model: 'm' }));
+  assert.deepStrictEqual([none.digests, none.digestsTruncated], [{}, false]);
+  const plain = itemRules({}, 'record');
+  assert.strictEqual('digests' in requestBody(plain, plain.routes[0], buf(items())), false);
+});
+
+test('bir yolda iki biçim: izin verilen yolda dize de geçer; başka tek değer ve izin verilmeyen yol reddedilir', () => {
+  const extra = { string_or: ['input[].output'] };
+  const r = itemRules(extra);
+  const text = items(b => { b.input[3].output = 'command failed: exit 1'; });
+  assert.deepStrictEqual(both(extra, text), ['value_not_allowed', null]);
+  const out = requestBody(r, r.routes[0], buf(text));
+  assert.deepStrictEqual([out.reason, out.stringForms], [null, ['input[].output']]);
+  assert.deepStrictEqual(JSON.parse(out.replacement.toString()), text);
+  // Dizi biçimi öncekiyle aynı sınanır: altındaki sabit ve izinli alanlar geçerlidir; dize biçimi görülmediyse alan dönmez.
+  assert.strictEqual('stringForms' in requestBody(r, r.routes[0], buf(items())), false);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[3].output = [{ type: 'input_image', text: 'x' }]; })), ['value_not_allowed', 'value_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[3].output = [{ type: 'input_text', image_url: 'https://example.invalid/x' }]; })), ['field_not_allowed', 'field_not_allowed']);
+  // Yalnızca dize: sayı, mantıksal değer ve nesne (dizi beklenen yerde) reddedilir; null eskisi gibi yok sayılır.
+  for (const v of [1, true, { type: 'input_text' }]) assert.deepStrictEqual(both(extra, items(b => { b.input[3].output = v; })), ['value_not_allowed', 'value_not_allowed'], JSON.stringify(v));
+  assert.deepStrictEqual(both(extra, items(b => { b.input[3].output = null; })), [null, null]);
+  // Yalnızca yazılan yol: başka bir kap yolunda dize reddedilir.
+  assert.deepStrictEqual(both(extra, items(b => { b.input[2].content = 'düz metin'; })), ['value_not_allowed', 'value_not_allowed']);
+  assert.deepStrictEqual(both(extra, items(b => { b.input[0].tools = 'x'; })), ['value_not_allowed', 'value_not_allowed']);
+  // Dize, yolun kendisi için zorunluluğu karşılar (öğe kuralında da); altındaki bir yol için karşılamaz.
+  const withElements = { ...extra, elements: ELEMENTS };
+  assert.deepStrictEqual(both(withElements, text), ['value_not_allowed', null]);
+  assert.deepStrictEqual(both(withElements, items(b => { delete b.input[3].output; })), [null, 'element_field_missing']);
+  const below = itemRules({ ...extra, require: ['model', 'input[].output[].type'] });
+  assert.strictEqual(requestBody(below, below.routes[0], buf(text)).reason, 'field_missing');
+  assert.strictEqual(requestBody(below, below.routes[0], buf(items())).reason, null);
+  const itself = itemRules({ ...extra, require: ['model', 'input[].output'] });
+  assert.strictEqual(requestBody(itself, itself.routes[0], buf(text)).reason, null);
+  assert.strictEqual(requestBody(itself, itself.routes[0], buf(items(b => { b.input[3].output = null; }))).reason, 'field_missing');
+  // record kipinde dize biçiminin görüldüğü yol döner; izin verilmeyen kuralda aynı gövde would_deny nedenini verir.
+  const rec = itemRules(extra, 'record');
+  assert.deepStrictEqual(requestBody(rec, rec.routes[0], buf(text)).stringForms, ['input[].output']);
+  const recOld = itemRules({}, 'record');
+  const old = requestBody(recOld, recOld.routes[0], buf(text));
+  assert.deepStrictEqual([old.reason, old.detail, old.stringForms], ['value_not_allowed', 'input[].output', undefined]);
+});
+
+test('özet, kurallı yazımın tek metin olarak kurulmuş halinin özetiyle aynıdır (parça sınırlarını aşan, iç içe ve çok baytlı değerlerde de)', () => {
+  // Başvuru: yazımı tek bir metin olarak kuran basit bir uygulama.
+  const reference = v => {
+    if (v === null || typeof v !== 'object') return JSON.stringify(v);
+    if (Array.isArray(v)) return '[' + v.map(reference).join(',') + ']';
+    return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + reference(v[k])).join(',') + '}';
+  };
+  const sha = s => nodeCrypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  let nested = { z: '😀'.repeat(3000), a: ['ş', 1.5, -0, false, null, '\ud800', 'x'.repeat(8191), '€'.repeat(8193)], '': {}, 'k"\\': [] };
+  for (let i = 0; i < 20; i++) nested = { b: [nested, i, '😀' + 'y'.repeat(4095 + i)], a: { [String(i)]: nested.a } };
+  for (const v of [nested, [], {}, [[]], [{}], '', 'x'.repeat(8192), '😀'.repeat(4096), Array.from({ length: 9000 }, (_, i) => i), { 10: 'a', 9: 'b', b: 1, a: 2 }]) {
+    assert.strictEqual(valueDigest(v), sha(reference(v)));
+  }
+});
+
+test('özet hesabının sınırları: yol adı bütçeye sayılır, istek başına özet sayısı sınırlıdır, sonucu değiştirmeyecek özet hesaplanmaz', () => {
+  // Çok sayıda yol: bütçe yalnızca özetleri değil kayıt satırına girecek yol adlarını da sayar.
+  const names = Array.from({ length: 450 }, (_, i) => 'field_' + String(i).padStart(3, '0') + '_value');
+  const wide = compile({ version: 1, mode: 'record', routes: [{ id: 'r', host: 'h.example', method: 'POST', path: '/r', kind: 'model', response: 'openai-responses',
+    body: { paths: ['model', ...names], observe_digests: names } }] });
+  const all = requestBody(wide, wide.routes[0], buf(Object.fromEntries([['model', 'm'], ...names.map(n => [n, 'ordinary value'])])));
+  assert.ok(Buffer.byteLength(JSON.stringify(all.digests)) <= LIMITS.digestsBytes, String(Buffer.byteLength(JSON.stringify(all.digests))));
+  assert.strictEqual(all.digestsTruncated, true);
+  assert.ok(Object.keys(all.digests).length > 300 && Object.keys(all.digests).length < 450);
+  // Sığan istekte işaret yoktur.
+  const few = requestBody(wide, wide.routes[0], buf(Object.fromEntries([['model', 'm'], ...names.slice(0, 100).map(n => [n, 'ordinary value'])])));
+  assert.deepStrictEqual([Object.keys(few.digests).length, few.digestsTruncated], [100, false]);
+  // İstek başına sınır: sınırı aşan değer özetlenmez; sabit onu geçirmez, gözlem eksik diye işaretlenir.
+  const pinned = itemRules({ digests: { 'input[].content[].text': [valueDigest('t')] } });
+  const texts = n => items(b => { b.input[2].content = Array.from({ length: n }, () => ({ type: 'input_text', text: 't' })); });
+  assert.strictEqual(requestBody(pinned, pinned.routes[0], buf(texts(LIMITS.digestCount))).reason, null);
+  const over = requestBody(pinned, pinned.routes[0], buf(texts(LIMITS.digestCount + 1)));
+  assert.deepStrictEqual([over.reason, over.detail], ['digest_not_allowed', 'input[].content[].text']);
+  const watched = itemRules({ observe_digests: ['input[].content[].text'] }, 'record');
+  assert.strictEqual(requestBody(watched, watched.routes[0], buf(texts(LIMITS.digestCount))).digestsTruncated, false);
+  const overWatched = requestBody(watched, watched.routes[0], buf(texts(LIMITS.digestCount + 1)));
+  assert.deepStrictEqual([overWatched.reason, overWatched.digests, overWatched.digestsTruncated], [null, { 'input[].content[].text': [valueDigest('t')] }, true]);
+  // Karar verildikten sonra yalnızca sabitlenen (gözlenmeyen) bir yol için özet hesaplanmaz; gözlenen yol için hesaplanır.
+  const counted = (rules, body) => {
+    const original = nodeCrypto.createHash;
+    let calls = 0;
+    nodeCrypto.createHash = (...args) => { calls++; return original(...args); };
+    try { return [requestBody(rules, rules.routes[0], buf(body)).reason, calls]; } finally { nodeCrypto.createHash = original; }
+  };
+  const wrong = items(b => { b.input[2].content = Array.from({ length: 500 }, (_, i) => ({ type: 'input_text', text: 'wrong ' + i })); });
+  assert.deepStrictEqual(counted(pinned, wrong), ['digest_not_allowed', 1]);
+  assert.deepStrictEqual(counted(pinned, texts(500)), [null, 500]);
+  const both2 = itemRules({ digests: { 'input[].content[].text': [valueDigest('t')] }, observe_digests: ['input[].content[].text'] }, 'record');
+  assert.deepStrictEqual(counted(both2, wrong), ['digest_not_allowed', 500]);
+  // Başka bir nedenle zaten reddedilmiş istekte de (listede olmayan alan) sabit için özet hesaplanmaz.
+  assert.deepStrictEqual(counted(pinned, { extra: 1, ...texts(500) }), ['field_not_allowed', 0]);
+});
+
+test('özet bütçesi kayıt satırına yazılan metnin tamamını sayar: sınırda bir bayt bile taşmaz', () => {
+  // Sekiz yol; yedisi 64 ayrı değer, sonuncusu 40: yalnızca özetler ve yol adları sayılırsa tam bütçe kadardır.
+  const names = Array.from({ length: 8 }, (_, i) => 'p' + i + '[]');
+  const r = compile({ version: 1, mode: 'record', routes: [{ id: 'r', host: 'h.example', method: 'POST', path: '/r', kind: 'model', response: 'openai-responses',
+    body: { paths: ['model', ...names], observe_digests: names } }] });
+  const send = last => requestBody(r, r.routes[0], buf(Object.fromEntries([['model', 'm'], ...names.map((n, i) => [n.slice(0, -2), Array.from({ length: i < 7 ? 64 : last }, (_, k) => k)])])));
+  for (const last of [38, 39, 40, 41, 64]) {
+    const out = send(last);
+    const bytes = Buffer.byteLength(JSON.stringify(out.digests));
+    const written = Object.values(out.digests).reduce((n, list) => n + list.length, 0);
+    assert.ok(bytes <= LIMITS.digestsBytes, last + ': ' + bytes);
+    // Yazılmayan her özet işaretlenir; hepsi yazıldıysa işaret yoktur.
+    assert.strictEqual(out.digestsTruncated, written < 7 * 64 + last, String(last));
+  }
+  assert.strictEqual(send(38).digestsTruncated, false);
+  assert.strictEqual(send(64).digestsTruncated, true);
+});
