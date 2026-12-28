@@ -468,6 +468,86 @@ test('Claude gözlem taslağı: profilin açtığı dört yol tanımlıdır; aya
   assert.ok(stuffed.paths.every(p => p.length <= LIMITS.pathText));
 });
 
+// 2026-12-28 gözlem koşusunun (Codex CLI 0.172.0, tek görev, dört model isteği) kaydındaki yaprak gövde yolları: yalnızca
+// alan adları, değer ve kimlik yok; dört isteğin yollarının birleşimidir. Kayıtta bir giriş 120 karakterlik eski sınırda
+// kesilmişti ve aslı kayıtta yoktur; burada, komşu alanın biçimine bakılarak tamamlanmış haliyle durur (sonu
+// `.description.description`, 121 karakter). Bu bir çıkarımdır: kesilen giriş başka ya da birden çok yolu karşılıyor olabilir.
+const TOOL = 'input[].tools[].tools[]';
+const PARAMS = TOOL + '.parameters';
+const QUESTION = PARAMS + '.properties.questions.items';
+const OPTION = QUESTION + '.properties.options.items';
+const described = (prefix, names) => names.flatMap(n => [`${prefix}.properties.${n}.description`, `${prefix}.properties.${n}.type`]);
+const SEEN_CODEX_PATHS = [
+  'model', 'stream', 'store', 'tool_choice', 'parallel_tool_calls', 'prompt_cache_key', 'reasoning.effort', 'reasoning.context', 'text.verbosity', 'include[]',
+  'access_programs.cyber',
+  ...['guardian_credits_requested', 'mcp_attribution', 'root_turn_id', 'session_id', 'thread_id', 'turn_id', 'x-codex-installation-id', 'x-codex-turn-metadata',
+    'x-codex-window-id'].map(k => 'client_metadata.' + k),
+  ...['type', 'role', 'id', 'call_id', 'name', 'input', 'phase', 'status', 'reasoning.effort', 'content[].type', 'content[].text', 'content[].annotations',
+    'content[].logprobs', 'output[].type', 'output[].text', 'tools[].type', 'tools[].name', 'tools[].description'].map(k => 'input[].' + k),
+  ...['content_item_kinds[]', 'content_item_metadata[].provenance.hook', 'content_item_metadata[].provenance.namespace', 'content_item_metadata[].provenance.type',
+    'create_time', 'turn_id'].map(k => 'input[].internal_chat_message_metadata_passthrough.' + k),
+  ...['type', 'name', 'description', 'strict', 'format.type', 'format.syntax', 'format.definition'].map(k => TOOL + '.' + k),
+  PARAMS + '.type', PARAMS + '.additionalProperties', PARAMS + '.required[]', PARAMS + '.properties.message.encrypted',
+  ...described(PARAMS, ['cell_id', 'duration_ms', 'fork_turns', 'max_tokens', 'message', 'model', 'path_prefix', 'reasoning_effort', 'target', 'task_name', 'terminate',
+    'timeout_ms', 'yield_time_ms']),
+  PARAMS + '.properties.questions.description', PARAMS + '.properties.questions.type', PARAMS + '.properties.questions.minItems',
+  QUESTION + '.type', QUESTION + '.additionalProperties', QUESTION + '.required[]',
+  ...described(QUESTION, ['header', 'id', 'question', 'title']),
+  QUESTION + '.properties.options.description', QUESTION + '.properties.options.type', QUESTION + '.properties.options.minItems',
+  OPTION + '.type', OPTION + '.additionalProperties', OPTION + '.required[]',
+  ...described(OPTION, ['description', 'label'])];
+// O koşuda taslağın listelemediği alanlar: konuşma içeriği, araç çağrıları ve araç tanımlarının açıklama ve şemaları.
+// Hiçbiri ayar taşımaz; kalıcı kuralda tek tek listelenir ya da gerekçesiyle içine bakılmayan bölüm olur.
+const CODEX_CONTENT = ['input[].id', 'input[].call_id', 'input[].name', 'input[].input', 'input[].phase', 'input[].status', 'input[].content', 'input[].output',
+  'input[].internal_chat_message_metadata_passthrough', 'input[].tools[].description', TOOL + '.description', TOOL + '.strict', TOOL + '.format', PARAMS];
+// Yaprak yollarından gövde kurar: 'a.b[].c' -> { a: { b: [{ c: değer }] } }.
+const bodyFromPaths = (paths, value) => {
+  const root = {};
+  for (const p of paths) {
+    let node = root;
+    const parts = p.split('.');
+    parts.forEach((part, i) => {
+      const list = part.endsWith('[]');
+      const key = list ? part.slice(0, -2) : part;
+      const last = i === parts.length - 1;
+      if (!Object.hasOwn(node, key)) node[key] = last ? (list ? [value(p)] : value(p)) : (list ? [{}] : {});
+      if (!last) node = list ? node[key][0] : node[key];
+    });
+  }
+  return root;
+};
+// Sabitlenen iki alan koşunun değerini taşır; `mcp_attribution` o koşudaki gibi tırnak içeren bir JSON metnidir (kayıtta
+// tırnakları değiştirilmiş hali vardı; aslı ondan çıkarılmıştır).
+const seenValue = p => ({ model: 'gpt-fake', 'reasoning.effort': 'low', 'input[].reasoning.effort': 'low', 'client_metadata.mcp_attribution': '{"status":"none"}' })[p] || 'v';
+
+test('Codex gözlem taslağı: 2026-12-28 koşusunda görülen alan adlarından kurulan model isteği kesilme işareti almadan kayda girer', () => {
+  const r = compile(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).spec);
+  const route = r.byTarget.get('chatgpt.com POST /backend-api/codex/responses');
+  assert.deepStrictEqual([SEEN_CODEX_PATHS.length, new Set(SEEN_CODEX_PATHS).size, Math.max(...SEEN_CODEX_PATHS.map(p => p.length))], [105, 105, 121]);
+  // Baş: ilk model isteğinden sonra gelen başlık da tanımlıdır; değeri kayda girmez (bir durum belirteci olabilir).
+  const model = SEEN_CODEX[5];
+  const later = seenHead({ ...model, names: [...model.names, 'x-codex-turn-state'] });
+  assert.deepStrictEqual([requestHead(r, later).next, requestHead(r, later).reason], ['whole', undefined]);
+  assert.ok(!Object.hasOwn(headerObserved(route, later.headers).observed, 'x-codex-turn-state'));
+  // Gövde: görülen her yol kayda aslıyla girer; ne yol listesi ne de gözlenen değerler kesilme işareti taşır.
+  const out = requestBody(r, route, Buffer.from(JSON.stringify(bodyFromPaths(SEEN_CODEX_PATHS, seenValue))));
+  assert.deepStrictEqual(SEEN_CODEX_PATHS.filter(p => !out.paths.includes(p)), []);
+  assert.deepStrictEqual([out.pathsTruncated, out.observedTruncated], [false, undefined]);
+  // Girdi öğesindeki düşünme ayarı (`configuration_update` öğesi) tanımlıdır ve değeri gözlenir.
+  assert.deepStrictEqual([out.observed['input[].reasoning.effort'], out.observed['reasoning.effort'], out.observed.model], [['low'], ['low'], ['gpt-fake']]);
+  // Girdi öğesindeki ayar sabitlenmemiştir (değeri henüz hiç görülmedi): koşunun eforundan başka bir değer kuralın
+  // kararını değiştirmez ve kayda girer.
+  const other = requestBody(r, route, Buffer.from(JSON.stringify(seenBody({ input: [{ type: 'configuration_update', reasoning: { effort: 'high' } }] }))));
+  assert.deepStrictEqual([other.reason, other.observed['input[].reasoning.effort'], other.observed['reasoning.effort']], [null, ['high'], ['low']]);
+  // Tırnak içeren değer kayda aslıyla yazılamaz (her satırı işaretlerdi): yolu kayda girer, değeri gözlenmez.
+  assert.ok(out.paths.includes('client_metadata.mcp_attribution') && !Object.hasOwn(out.observed, 'client_metadata.mcp_attribution'));
+  // Taslağın listelemediği yollar yalnızca içerik alanlarıdır; isteğin işareti de onlardan biridir.
+  const unlisted = out.paths.filter(p => !route.body.allowed.has(p));
+  assert.deepStrictEqual(unlisted.filter(p => !CODEX_CONTENT.some(c => p === c || p.startsWith(c + '.') || p.startsWith(c + '[]'))), []);
+  assert.strictEqual(out.reason, 'field_not_allowed');
+  assert.ok(unlisted.includes(out.detail), out.detail);
+});
+
 test('Codex gözlem taslağı: 2026-12-27 koşusunda görülen her isteğin yolu, sorgusu ve başlık adları tanımlıdır', () => {
   const r = compile(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).spec);
   const got = SEEN_CODEX.map(q => { const h = requestHead(r, seenHead(q)); return [q.id, h.route && h.route.id, h.next, h.reason]; });

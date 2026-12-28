@@ -449,6 +449,46 @@ test('record kipi: görülen yolların bayt bütçesi sayı sınırından önce 
   assert.ok(Buffer.byteLength(JSON.stringify(out.paths)) <= 97 * 1024);
 });
 
+test('record kipi: bir kuralın listeleyebildiği uzunluktaki yol kayda kesilmeden girer', () => {
+  // Bir kural en çok LIMITS.text karakterlik yol listeleyebilir; kayıt o uzunluğa kadar her yolu aslıyla taşımalıdır,
+  // yoksa görülen bir yol izin listesine yazılamaz.
+  assert.strictEqual(LIMITS.pathText, LIMITS.text);
+  // Belgelerde yazılı değerler (guard/rules/README.md, claude/models/README.md): sessizce değişmesinler.
+  assert.deepStrictEqual([LIMITS.pathText, LIMITS.detail], [256, 120]);
+  const r = compile(spec({ mode: 'record' }));
+  const run = o => requestBody(r, modelRoute(r), buf(body(o)));
+  // İç içe nesnelerden istenen uzunlukta tek bir yaprak yolu kurar ('zz.aaaaaaaaa.aaaaaaaaa...').
+  const deep = length => {
+    const keys = ['zz'];
+    for (let left = length - 2; left > 0;) { const k = 'a'.repeat(Math.min(9, left - 1)); keys.push(k); left -= k.length + 1; }
+    const root = {};
+    let node = root;
+    keys.forEach((k, i) => { node[k] = i === keys.length - 1 ? 1 : {}; node = node[k]; });
+    return [keys.join('.'), root];
+  };
+  // 121: eski sınırın (120) bir fazlası. 2026-12-28 gözleminde bir araç şemasındaki bir yol o sınırda kesilmişti (aslının
+  // uzunluğu kayıtta yoktur).
+  for (const length of [121, 200, LIMITS.text]) {
+    const [p, o] = deep(length);
+    assert.strictEqual(p.length, length);
+    const out = run(o);
+    assert.deepStrictEqual([out.pathsTruncated, out.paths.includes(p)], [false, true], 'uzunluk ' + length);
+  }
+  // Sınırı aşan yol kesilir ve satır bunu söyler.
+  const [long, tooDeep] = deep(LIMITS.text + 1);
+  const cut = run(tooDeep);
+  assert.deepStrictEqual([cut.pathsTruncated, cut.paths.includes(long), cut.paths.includes(long.slice(0, LIMITS.pathText))], [true, false, true]);
+  // Ret nedeninin ayrıntısı kısa kalır (yol metni sınırı büyüse de).
+  assert.ok(LIMITS.detail < LIMITS.pathText);
+  assert.strictEqual(run({ ['d'.repeat(LIMITS.pathText)]: 1 }).detail, 'd'.repeat(LIMITS.detail));
+  // Uzun yollar satırı büyütmez: bayt bütçesi sayı sınırından önce keser.
+  const wide = {};
+  for (let i = 0; i < 600; i++) wide[String(i).padStart(4, '0') + 'k'.repeat(LIMITS.pathText - 4)] = 1;
+  const many = run(wide);
+  assert.strictEqual(many.pathsTruncated, true);
+  assert.ok(many.paths.length < 600 && Buffer.byteLength(JSON.stringify(many.paths)) <= 97 * 1024, 'yol sayısı ' + many.paths.length);
+});
+
 test('zorunlu kap yolu null ile karşılanmaz', () => {
   const s = spec(); s.routes[0].body.require.push('output_config', 'tools');
   const r = compile(s);
@@ -468,10 +508,10 @@ test('kısaltılan ya da karakteri değiştirilen yol ve değer kayıtta işaret
   assert.deepStrictEqual([long.observed['stop[]'].length, long.observedTruncated], [1, true]);
   assert.strictEqual(run({ stop: ['v'.repeat(160)] }).observedTruncated, undefined);
   assert.strictEqual(run({ stop: ['tırnak"'] }).observedTruncated, true);
-  // 120 karakterde aynı, sonu farklı iki alan adı tek yola iner.
-  const paths = run({ ['k'.repeat(120) + 'A']: 1, ['k'.repeat(120) + 'B']: 2 });
+  // Yol metni sınırında aynı, sonu farklı iki alan adı tek yola iner.
+  const paths = run({ ['k'.repeat(LIMITS.pathText) + 'A']: 1, ['k'.repeat(LIMITS.pathText) + 'B']: 2 });
   assert.deepStrictEqual([paths.paths.filter(p => p.startsWith('kkk')).length, paths.pathsTruncated], [1, true]);
-  assert.strictEqual(run({ ['k'.repeat(120)]: 1 }).pathsTruncated, false);
+  assert.strictEqual(run({ ['k'.repeat(LIMITS.pathText)]: 1 }).pathsTruncated, false);
   assert.strictEqual(run({ 'alan\u00e9': 1 }).pathsTruncated, true);
   // Yol ayırıcı taşıyan anahtar listeye hiç girmez: liste eksiktir ve bunu söyler (başka bir ret nedeni önce gelse de).
   const odd = run({ aaa: 1, 'b.c': 2 });
