@@ -393,15 +393,18 @@ const seenBody = (over = {}) => ({ model: 'gpt-fake', stream: true, store: false
   input: [{ type: 'additional_tools', role: 'developer', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'function', name: 'shell' }, { type: 'custom', name: 'apply_patch' }] }] },
     { type: 'message', role: 'user' }], ...over });
 
-test('depodaki kural dosyaları geçerlidir; gözlem taslağı yalnızca kayıt kipindedir', () => {
+test('depodaki kural dosyaları geçerlidir ve hepsi kayıt kipindedir; adı taslak ya da kayıt dosyası olan dosya başka kipte yüklenmez', () => {
   const files = fs.readdirSync(RULES_DIR).filter(n => n.endsWith('.json')).sort();
-  assert.deepStrictEqual(files, ['claude-gozlem.json', 'codex-0.172.0-kayit.json', 'codex-0.172.0.json', 'codex-gozlem.json']);
+  // Depoda reddetme kipinde bir kural dosyası yoktur: Codex kural adayı, araç tanımlarını sınayamadığı sürece yalnızca
+  // kayıt kipinde durur (guard/rules/README.md).
+  assert.deepStrictEqual(files, ['claude-gozlem.json', 'codex-0.172.0-kayit.json', 'codex-gozlem.json']);
   for (const n of files) {
     const r = loadRules(path.join(RULES_DIR, n), run);
     assert.ok(r.modelRoutes.length > 0, n);
     // Adı "gozlem" ile biten dosya bir taslaktır: hiçbir isteği reddetmez ve ölçüm kuralı olarak kullanılmaz. Adı "kayit"
-    // ile biten dosya bir kuralın kayıt kipindeki eşidir; o da reddetmez.
-    assert.strictEqual(r.mode, /-(gozlem|kayit)\.json$/.test(n) ? 'record' : 'enforce', n);
+    // ile biten dosya kayıt kipinde tutulan bir kural dosyasıdır; o da reddetmez.
+    assert.ok(/-(gozlem|kayit)\.json$/.test(n), n);
+    assert.strictEqual(r.mode, 'record', n);
     // Depodaki her kural yalnızca sağlayıcı profilinin açtığı makineleri adlandırır.
     const profile = n.startsWith('claude') ? 'claude-eval.yaml' : 'codex-eval.yaml';
     const opened = [...fs.readFileSync(path.join(__dirname, 'openshell', profile), 'utf8').matchAll(/^\s*- host: (\S+)\s*$/gm)].map(m => m[1]);
@@ -421,11 +424,11 @@ test('depodaki kural dosyaları geçerlidir; gözlem taslağı yalnızca kayıt 
   assert.throws(() => loadRules(Buffer.from(path.join(dir, 'deneme-gozlem.json')), run), /must be a string/);
   fs.writeFileSync(path.join(dir, 'deneme-GOZLEM.JSON'), flipped);
   assert.throws(() => loadRules(path.join(dir, 'deneme-GOZLEM.JSON'), run), /observation draft and must be in record mode/);
-  // Bir kuralın kayıt kipindeki eşi de adıyla bağlıdır: reddeden kipe çevrilmiş bir eş yüklenmez.
+  // Kayıt kipinde tutulan kural dosyası da adıyla bağlıdır: reddeden kipe çevrilmişse o adla yüklenmez.
   fs.writeFileSync(path.join(dir, 'deneme-kayit.json'), flipped);
   fs.writeFileSync(path.join(dir, 'deneme-KAYIT.json'), flipped);
-  assert.throws(() => loadRules(path.join(dir, 'deneme-kayit.json'), run), /record-mode twin of a rule and must be in record mode/);
-  assert.throws(() => loadRules(path.join(dir, 'deneme-KAYIT.json'), run), /record-mode twin of a rule and must be in record mode/);
+  assert.throws(() => loadRules(path.join(dir, 'deneme-kayit.json'), run), /record-mode rule file and must be in record mode/);
+  assert.throws(() => loadRules(path.join(dir, 'deneme-KAYIT.json'), run), /record-mode rule file and must be in record mode/);
   fs.writeFileSync(path.join(dir, 'kayit-kipinde-kayit.json'), JSON.stringify({ ...JSON.parse(flipped), mode: 'record' }));
   assert.strictEqual(loadRules(path.join(dir, 'kayit-kipinde-kayit.json'), run).mode, 'record');
   assert.deepStrictEqual(loadRules(path.join(RULES_DIR, 'codex-gozlem.json'), run).hosts, ['ab.chatgpt.com', 'chatgpt.com']);
@@ -640,7 +643,7 @@ test('Codex gözlem taslağı: görülen gövde alanları tanımlıdır; araç t
   assert.ok(extra.paths.includes('input[].content[].text'));
 });
 
-// --- Codex CLI 0.172.0 için kural (guard/rules/codex-0.172.0.json) ve kayıt kipindeki eşi ---
+// --- Codex CLI 0.172.0 için kural adayı (guard/rules/codex-0.172.0-kayit.json; depoda yalnızca kayıt kipinde) ---
 // Günün ikinci 2026-12-28 koşusunun (düzeltilmiş taslakla; üç model isteği) kaydındaki yaprak gövde yolları: önceki
 // koşunun yolları ve o koşuda ilk kez görülen iki yol. Kayıt alanların biçimini taşımaz; üç alan kayıtta altında eleman
 // yolu olmadan duruyordu ve Codex CLI 0.172.0 kaynağında dizidir (protocol/src/models.rs: ContentItem::OutputText
@@ -653,7 +656,7 @@ const CODEX_SEEN_LEAVES = [...SEEN_CODEX_PATHS, 'input[].encrypted_content', 'in
 const CODEX_SUMMARY = ['input[].summary[].text', 'input[].summary[].type'];
 const CODEX_RULE_PATHS = [...CODEX_SEEN_LEAVES.filter(p => p !== 'input[].summary')
   .map(p => (CODEX_EMPTY_ARRAYS.includes(p) ? p + '[]' : p)), ...CODEX_SUMMARY];
-const CODEX_RULE = 'codex-0.172.0.json';
+const CODEX_RULE = 'codex-0.172.0-kayit.json';
 // Kuralın sabitlediği alanların koşudaki değerleri (kayıttaki gözlenen değerler; model ve efor testin koşusununkidir).
 // `mcp_attribution` kayıtta tırnakları değiştirilmiş haliyle durur; aslı ondan ve kaynaktan çıkarılmıştır.
 const CODEX_PINNED = { model: 'gpt-fake', 'reasoning.effort': 'low', 'input[].reasoning.effort': 'low', 'reasoning.context': 'all_turns', 'text.verbosity': 'low',
@@ -690,13 +693,24 @@ const CODEX_HEADER_VALUES = { 'content-type': 'application/json', originator: 'c
   'x-codex-routing-hint': 'model=gpt-fake', 'x-openai-internal-codex-responses-lite': 'true' };
 const codexHead = (q, values = {}, drop = []) => ({ ...seenHead(q),
   headers: q.names.filter(n => !drop.includes(n)).map(name => ({ name, value: { ...CODEX_HEADER_VALUES, ...values }[name] || 'v-' + name })) });
-const loadCodexRule = (name = CODEX_RULE) => { const r = compile(loadRules(path.join(RULES_DIR, name), run).spec); return [r, r.byTarget.get('chatgpt.com POST /backend-api/codex/responses')]; };
+// Aday depoda kayıt kipindedir. Reddetme kipinde ne karar vereceği, kipi çevrilmiş geçici bir kopya okuyucudan
+// (reddetme kipinin şartlarıyla) geçirilerek sınanır; kopya başka bir ad taşır (okuyucu `-kayit.json` adını reddederdi).
+const loadCodexRule = (mode = 'enforce') => {
+  let file = path.join(RULES_DIR, CODEX_RULE);
+  if (mode === 'enforce') {
+    file = path.join(tmp(), 'codex-kipi-cevrilmis.json');
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(RULES_DIR, CODEX_RULE), 'utf8')), mode: 'enforce' }));
+  }
+  const r = compile(loadRules(file, run).spec);
+  assert.strictEqual(r.mode, mode);
+  return [r, r.byTarget.get('chatgpt.com POST /backend-api/codex/responses')];
+};
 
-test('Codex kuralı: kayıt kipindeki eşi yalnızca kipiyle ayrışır; içine bakılmayan bölüm yoktur; sabitler ve zorunlu alanlar', () => {
+test('Codex kural adayı: depoda yalnızca kayıt kipindedir; içine bakılmayan bölüm yoktur; sabitler ve zorunlu alanlar', () => {
   const rule = JSON.parse(fs.readFileSync(path.join(RULES_DIR, CODEX_RULE), 'utf8'));
-  const twin = JSON.parse(fs.readFileSync(path.join(RULES_DIR, 'codex-0.172.0-kayit.json'), 'utf8'));
-  assert.deepStrictEqual([rule.mode, twin.mode], ['enforce', 'record']);
-  assert.deepStrictEqual({ ...twin, mode: 'enforce' }, rule);
+  assert.strictEqual(rule.mode, 'record');
+  // Kipi çevrilmiş kopya okuyucunun reddetme kipi şartlarını sağlar (model sabit ve zorunlu); öteki testler onu kullanır.
+  assert.strictEqual(loadCodexRule('enforce')[0].mode, 'enforce');
   const model = rule.routes.filter(r => r.kind === 'model');
   assert.deepStrictEqual(model.map(r => [r.id, Object.hasOwn(r.body, 'opaque')]), [['codex-responses', false]]);
   // Listelenen yollar: kayıtta görülen yaprak yollar, boş görülen iki dizi "[]" ile, özet dizisinin elemanları kaynaktaki
@@ -737,7 +751,7 @@ test('Codex kuralı: kayıt kipindeki eşi yalnızca kipiyle ayrışır; içine 
     ['wham-settings-user', 'none'], ['codex-analytics', 'none'], ['otlp-metrics', 'none']]);
 });
 
-test('Codex kuralı: kayıttaki alan adlarından kurulan model isteği geçer; kayıt kipindeki eşi onu işaretlemez', () => {
+test('Codex kural adayı: kayıttaki alan adlarından kurulan model isteği reddetme kipinde geçer; kayıt kipinde işaretlenmez', () => {
   const [r, route] = loadCodexRule();
   const model = SEEN_CODEX[5];
   for (const head of [codexHead(model), codexHead({ ...model, names: [...model.names, 'x-codex-turn-state'] })]) {
@@ -752,12 +766,12 @@ test('Codex kuralı: kayıttaki alan adlarından kurulan model isteği geçer; k
   assert.deepStrictEqual(pass(), [null, '']);
   // Dolu bir özet dizisi kaynaktaki biçimiyle geçer (kayıtta dizi boştu).
   assert.deepStrictEqual(pass(b => { b.input[3].summary = [{ type: 'summary_text', text: 'v' }]; }), [null, '']);
-  // Kayıt kipindeki eş aynı isteği işaretlemez ve yollarını kesmeden yazar; tırnak içeren değer gözlenmez.
-  const [rec, recRoute] = loadCodexRule('codex-0.172.0-kayit.json');
+  // Depodaki dosya (kayıt kipi) aynı isteği işaretlemez ve yollarını kesmeden yazar; tırnak içeren değer gözlenmez.
+  const [rec, recRoute] = loadCodexRule('record');
   const seen = requestBody(rec, recRoute, codexBody());
   assert.deepStrictEqual([rec.mode, seen.reason, seen.pathsTruncated, seen.observedTruncated], ['record', null, false, undefined]);
   assert.deepStrictEqual(CODEX_SEEN_LEAVES.filter(p => !seen.paths.includes(p)), []);
-  // Araç çıktısının içi de kayda girer: kayıt kipindeki eş, çıktının hangi alanları taşıdığını ve düz metin olarak gelip
+  // Araç çıktısının içi de kayda girer: kayıt kipindeki koşu, çıktının hangi alanları taşıdığını ve düz metin olarak gelip
   // gelmediğini gösterebilir (düz metin `would_deny` alır).
   assert.deepStrictEqual(seen.paths.filter(p => p.startsWith('input[].output')), ['input[].output', 'input[].output[]', 'input[].output[].text', 'input[].output[].type']);
   const plain = requestBody(rec, recRoute, codexTurns(b => { b.input[5].output = 'düz metin'; }));
@@ -768,7 +782,7 @@ test('Codex kuralı: kayıttaki alan adlarından kurulan model isteği geçer; k
   // öğesinde toplanmıştır: gerçek isteklerin işaretsiz geçtiğini ancak canlı bir kayıt kipi koşusu gösterir.
 });
 
-test('Codex kuralı: başka model, başka ayar, tanımsız alan, arama aracı ve tanımsız araç reddedilir', () => {
+test('Codex kural adayı (reddetme kipinde): başka model, başka ayar, tanımsız alan, arama aracı ve tanımsız araç reddedilir', () => {
   const [r, route] = loadCodexRule();
   const verdict = change => { const o = requestBody(r, route, codexBody(change)); return [o.reason, o.detail]; };
   const item = b => b.input[0];
@@ -832,7 +846,7 @@ test('Codex kuralı: başka model, başka ayar, tanımsız alan, arama aracı ve
   assert.deepStrictEqual(turns(b => { b.input[0].tools.push({ type: 'web_search' }); }), ['value_not_allowed', 'input[].tools[].type']);
 });
 
-test('Codex kuralı: özellik ve ayar taşıyan başlıklar zorunludur ve değerleri sınırlıdır', () => {
+test('Codex kural adayı (reddetme kipinde): özellik ve ayar taşıyan başlıklar zorunludur ve değerleri sınırlıdır', () => {
   const [r] = loadCodexRule();
   const model = SEEN_CODEX[5];
   const verdict = (values, drop) => { const h = requestHead(r, codexHead(model, values, drop)); return [h.next, h.reason, h.detail]; };
@@ -856,7 +870,7 @@ test('Codex kuralı: özellik ve ayar taşıyan başlıklar zorunludur ve değer
   assert.strictEqual(requestHead(r, { ...codexHead(model), modes: [], unavailable: ['encoded'] }).reason, 'body_unreadable');
 });
 
-test('Codex kuralı: yan yollar gövdesizdir; gövde taşıyan yan istek, tanımsız yol ve başka sorgu reddedilir', () => {
+test('Codex kural adayı (reddetme kipinde): yan yollar gövdesizdir; gövde taşıyan yan istek, tanımsız yol ve başka sorgu reddedilir', () => {
   const [r] = loadCodexRule();
   const got = SEEN_CODEX.slice(0, 5).map(q => { const h = requestHead(r, seenHead(q)); return [q.id, h.next, h.reason]; });
   assert.deepStrictEqual(got, [

@@ -60,10 +60,10 @@ function loadRules(file, { model, effort }) {
   // Gözlem taslağı (adı -gozlem.json ile biten dosya) ölçüm kuralı olarak yüklenemez: kipi değiştirilmiş bir taslak,
   // gözlem için yazılmış listeleriyle reddeden bir kural gibi kullanılmasın. Denetim dosyanın adına bakar; başka bir
   // adla kopyalanan dosyayı kapsamaz.
-  // Adı -kayit.json ile biten dosya bir kuralın kayıt kipindeki eşidir (kuralı canlıda, hiçbir isteği reddetmeden
-  // doğrulamak için); o da yalnızca kayıt kipinde yüklenir.
+  // Adı -kayit.json ile biten dosya kayıt kipinde tutulan bir kural dosyasıdır (ör. reddetme kipine henüz geçirilemeyen
+  // bir kural adayı: canlıda, hiçbir isteği reddetmeden doğrulanır); o da yalnızca kayıt kipinde yüklenir.
   if (/-gozlem\.json$/i.test(path.basename(file)) && spec.mode !== 'record') throw new Error('a rule file named *-gozlem.json is an observation draft and must be in record mode');
-  if (/-kayit\.json$/i.test(path.basename(file)) && spec.mode !== 'record') throw new Error('a rule file named *-kayit.json is the record-mode twin of a rule and must be in record mode');
+  if (/-kayit\.json$/i.test(path.basename(file)) && spec.mode !== 'record') throw new Error('a rule file named *-kayit.json is a record-mode rule file and must be in record mode');
   const values = { model, effort };
   const modelRoutes = [];
   for (const r of spec.routes) {
