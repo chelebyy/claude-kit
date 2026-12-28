@@ -822,6 +822,14 @@ const argv = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_RUN_LOG, JSON.stringify(argv) + '\\n');
 const a = run.parseArgs(argv);
 const rules = run.guardFor(a).rules;
+if (a.plan) {
+  // run.cjs --plan çıktısının biçimi (round.cjs yeniden kullanım denetiminde okur). STUB_PLAN_DIGEST: plan sürecinin
+  // okuduğu anda kural dosyasının başka bir içerik taşıdığı durum.
+  console.log(JSON.stringify({ plan: true, model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: null, repeats: a.repeats, split: null,
+    environment: { openshell: { guard: { middleware: a.guard, mode: rules.mode, rulesDigest: process.env.STUB_PLAN_DIGEST || rules.digest } } }, taskVersions: {},
+    attempts: ['fix-pagination#1', 'fix-pagination#2'] }));
+  process.exit(0);
+}
 if (process.env.STUB_REWRITE) fs.writeFileSync(process.env.STUB_REWRITE, process.env.STUB_REWRITE_TEXT);
 const dir = path.join(a.resultsDir, run.resultDirName(a, a.date));
 fs.mkdirSync(dir, { recursive: true });
@@ -946,5 +954,41 @@ test('denetim servisi: sonuç klasörü plandaki kuralı taşımıyorsa koşu bi
     // Hata sağlayıcıyı durdurur: açılmadan yeniden başlamaz.
     const again = goGuard(t);
     assert.deepStrictEqual([again.report.runs.map(x => x.status), calls(t).length], [['waiting'], 1]);
+  } finally { t.done(); }
+});
+
+test('denetim servisi: yeniden kullanılan sonuç plandaki kuralla yazılmış olmalı; plan sürecinin okuduğu dosyayla uyuşması yetmez', () => {
+  const t = guardSetup();
+  try {
+    const pinned = sha(t.rules);
+    const other = 'b'.repeat(64);
+    // Eski sonuç klasörü: iki deneme ölçülmüş; ortam kaydındaki kural özeti verilir.
+    const old = digest => {
+      const dir = path.join(t.base, 'eski-' + digest.slice(0, 6));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ model: CLAUDE.model, effort: CLAUDE.effort, repeats: 2, total: 2,
+        environment: { openshell: { guard: { middleware: 'eval-guard', mode: 'record', rulesDigest: digest } } },
+        tasks: [{ id: 'fix-pagination', run: 1, pass: true }, { id: 'fix-pagination', run: 2, pass: false }] }));
+      return dir;
+    };
+    // Plandaki kuralla yazılmış sonuç kabul edilir.
+    t.write([{ ...CLAUDE, guardRules: 'kural.json', reuse: old(pinned) }], t.more);
+    const ok = goGuard(t);
+    assert.deepStrictEqual([ok.code, ok.report.runs.map(x => [x.status, x.passed, x.failed])], [0, [['reused', 1, 1]]]);
+    // Başka bir kuralla yazılmış sonuç: plan süreci dosyayı o başka içerikle okusa da (denetimle plan arasında değişen
+    // dosya) kabul edilmez. Yeni bir tur adı: manifest değişti.
+    const u = guardSetup();
+    try {
+      const dir = path.join(u.base, 'eski');
+      fs.cpSync(old(other), dir, { recursive: true });
+      fs.writeFileSync(u.manifest, JSON.stringify({ name: 'test-round', tasks: u.tasks, results: u.results, repeats: 2, ...u.more,
+        runs: [{ ...CLAUDE, guardRules: 'kural.json', reuse: dir }] }));
+      const r = goGuard(u, { STUB_PLAN_DIGEST: other });
+      assert.deepStrictEqual([r.code, r.report.runs.map(x => [x.status, x.problem])], [1, [['reuse-refused', 'eski sonuç plandaki denetim kuralıyla yazılmamış']]]);
+      // Ortam kaydında kural özeti hiç olmayan (servissiz ölçülmüş) sonuç da kabul edilmez.
+      const s = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8'));
+      fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ ...s, environment: {} }));
+      assert.deepStrictEqual(goGuard(u, { STUB_PLAN_DIGEST: other }).report.runs.map(x => x.status), ['reuse-refused']);
+    } finally { u.done(); }
   } finally { t.done(); }
 });

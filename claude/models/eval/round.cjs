@@ -419,6 +419,10 @@ function reuseProblemFull(stored, plan) {
 function checkReuse(entry) {
   const got = readSummary(entry.reuse);
   if (got.error) return { problem: got.error };
+  // Denetim servisli koşu: eski sonuç, tur planına sabitlenen kural dosyasıyla yazılmış olmalıdır. Aşağıdaki ortam
+  // karşılaştırması bunu tek başına göstermez: plan süreci kural dosyasını kendisi okur, dosya o anda başka bir içerik
+  // taşıyorsa (rulesDrift denetiminden sonra değişmişse) o içerikle yazılmış bir sonuç "aynı ortam" görünür.
+  if (entry.rulesDigest && usedRules(got.summary) !== entry.rulesDigest) return { problem: 'eski sonuç plandaki denetim kuralıyla yazılmamış' };
   const r = runChild([...entry.argv, '--plan'], { capture: true });
   if (r.error || r.status !== 0) return { problem: `bugünkü ortam okunamadı (run.cjs --plan, çıkış ${r.error ? r.error.code || r.error.message : r.status})` };
   let plan;
