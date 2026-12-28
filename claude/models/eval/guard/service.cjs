@@ -234,6 +234,10 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
         if (Object.keys(r.observed).length) line.observed = r.observed;
         if (r.observedTruncated) line.observed_truncated = true;
         if (r.paths) { line.paths = r.paths; if (r.pathsTruncated) line.paths_truncated = true; }
+        // Kuralın özetini istediği değerler (observe_digests) ve dize biçiminin görüldüğü yollar (string_or).
+        if (r.digests && Object.keys(r.digests).length) line.digests = r.digests;
+        if (r.digestsTruncated) line.digests_truncated = true;
+        if (r.stringForms) line.string_forms = r.stringForms;
         // Baş şartına takılmış istek (yalnızca record kipinde buraya gelir): gövdenin kendi kararı yazılmaz.
         if (h.head) { decide(h.head.reason, h.head.detail, unchanged); return; }
         // Yeniden yazılan gövde özgün gövdeden uzun olabilir (ör. 1e15 -> 1000000000000000); sınırı aşarsa reddedilir.

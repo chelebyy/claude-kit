@@ -849,3 +849,34 @@ test('istek sonu satırı sandbox adını taşır: çalıştırıcı kaydı ilk 
   // 'box': reqPreflight'ın bağlamında verilen sandbox adı.
   assert.deepStrictEqual(lines.map(l => [l.kind, l.sandbox, l.request_id]), [['request_end', 'box', 'req-1']]);
 });
+
+test('kuralın özetini istediği değerler ve dize biçiminin görüldüğü yollar kayıt satırına girer (digests, string_forms)', () => {
+  const { valueDigest, LIMITS } = require('./rules.cjs');
+  const cfg = spec('record');
+  cfg.routes[0].body.observe_digests = ['tools[]'];
+  cfg.routes[0].body.string_or = ['tools'];
+  const { h, lines } = direct();
+  const send = body => {
+    const st = fakeStream();
+    h.requestHook(st);
+    st.emit('data', reqPreflight({}, cfg));
+    st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(body)) } });
+    assert.ok(st.out[1].whole_body_result.unchanged, 'record kipinde istek geçer');
+  };
+  send({ ...GOOD_BODY, tools: [{ name: 'Bash' }, { name: 'Read' }, { name: 'Bash' }] });
+  assert.deepStrictEqual([lines[0].digests, lines[0].digests_truncated, lines[0].string_forms, lines[0].would_deny],
+    [{ 'tools[]': [valueDigest({ name: 'Bash' }), valueDigest({ name: 'Read' })].sort() }, undefined, undefined, undefined]);
+  // Dize biçimi: yol kayda girer; özetlenecek öğe olmadığı için özet alanı yazılmaz.
+  send({ ...GOOD_BODY, tools: 'yok' });
+  assert.deepStrictEqual([lines[1].digests, lines[1].string_forms, lines[1].would_deny], [undefined, ['tools'], undefined]);
+  // Sığmayan özetler işaretlenir.
+  send({ ...GOOD_BODY, tools: Array.from({ length: LIMITS.digestValues + 3 }, (_, i) => ({ name: 'T' + i })) });
+  assert.deepStrictEqual([lines[2].digests['tools[]'].length, lines[2].digests_truncated], [LIMITS.digestValues, true]);
+  // Bu anahtarları taşımayan kuralda satır öncekiyle aynıdır.
+  const plain = spec('record');
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight({}, plain));
+  st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+  assert.deepStrictEqual(['digests' in lines[3], 'digests_truncated' in lines[3], 'string_forms' in lines[3]], [false, false, false]);
+});
