@@ -40,8 +40,10 @@ const SCAN_STEPS = 20000000;
 // bir metin hiç adım atmadan saniyeler tutabilir. Bu sınır denetimin başından sayılır (taramadan önceki iş de süreden
 // düşer) ve seçenek taramasınınkinden geniştir: büyük ama olağan bir komutun sözcüklere ayrılması yavaş bir makinede
 // 2 saniyeyi geçer (ölçüldü: yaklaşık 3 milyon karakterlik tek bir codex komutu, yavaş CI koşucusunda 2175 ms) ve
-// kendi kararını almalıdır; seçenek taramasının dar sınırı ona uygulanmaz. scanUntil yalnızca check() içindeki
-// tarama sürerken sonludur; dışarıdan doğrudan çağrılan lex() bu sınırla sınırlanmaz.
+// kendi kararını almalıdır; sözcüklere ayırma dar sınırın saatini okumaz. Dar sınır yine de taramanın başından
+// sayılır: komutta kabuk adı varsa ve seçenek taraması saate baktığında 1,5 sn geçmişse çağrı onunla engellenir.
+// scanUntil yalnızca check() içindeki tarama sürerken sonludur; dışarıdan doğrudan çağrılan lex() bu sınırla
+// sınırlanmaz.
 const SCAN_MS = 1500;
 const SCAN_TOTAL_MS = 3500;
 const SCAN_STEP_WORK = 64;
