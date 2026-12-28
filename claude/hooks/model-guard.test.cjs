@@ -544,9 +544,11 @@ test('süre sınırı sözcüklere ayırmayı da kapsar: hiç kabuk adı geçmey
   // doğrudan çağrılan lex() süreyle sınırlanmaz (sahte saatle de).
   // Geniş sınır seçenek taramasınınkinden ayrıdır: saat 2 sn ileri atlasa da (dar sınırın ötesi, geniş sınırın
   // içi) kabuk adı geçmeyen bu komut olağan kararını alır; yavaş bir makinede büyük ama olağan bir komut böyledir.
-  // İlk iki okuma (denetimin ve taramanın başı) gerçek saattir, sonrakiler 2 sn ileridedir.
+  // Saat sabit değerler verir (makinenin hızına bağlı olmasın): ilk iki okuma (denetimin ve taramanın başı) t0,
+  // sonrakilerin hepsi t0 + 2 sn.
   let reads = 0;
-  performance.now = () => realNow.call(performance) + (++reads > 2 ? 2000 : 0);
+  const t0 = realNow.call(performance);
+  performance.now = () => (++reads > 2 ? t0 + 2000 : t0);
   try {
     denied(cmd, /unapproved/);
     assert.ok(reads > 2, 'saat tarama sırasında okunmadı');
