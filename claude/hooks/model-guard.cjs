@@ -33,6 +33,8 @@ const SCAN_STEPS = 20000000;
 // okunur. Bir adım SCAN_STEP_WORK birimdir (sözcüksüz 16384 adımda bir okuma); taranan her sözcük ayrıca uzunluğu
 // kadar birim sayılır, çünkü bir adımın maliyeti sözcüğün uzunluğuyla büyür: megabaytlarca tek bir sözcük birkaç yüz
 // adımda saniyeler tutabilir ve yalnız adım sayan bir okuma ona hiç sıra getirmez.
+// Saat tekdüzedir (performance.now): sistem saatinin geri ya da ileri alınması süre sınırını kapatmaz ya da
+// yersiz yere doldurmaz.
 const SCAN_MS = 1500;
 const SCAN_STEP_WORK = 64;
 const SCAN_CLOCK_WORK = 16384 * SCAN_STEP_WORK;
@@ -991,14 +993,14 @@ const TEXT_TOOLS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-s
 
 // Bir kabuk komutundaki codex exec/review ve claude -p çağrılarını, kullandıkları model
 // değerleriyle döndürür: [{ kind, models: [...], profile: bool }]
-function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0, work: 0, until: Date.now() + SCAN_MS }) {
+function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0, work: 0, until: performance.now() + SCAN_MS }) {
   // Yapılan işi sayar ve iş SCAN_CLOCK_WORK'ü geçtikçe saate bakar. `until` taşımayan bir visited nesnesinde süre
   // sınırı yoktur (karşılaştırma hiçbir zaman doğru olmaz).
   const spend = units => {
     visited.work = (visited.work || 0) + units;
     if (visited.work < SCAN_CLOCK_WORK) return;
     visited.work = 0;
-    if (Date.now() > visited.until) tooComplex();
+    if (performance.now() > visited.until) tooComplex();
   };
   // word: bu adımda taranan sözcük (varsa); uzunluğu işe eklenir.
   const step = word => {

@@ -516,16 +516,16 @@ test('tekrarlanan kabuk seçenekleri taramayı karesel yavaşlatıp hook zaman a
 test('seçenek taraması saatle de sınırlıdır: adım bütçesi yavaş bir makinede hook zaman aşımını geçemez', () => {
   // Adım bütçesi (SCAN_STEPS) işi sayar, süreyi değil: aynı 20 milyon adım hızlı bir makinede bir saniyeden az,
   // yavaş bir makinede hook'un 5 sn zaman aşımına yakın sürer. Tarama bu yüzden saate de bakar. Burada saat
-  // sahtedir (her okunuşta 1 sn ilerler): adım bütçesinin çok altında kalan bir girdi, süresi dolduğu için
+  // (performance.now, tekdüze) sahtedir (her okunuşta 1 sn ilerler): adım bütçesinin çok altında kalan bir girdi, süresi dolduğu için
   // "zamanında denetlenemez" diye engellenir. Gerçek saatle aynı girdi olağan kararını alır.
   const cmd = bash('sh -o '.repeat(1000) + '; codex exec -m gpt-0-unapproved -');
   denied(cmd, /unapproved/);
-  const realNow = Date.now;
-  let fake = realNow();
-  Date.now = () => (fake += 1000);
+  const realNow = performance.now;
+  let fake = performance.now();
+  performance.now = () => (fake += 1000);
   try {
     denied(cmd, /too large or too deeply nested to check/);
-  } finally { Date.now = realNow; }
+  } finally { performance.now = realNow; }
   denied(cmd, /unapproved/);
 });
 
@@ -550,12 +550,12 @@ test('saat, adım sayısı az ama her adımı pahalı olan taramada da okunur: �
   // gerçek saatle olağan kararını alır. Adım sayısı 16384'ün çok altındadır: saati sözcük uzunluğu okutur.
   const few = bash('sh > '.repeat(10) + 'sh -' + 'o'.repeat(600000) + '\ncodex exec -m gpt-0-unapproved -');
   denied(few, /unapproved/);
-  const realNow = Date.now;
-  let fake = realNow();
-  Date.now = () => (fake += 1000);
+  const realNow = performance.now;
+  let fake = performance.now();
+  performance.now = () => (fake += 1000);
   try {
     denied(few, /too large or too deeply nested to check/);
-  } finally { Date.now = realNow; }
+  } finally { performance.now = realNow; }
 });
 
 test('yorum içine yazılmış onaysız çağrı da engellenir (güvenli tarafta kalır)', () => {
