@@ -646,13 +646,12 @@ test('Codex gözlem taslağı: görülen gövde alanları tanımlıdır; araç t
 // yolu olmadan duruyordu ve Codex CLI 0.172.0 kaynağında dizidir (protocol/src/models.rs: ContentItem::OutputText
 // annotations ve logprobs, ResponseItem::Reasoning summary); burada boş dizidirler. Kural ilk ikisini dizi olarak yazar
 // (yalnızca tek değerli eleman geçer), özetin elemanlarını kaynaktaki biçimiyle (`type`, `text`) listeler. Araç çıktısı
-// (`input[].output`) kayıtta içerik dizisi olarak görüldü; kaynakta düz metin de olabilir (FunctionCallOutputBody) ve motor
-// bir yolda tek biçim kabul ettiği için kural onu içine bakılmayan bölüm olarak yazar.
+// (`input[].output`) kayıtta içerik dizisi olarak görüldü ve kural onu o biçimiyle listeler; kaynakta düz metin de olabilir
+// (FunctionCallOutputBody) ve o biçim reddedilir (bilinen sınır; içine bakılmayan bölüm yoktur).
 const CODEX_EMPTY_ARRAYS = ['input[].content[].annotations', 'input[].content[].logprobs'];
 const CODEX_SEEN_LEAVES = [...SEEN_CODEX_PATHS, 'input[].encrypted_content', 'input[].summary'];
-const CODEX_OPAQUE = ['input[].output'];
 const CODEX_SUMMARY = ['input[].summary[].text', 'input[].summary[].type'];
-const CODEX_RULE_PATHS = [...CODEX_SEEN_LEAVES.filter(p => p !== 'input[].summary' && !p.startsWith('input[].output[]'))
+const CODEX_RULE_PATHS = [...CODEX_SEEN_LEAVES.filter(p => p !== 'input[].summary')
   .map(p => (CODEX_EMPTY_ARRAYS.includes(p) ? p + '[]' : p)), ...CODEX_SUMMARY];
 const CODEX_RULE = 'codex-0.172.0.json';
 // Kuralın sabitlediği alanların koşudaki değerleri (kayıttaki gözlenen değerler; model ve efor testin koşusununkidir).
@@ -693,16 +692,16 @@ const codexHead = (q, values = {}, drop = []) => ({ ...seenHead(q),
   headers: q.names.filter(n => !drop.includes(n)).map(name => ({ name, value: { ...CODEX_HEADER_VALUES, ...values }[name] || 'v-' + name })) });
 const loadCodexRule = (name = CODEX_RULE) => { const r = compile(loadRules(path.join(RULES_DIR, name), run).spec); return [r, r.byTarget.get('chatgpt.com POST /backend-api/codex/responses')]; };
 
-test('Codex kuralı: kayıt kipindeki eşi yalnızca kipiyle ayrışır; içine bakılmayan tek bölüm araç çıktısıdır; sabitler ve zorunlu alanlar', () => {
+test('Codex kuralı: kayıt kipindeki eşi yalnızca kipiyle ayrışır; içine bakılmayan bölüm yoktur; sabitler ve zorunlu alanlar', () => {
   const rule = JSON.parse(fs.readFileSync(path.join(RULES_DIR, CODEX_RULE), 'utf8'));
   const twin = JSON.parse(fs.readFileSync(path.join(RULES_DIR, 'codex-0.172.0-kayit.json'), 'utf8'));
   assert.deepStrictEqual([rule.mode, twin.mode], ['enforce', 'record']);
   assert.deepStrictEqual({ ...twin, mode: 'enforce' }, rule);
   const model = rule.routes.filter(r => r.kind === 'model');
-  assert.deepStrictEqual(model.map(r => [r.id, r.body.opaque]), [['codex-responses', CODEX_OPAQUE]]);
-  // Listelenen yollar: kayıtta görülen yaprak yollar (araç çıktısının altındakiler dışında; o bölümün içine bakılmaz), boş
-  // görülen iki dizi "[]" ile, özet dizisinin elemanları kaynaktaki iki alanla. Fazlası (ör. taslağın yalnızca gözlem için
-  // listelediği `service_tier`, `reasoning.summary`, üst düzey `tools`) kuralda yoktur.
+  assert.deepStrictEqual(model.map(r => [r.id, Object.hasOwn(r.body, 'opaque')]), [['codex-responses', false]]);
+  // Listelenen yollar: kayıtta görülen yaprak yollar, boş görülen iki dizi "[]" ile, özet dizisinin elemanları kaynaktaki
+  // iki alanla. Fazlası (ör. taslağın yalnızca gözlem için listelediği `service_tier`, `reasoning.summary`, üst düzey
+  // `tools`) kuralda yoktur.
   assert.deepStrictEqual([...new Set([...model[0].body.paths, ...Object.keys(model[0].body.pins)])].sort(), [...CODEX_RULE_PATHS].sort());
   assert.strictEqual(new Set(model[0].body.paths).size, model[0].body.paths.length);
   // Sabitler değerleriyle: bir sabitin gevşetilmesi (ör. `stream` için ikinci bir değer) bu testi düşürür. Sabitlenmeyen
@@ -726,7 +725,8 @@ test('Codex kuralı: kayıt kipindeki eşi yalnızca kipiyle ayrışır; içine 
     const observed = [...((route.headers || {}).observe || []), ...((route.body || {}).observe || [])];
     assert.deepStrictEqual(observed.filter(x => /account|session|thread|installation|window|request-id|turn[_-](id|metadata|state)|cache_key|user_id|key$|description$|definition$|\.text$|encrypted_content$|input\[\]\.(input|id|call_id)$/.test(x)), [], route.id);
   }
-  assert.ok(['input[].tools[].tools[].strict', 'input[].tools[].tools[].parameters.type', 'input[].tools[].tools[].format.syntax', 'input[].name'].every(x => model[0].body.observe.includes(x)));
+  assert.ok(['input[].tools[].tools[].strict', 'input[].tools[].tools[].parameters.type', 'input[].tools[].tools[].format.syntax', 'input[].name', 'input[].output[].type']
+    .every(x => model[0].body.observe.includes(x)));
   // Özellik ve ayar taşıyan başlıklar zorunludur ve değerleri sınırlıdır; yönlendirme başlığı koşunun modelini taşır.
   const h = model[0].headers;
   assert.deepStrictEqual([...h.require].sort(), ['content-type', 'originator', 'version', 'x-codex-beta-features', 'x-codex-routing-hint', 'x-openai-internal-codex-responses-lite']);
@@ -750,18 +750,18 @@ test('Codex kuralı: kayıttaki alan adlarından kurulan model isteği geçer; k
   // Öğeleri ayrı ayrı taşıyan gövde de geçer: efor yalnızca ayar öğesindedir, öteki öğeler onu taşımaz.
   const pass = change => { const o = requestBody(r, route, codexTurns(change)); return [o.reason, o.detail]; };
   assert.deepStrictEqual(pass(), [null, '']);
-  // Araç çıktısının kaynaktaki iki biçimi de geçer (içerik dizisi ve düz metin); o bölümün içine bakılmaz.
-  assert.deepStrictEqual(pass(b => { b.input[5].output = 'düz metin'; }), [null, '']);
-  assert.deepStrictEqual(pass(b => { b.input[5].output = [{ type: 'input_image', image_url: 'v', detail: 'v' }]; }), [null, '']);
   // Dolu bir özet dizisi kaynaktaki biçimiyle geçer (kayıtta dizi boştu).
   assert.deepStrictEqual(pass(b => { b.input[3].summary = [{ type: 'summary_text', text: 'v' }]; }), [null, '']);
   // Kayıt kipindeki eş aynı isteği işaretlemez ve yollarını kesmeden yazar; tırnak içeren değer gözlenmez.
   const [rec, recRoute] = loadCodexRule('codex-0.172.0-kayit.json');
   const seen = requestBody(rec, recRoute, codexBody());
   assert.deepStrictEqual([rec.mode, seen.reason, seen.pathsTruncated, seen.observedTruncated], ['record', null, false, undefined]);
-  assert.deepStrictEqual(CODEX_SEEN_LEAVES.filter(p => !p.startsWith('input[].output[]') && !seen.paths.includes(p)), []);
-  // İçine bakılmayan bölümün altındaki yollar kayda girmez; bölümün kendisi girer.
-  assert.deepStrictEqual(seen.paths.filter(p => p.startsWith('input[].output')), ['input[].output']);
+  assert.deepStrictEqual(CODEX_SEEN_LEAVES.filter(p => !seen.paths.includes(p)), []);
+  // Araç çıktısının içi de kayda girer: kayıt kipindeki eş, çıktının hangi alanları taşıdığını ve düz metin olarak gelip
+  // gelmediğini gösterebilir (düz metin `would_deny` alır).
+  assert.deepStrictEqual(seen.paths.filter(p => p.startsWith('input[].output')), ['input[].output', 'input[].output[]', 'input[].output[].text', 'input[].output[].type']);
+  const plain = requestBody(rec, recRoute, codexTurns(b => { b.input[5].output = 'düz metin'; }));
+  assert.deepStrictEqual([plain.reason, plain.detail], ['value_not_allowed', 'input[].output']);
   assert.ok(!Object.hasOwn(seen.observed, 'client_metadata.mcp_attribution'));
   assert.deepStrictEqual([seen.observed.model, seen.observed['input[].reasoning.effort'], seen.observed['input[].tools[].tools[].name']], [['gpt-fake'], ['low'], ['exec']]);
   // Bu, kuralın kayıttaki alan adlarıyla tutarlı olduğunu gösterir; değerler uydurmadır ve bütün alanlar tek bir girdi
@@ -817,7 +817,13 @@ test('Codex kuralı: başka model, başka ayar, tanımsız alan, arama aracı ve
     ['dizi olmayan summary', b => { item(b).summary = 'x'; }, ['value_not_allowed', 'input[].summary']],
     ['tek değerli summary elemanı', b => { item(b).summary = ['x']; }, ['value_not_allowed', 'input[].summary[]']],
     ['başka türde summary elemanı', b => { item(b).summary = [{ type: 'other', text: 'x' }]; }, ['value_not_allowed', 'input[].summary[].type']],
-    ['summary elemanında tanımsız alan', b => { item(b).summary = [{ type: 'summary_text', text: 'x', extra: 1 }]; }, ['field_not_allowed', 'input[].summary[].extra']]];
+    ['summary elemanında tanımsız alan', b => { item(b).summary = [{ type: 'summary_text', text: 'x', extra: 1 }]; }, ['field_not_allowed', 'input[].summary[].extra']],
+    // Araç çıktısı yalnızca kayıtta görülen biçimiyle geçer: `type` ve `text` taşıyan parçaların dizisi. Görsel ya da
+    // dosya taşıyan bir parça (listede olmayan alan) reddedilir. Kaynakta çıktı düz metin de olabilir; o biçim de
+    // reddedilir (bilinen sınır: dürüst bir istek böyle reddedilebilir; kayıt kipindeki koşu bunu gösterir).
+    ['araç çıktısında görsel', b => { item(b).output = [{ type: 'input_image', image_url: 'https://example.invalid/x.png' }]; }, ['field_not_allowed', 'input[].output[].image_url']],
+    ['araç çıktısında dosya', b => { item(b).output = [{ type: 'input_file', file_id: 'f' }]; }, ['field_not_allowed', 'input[].output[].file_id']],
+    ['metin olarak araç çıktısı', b => { item(b).output = 'x'; }, ['value_not_allowed', 'input[].output']]];
   for (const [name, change, want] of cases) assert.deepStrictEqual(verdict(change), want, name);
   // Öğeleri ayrı taşıyan gövdede: hiçbir öğe efor taşımıyorsa ve başka bir öğe başka efor taşıyorsa istek reddedilir.
   const turns = change => { const o = requestBody(r, route, codexTurns(change)); return [o.reason, o.detail]; };
