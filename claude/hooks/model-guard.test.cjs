@@ -513,6 +513,51 @@ test('tekrarlanan kabuk seçenekleri taramayı karesel yavaşlatıp hook zaman a
   allowed(bash('set -o pipefail; bash -o errexit -c "ls"; codex exec -m gpt-6-astra -c model_reasoning_effort=high -c service_tier="default" -'));
 });
 
+test('seçenek taraması saatle de sınırlıdır: adım bütçesi yavaş bir makinede hook zaman aşımını geçemez', () => {
+  // Adım bütçesi (SCAN_STEPS) işi sayar, süreyi değil: aynı 20 milyon adım hızlı bir makinede bir saniyeden az,
+  // yavaş bir makinede hook'un 5 sn zaman aşımına yakın sürer. Tarama bu yüzden saate de bakar. Burada saat
+  // (performance.now, tekdüze) sahtedir (her okunuşta 1 sn ilerler): adım bütçesinin çok altında kalan bir girdi, süresi dolduğu için
+  // "zamanında denetlenemez" diye engellenir. Gerçek saatle aynı girdi olağan kararını alır.
+  const cmd = bash('sh -o '.repeat(1000) + '; codex exec -m gpt-0-unapproved -');
+  denied(cmd, /unapproved/);
+  const realNow = performance.now;
+  let fake = performance.now();
+  performance.now = () => (fake += 1000);
+  try {
+    denied(cmd, /too large or too deeply nested to check/);
+  } finally { performance.now = realNow; }
+  denied(cmd, /unapproved/);
+});
+
+test('saat, adım sayısı az ama her adımı pahalı olan taramada da okunur: çok uzun tek sözcük', () => {
+  // Adım sayacı sözcüğün uzunluğunu saymaz: megabaytlarca tek bir seçenek sözcüğü, her kabuk adında yeniden
+  // taranır ve birkaç yüz adımda saniyeler tutar. Saat bu yüzden taranan sözcüklerin uzunluğuna göre de okunur.
+  // Girdiler toplam metin bütçesinin (4 milyon karakter) altındadır ve bir çağrı içerir; süre dolunca engellenir.
+  const inputs = [
+    'sh > '.repeat(125) + 'sh -' + 'o'.repeat(3990000) + ' # x\ncodex exec -m gpt-0-unapproved -',
+    'sh > '.repeat(178) + 'sh -' + 'o'.repeat(3990000) + '\ncodex exec -m gpt-0-unapproved -',
+  ];
+  // Gerçek hook süreci zaman aşımından (5 sn; installer/core.mjs) önce biter ve çağrıyı kendi kararıyla engeller.
+  // Süre sınırı olmadan bu girdiler hızlı bir makinede de 6-8 sn tutar ve süreç zaman aşımıyla öldürülür.
+  for (const c of inputs) {
+    const t0 = Date.now();
+    const r = runHook(bash(c), {}, 5000);
+    const ms = Date.now() - t0;
+    assert.strictEqual(r.status, 0, `hook bitmedi (${ms} ms, ${r.error?.code || r.signal || r.status})`);
+    assert.strictEqual(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  }
+  // Sahte saatle (her okunuşta 1 sn): az adımlı, uzun sözcüklü bir girdi süre dolduğu için engellenir; aynı girdi
+  // gerçek saatle olağan kararını alır. Adım sayısı 16384'ün çok altındadır: saati sözcük uzunluğu okutur.
+  const few = bash('sh > '.repeat(10) + 'sh -' + 'o'.repeat(600000) + '\ncodex exec -m gpt-0-unapproved -');
+  denied(few, /unapproved/);
+  const realNow = performance.now;
+  let fake = performance.now();
+  performance.now = () => (fake += 1000);
+  try {
+    denied(few, /too large or too deeply nested to check/);
+  } finally { performance.now = realNow; }
+});
+
 test('yorum içine yazılmış onaysız çağrı da engellenir (güvenli tarafta kalır)', () => {
   // Bilerek: yorumlar atlanmadan da taranır (bkz. lex). Bunun bedeli, çalışmayacak bir yorumdaki
   // çağrının da engellenmesidir (README "Engelin kapsamı").
