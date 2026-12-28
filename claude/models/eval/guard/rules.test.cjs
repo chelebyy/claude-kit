@@ -905,3 +905,21 @@ test('özet hesabının sınırları: yol adı bütçeye sayılır, istek başı
   // Başka bir nedenle zaten reddedilmiş istekte de (listede olmayan alan) sabit için özet hesaplanmaz.
   assert.deepStrictEqual(counted(pinned, { extra: 1, ...texts(500) }), ['field_not_allowed', 0]);
 });
+
+test('özet bütçesi kayıt satırına yazılan metnin tamamını sayar: sınırda bir bayt bile taşmaz', () => {
+  // Sekiz yol; yedisi 64 ayrı değer, sonuncusu 40: yalnızca özetler ve yol adları sayılırsa tam bütçe kadardır.
+  const names = Array.from({ length: 8 }, (_, i) => 'p' + i + '[]');
+  const r = compile({ version: 1, mode: 'record', routes: [{ id: 'r', host: 'h.example', method: 'POST', path: '/r', kind: 'model', response: 'openai-responses',
+    body: { paths: ['model', ...names], observe_digests: names } }] });
+  const send = last => requestBody(r, r.routes[0], buf(Object.fromEntries([['model', 'm'], ...names.map((n, i) => [n.slice(0, -2), Array.from({ length: i < 7 ? 64 : last }, (_, k) => k)])])));
+  for (const last of [38, 39, 40, 41, 64]) {
+    const out = send(last);
+    const bytes = Buffer.byteLength(JSON.stringify(out.digests));
+    const written = Object.values(out.digests).reduce((n, list) => n + list.length, 0);
+    assert.ok(bytes <= LIMITS.digestsBytes, last + ': ' + bytes);
+    // Yazılmayan her özet işaretlenir; hepsi yazıldıysa işaret yoktur.
+    assert.strictEqual(out.digestsTruncated, written < 7 * 64 + last, String(last));
+  }
+  assert.strictEqual(send(38).digestsTruncated, false);
+  assert.strictEqual(send(64).digestsTruncated, true);
+});

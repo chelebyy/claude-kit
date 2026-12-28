@@ -502,7 +502,8 @@ function requestBody(rules, route, buf) {
   // Özetler (digests, observe_digests): değer yürünmeden önce özetlenir. Özetlenemeyen (çok derin) değer sabiti
   // karşılamaz; gözlemde eksik diye işaretlenir.
   const digestsSeen = new Map();
-  let digestsBytes = 0;
+  // Bütçe JSON yazımının tamamını sayar: dıştaki iki ayraç baştan sayılır; her yol adı ve her özet eklendikçe.
+  let digestsBytes = 2;
   let digestCount = 0;
   const digest = (q, x) => {
     const pin = b.digests.get(q);
