@@ -41,9 +41,11 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x
 // (headers.tokens) yer tutucu doldurulmaz ve orada '${' hatadır. Kural
 // açıkken ('enforce') en az bir model yolu olmalı ve her model yolunda gövdenin 'model' alanı tam olarak ["${model}"]
 // değerine sabitlenmiş ve zorunlu olmalıdır (iki sağlayıcının model isteğinde de model bu alandadır): başka bir modele
-// ya da başka bir alana sabitlenmiş, ya da hiç model yolu olmayan bir kuralla hiçbir sandbox açılmaz. Denetim yalnızca
-// model yollarına bakar: modele başka bir adresten (başka makine, başka yol yazımı) ulaşan gövdesi serbest bir yan
-// yolu yakalamaz. Hata iletileri dosyanın içeriğini taşımaz.
+// ya da başka bir alana sabitlenmiş, ya da hiç model yolu olmayan bir kuralla hiçbir sandbox açılmaz. Kural açıkken
+// gövdesi serbest bir yan yol da ('side' ve body 'any') hatadır: gövde taşıyan yan istek reddedilir (kullanıcı kararı,
+// 2026-12-28) ve böyle bir yol adaya servisin içine bakmadığı bir çıkış verirdi (ör. modele başka bir adresten
+// ulaşmak). Kayıt kipinde yüklenir: orada hiçbir istek reddedilmez. Bu denetim yalnızca bu okuyucudan geçen dosyaları
+// kapsar; servisin kendisi böyle bir yolu hâlâ tanır. Hata iletileri dosyanın içeriğini taşımaz.
 // Dönüş: { spec (doldurulmuş), mode, digest (dosyanın özeti), modelRoutes (model yollarının kimlikleri), hosts }.
 function loadRules(file, { model, effort }) {
   // Yol bir dizgedir: bir URL nesnesi ya da Buffer, aşağıdaki ad denetiminin gördüğü addan başka bir dosyayı okutabilir.
@@ -89,6 +91,8 @@ function loadRules(file, { model, effort }) {
   if (spec.mode === 'enforce' && !spec.routes.some(r => isObj(r) && r.kind === 'model')) throw new Error('an enforcing rule needs at least one model route');
   const problem = specProblem(spec);
   if (problem) throw new Error('the rule file is not a valid rule: ' + problem);
+  const freeBody = spec.mode === 'enforce' ? spec.routes.find(r => r.kind === 'side' && r.body === 'any') : null;
+  if (freeBody) throw new Error('route ' + safeText(freeBody.id, 40) + ': an enforcing rule cannot have a side route with a free body (body "any"); side routes are body-less');
   const hosts = [...new Set(spec.routes.map(r => r.host))].sort();
   return { spec, mode: spec.mode, digest: sha256(raw), modelRoutes, hosts };
 }

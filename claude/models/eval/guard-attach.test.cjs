@@ -894,3 +894,69 @@ test('Codex kural adayı (reddetme kipinde): yan yollar gövdesizdir; gövde ta�
   assert.strictEqual(requestHead(r, seenHead({ ...SEEN_CODEX[0], host: 'api.openai.com' })).reason, 'route_not_allowed');
   assert.strictEqual(requestHead(r, seenHead({ ...SEEN_CODEX[1], method: 'POST', declared: 5 })).reason, 'route_not_allowed');
 });
+
+// ---- Motorun yeni anahtarları Codex kural adayıyla (öğe başına kural, özet sabiti, bir yolda iki biçim) ----
+// Aday dosya değişmez: yeni anahtarlar, kipi çevrilmiş geçici bir kopyaya eklenir ve kopya okuyucudan geçer. Özetler
+// testin uydurma gövdesinden hesaplanır; gerçek özetler ancak onaylı bir kayıt kipi koşusunda görülür.
+const { valueDigest } = require('./guard/rules.cjs');
+const CODEX_ELEMENTS = {
+  'input[]': { by: 'type', cases: { additional_tools: { require: ['tools'] }, configuration_update: { require: ['reasoning.effort'] }, message: { require: ['role', 'content'] },
+    reasoning: { require: ['encrypted_content'] }, custom_tool_call: { require: ['call_id', 'name', 'input'] }, custom_tool_call_output: { require: ['call_id', 'output'] } } },
+  'input[].tools[]': { by: 'type', cases: { namespace: { require: ['name', 'tools'] } } },
+  'input[].tools[].tools[]': { by: 'type', cases: { custom: { require: ['name'] }, function: { require: ['name'] } } } };
+const loadCodexRuleWith = extra => {
+  const spec = JSON.parse(fs.readFileSync(path.join(RULES_DIR, CODEX_RULE), 'utf8'));
+  spec.mode = 'enforce';
+  Object.assign(spec.routes.find(r => r.kind === 'model').body, extra);
+  const file = path.join(tmp(), 'codex-yeni-anahtarlar.json');
+  fs.writeFileSync(file, JSON.stringify(spec));
+  const r = compile(loadRules(file, run).spec);
+  return [r, r.byTarget.get('chatgpt.com POST /backend-api/codex/responses')];
+};
+
+test('Codex kural adayı yeni anahtarlarla: bugün geçen dört atlatma reddedilir, düz metin araç çıktısı geçer', () => {
+  const namespace = JSON.parse(codexTurns().toString()).input[0].tools[0];
+  const extra = { elements: CODEX_ELEMENTS, digests: { 'input[].tools[]': [valueDigest(namespace)] }, string_or: ['input[].output'] };
+  const [old, oldRoute] = loadCodexRule();
+  const [neu, neuRoute] = loadCodexRuleWith(extra);
+  // Aynı gövdenin iki kuraldaki kararı: [depodaki adayın alanlarıyla, yeni anahtarlar eklenmiş kopyayla].
+  const both = change => [requestBody(old, oldRoute, codexTurns(change)).reason, requestBody(neu, neuRoute, codexTurns(change)).reason];
+  assert.deepStrictEqual(both(), [null, null]);
+  // 1. İzinli bir ad altında değişen araç tanımı (açıklama, dilbilgisi tanımı).
+  assert.deepStrictEqual(both(b => { b.input[0].tools[0].tools[0].description = 'changed'; }), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(b => { b.input[0].tools[0].tools[0].format.definition = 'changed'; }), [null, 'digest_not_allowed']);
+  // 2. Ayrı ayrı izinli bir ad ile türün yeniden birleştirilmesi.
+  assert.deepStrictEqual(both(b => { b.input[0].tools[0].tools[0].type = 'function'; }), [null, 'digest_not_allowed']);
+  assert.deepStrictEqual(both(b => { b.input[0].tools[0].name = 'clock'; }), [null, 'digest_not_allowed']);
+  // 3. Yalnızca kimlik taşıyan girdi öğesi; türü ya da adı olmayan araç girdisi.
+  assert.deepStrictEqual(both(b => { b.input.push({ id: 'v' }); }), [null, 'element_not_allowed']);
+  const loose = loadCodexRuleWith({ elements: CODEX_ELEMENTS });
+  const looseReason = change => requestBody(loose[0], loose[1], codexTurns(change)).reason;
+  assert.strictEqual(looseReason(b => { delete b.input[0].tools[0].tools[0].type; }), 'element_not_allowed');
+  assert.strictEqual(looseReason(b => { delete b.input[0].tools[0].tools[0].name; }), 'element_field_missing');
+  assert.strictEqual(looseReason(b => { delete b.input[0].tools[0].type; }), 'element_not_allowed');
+  // 4. Efor taşımayan (ya da boş ya da null `reasoning` taşıyan) ikinci ayar öğesi.
+  assert.deepStrictEqual(both(b => { b.input.push({ type: 'configuration_update' }); }), [null, 'element_field_missing']);
+  assert.deepStrictEqual(both(b => { b.input.push({ type: 'configuration_update', reasoning: {} }); }), [null, 'element_field_missing']);
+  assert.deepStrictEqual(both(b => { b.input.push({ type: 'configuration_update', reasoning: null }); }), [null, 'element_field_missing']);
+  // Düz metin araç çıktısı: aday bunu reddeder (bilinen sınır); string_or ile geçer ve gövde değişmeden yeniden yazılır.
+  const plain = b => { b.input[5].output = 'exit status 1'; };
+  assert.deepStrictEqual(both(plain), ['value_not_allowed', null]);
+  const sent = requestBody(neu, neuRoute, codexTurns(plain));
+  assert.deepStrictEqual([sent.stringForms, JSON.parse(sent.replacement.toString())], [['input[].output'], JSON.parse(codexTurns(plain).toString())]);
+  // İçerik dizisi biçimi eskisi gibi sınanır: listede olmayan alan reddedilir.
+  assert.deepStrictEqual(both(b => { b.input[5].output = [{ type: 'input_image', image_url: 'https://example.invalid/x' }]; }), ['field_not_allowed', 'field_not_allowed']);
+  // Yeni anahtarlar eklenmiş kopya motorun kural boyutu sınırının çok altındadır.
+  const size = Buffer.byteLength(JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(RULES_DIR, CODEX_RULE), 'utf8')).routes[0].body, ...extra }));
+  assert.ok(size < LIMITS.specBytes / 2, String(size));
+});
+
+test('reddetme kipindeki kural dosyasında gövdesi serbest yan yol hatadır; kayıt kipinde yüklenir', () => {
+  const free = { id: 'metrics', host: 'chatgpt.com', method: 'POST', path: '/backend-api/codex/metrics', kind: 'side', body: 'any' };
+  const withFree = ruleSpec({ routes: [modelRoute(), free] });
+  assert.throws(() => loadRules(ruleFile(withFree), run), /route metrics: an enforcing rule cannot have a side route with a free body/);
+  assert.strictEqual(loadRules(ruleFile({ ...withFree, mode: 'record' }), run).mode, 'record');
+  // Gövdesiz yan yol (yazılmamış ya da 'none') iki kipte de yüklenir.
+  assert.strictEqual(loadRules(ruleFile(ruleSpec({ routes: [modelRoute(), { ...free, body: 'none' }] })), run).mode, 'enforce');
+  assert.strictEqual(loadRules(ruleFile(ruleSpec()), run).mode, 'enforce');
+});

@@ -12,7 +12,9 @@
 //             query: 'any' | [tam sorgu metni, ...]   (yoksa yalnızca boş sorgu),
 //             headers: { allow: [ad], pins: { ad: [değer] }, tokens: { ad: [parça] }, require: [ad], observe: [ad] }   (isteğe bağlı),
 //             body: 'none' | 'any'                      (side; yoksa 'none'),
-//             body: { opaque: [yol], paths: [yol], pins: { yol: [değer] }, require: [yol], observe: [yol] }   (model),
+//             body: { opaque: [yol], paths: [yol], pins: { yol: [değer] }, require: [yol], observe: [yol],
+//                     elements: { 'dizi[]': { by: anahtar, cases: { değer: { require: [öğe içi yol] } } } },
+//                     digests: { yol: [sha256] }, observe_digests: [yol], string_or: [yol] }               (model),
 //             response: 'anthropic' | 'openai-responses' (model; yanıttan alan okuma biçimi),
 //             response_headers: [ad, ...] }             (kayda değeri yazılacak yanıt başlıkları)
 //   Başlık kuralı: yalnızca allow, pins, tokens ve require'da adı geçen başlıklar gönderilebilir; pins tam değeri,
@@ -30,10 +32,32 @@
 //   yazmak gerekmez). Böylece sabitlenen 'betas[]' değeri, 'betas' alanına dizi yerine skaler yazılarak atlatılamaz.
 //   Nesne ya da dizi beklenen yerde null yok sayılır (alan hiç gönderilmemiş gibi; require'ı karşılamaz).
 //
+//   Aşağıdaki dört anahtar isteğe bağlıdır; yazılmadıklarında kuralın kararı öncekiyle aynıdır.
+//   elements (öğe başına kural): pins ve require dizinin bütününe bakar ('yol[].x' sabiti x'i taşımayan öğeyi geçirir,
+//   require en az bir öğede bulunmasını ister). elements bir dizinin HER öğesine bakar: öğe bir nesne olmalı, `by`
+//   anahtarı öğenin kendi alanı ve bir dize olmalı, değeri `cases` içinde yazılı olmalıdır (yoksa element_not_allowed;
+//   null öğe de reddedilir). Eşleşen durumun `require` yolları o öğenin içinde bulunmalıdır (yoksa
+//   element_field_missing). Öğe içi yol '.' ile yazılır ve '[]' taşımaz; "bulunmak" require'daki ile aynıdır (nesne ya
+//   da dizi beklenen yerde null bulunmuş sayılmaz). Durum seçimi tek bir alanın değeriyle yapılır: deneme yanılma yok.
+//   digests (özet sabiti): o yoldaki her değerin (nesne, dizi ya da tek değer; null dahil) kurallı JSON yazımının
+//   SHA-256 özeti listede olmalıdır (yoksa digest_not_allowed). Kurallı yazım: ayrıştırılmış değer, nesne anahtarları
+//   kod birimi sırasıyla, boşluksuz (valueDigest). Uzun ya da iç içe bir değeri (bir araç tanımının tamamı) kuralın
+//   içine yazmadan sabitler. Yalnızca şart ekler: özetlenen değerin içi yine yürünür ve altındaki yollar yine listede
+//   olmalıdır (içine bakılmayan bölüm değildir). Özet yolları iç içe olamaz (bir değer en çok bir kez özetlenir).
+//   observe_digests: o yollardaki değerlerin özetleri kayda yazılır; hiçbir isteği kısıtlamaz. Sabitlenecek özetler
+//   böyle bir gözlem koşusundan okunur.
+//   string_or (bir yolda iki biçim): nesne ya da dizi beklenen o yolda bir dize de geçer (ör. bir araç çıktısı düz
+//   metin ya da içerik dizisi olabilir). Dize biçiminde yolun altındaki sabitler sınanacak bir şey bulmaz; dize, yolun
+//   kendisi için require'ı karşılar, altındaki bir yol için karşılamaz. Bu yüzden özet sabiti ya da öğe kuralı taşıyan
+//   bir yolun kendisi ya da üstü string_or olamaz. Dize biçiminin görüldüğü yollar kayda yazılır (stringForms).
+//
 // mode 'record': hiçbir istek reddedilmez; kuralın ne karar vereceği kayda "would_deny" diye yazılır. İzin listesi
 // böyle bir gözlem koşusundan çıkarılır.
 
 const LIMITS = { specBytes: 60000, routes: 64, list: 512, text: 256, observedPaths: 1000, observedValues: 64, value: 160,
+  // Özetler: bir değerin özetlenebileceği en büyük iç içelik (daha derini özetlenmez: sabit varsa reddedilir, gözlemde
+  // eksik diye işaretlenir), yol başına kayda yazılan ayrı özet sayısı ve kayda girecek toplam metin (bayt).
+  digestDepth: 64, digestValues: 64, digestsBytes: 32 * 1024,
   // Kayıt satırına girecek metnin bütçeleri (bayt): görülen yollar ve gözlenen değerler. Satır sınırının (256 KiB) altında kalır.
   // pathText (bir yolun kayda yazılan en uzun hali) `text` ile aynıdır: bir kuralın listeleyebildiği her yol (en çok
   // `text` karakter) kayda kesilmeden girer ve içine inilen en uzun kap yolu da odur. Önceki sınır (120), 2026-12-28
@@ -50,12 +74,18 @@ const LIMITS = { specBytes: 60000, routes: 64, list: 512, text: 256, observedPat
 const PATH = /^[^.[\]]+(\[\])*(\.[^.[\]]+(\[\])*)*$/;
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
 const ROUTE_KEYS = ['id', 'host', 'method', 'path', 'kind', 'query', 'headers', 'body', 'response', 'response_headers'];
-const BODY_KEYS = ['opaque', 'paths', 'pins', 'require', 'observe'];
+const BODY_KEYS = ['opaque', 'paths', 'pins', 'require', 'observe', 'elements', 'digests', 'observe_digests', 'string_or'];
+const ELEMENT_KEYS = ['by', 'cases'];
+const CASE_KEYS = ['require'];
+// Öğe içi yol: yalnızca nesne anahtarları ('[]' yok).
+const REL_PATH = /^[^.[\]]+(\.[^.[\]]+)*$/;
+const DIGEST = /^[0-9a-f]{64}$/;
 const HEADER_KEYS = ['allow', 'pins', 'tokens', 'require', 'observe'];
 // Adı bunlardan birini içeren başlığın değeri kayda yazdırılamaz (headers.observe).
 const CREDENTIAL_NAME = /authorization|cookie|key|token|secret|password|credential/;
 const RESPONSE_KINDS = ['anthropic', 'openai-responses'];
 const BAD_KEY = /[.[\]]/;
+const crypto = require('node:crypto');
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isScalar = v => v === null || ['string', 'number', 'boolean'].includes(typeof v);
@@ -178,8 +208,86 @@ function specProblem(spec) {
     const opaqueSet = new Set(b.opaque || []);
     for (const k of b.require || []) if (!shape.allowed.has(k) && !opaqueSet.has(k)) return at + ': ' + safeText(k, 80) + ' is required but not in body.paths';
     for (const k of b.observe || []) if (!shape.allowed.has(k) || shape.kinds.has(k)) return at + ': ' + safeText(k, 80) + ' is observed but is not a listed scalar path';
+    const extra = bodyExtrasProblem(b, shape, opaqueSet);
+    if (extra) return at + ': ' + extra;
   }
   return null;
+}
+
+// elements, digests, observe_digests ve string_or anahtarlarının denetimi (specProblem'in parçası). Geçerliyse null.
+function bodyExtrasProblem(b, shape, opaqueSet) {
+  const listed = p => typeof p === 'string' && shape.allowed.has(p);
+  // string_or'un kendisi ya da üstü olamayacağı yollar: öğe kuralı ya da özet sabiti taşıyanlar.
+  const hard = [];
+  if (b.elements !== undefined) {
+    if (!isObj(b.elements) || Object.keys(b.elements).length > LIMITS.list) return 'body.elements must be an object';
+    for (const [p, e] of Object.entries(b.elements)) {
+      const name = 'body.elements.' + safeText(p, 80);
+      if (!p.endsWith('[]') || shape.kinds.get(p) !== 'object') return name + ' must be a listed array element path (ending in []) whose elements are objects';
+      if (!isObj(e) || !onlyKeys(e, ELEMENT_KEYS)) return name + ' has an unknown key';
+      if (typeof e.by !== 'string' || !e.by || e.by.length > LIMITS.text || BAD_KEY.test(e.by)) return name + '.by must be a key name';
+      if (!listed(p + '.' + e.by) || shape.kinds.has(p + '.' + e.by)) return name + '.by must name a listed scalar path of the element';
+      if (!isObj(e.cases) || !Object.keys(e.cases).length || Object.keys(e.cases).length > LIMITS.list) return name + '.cases must be a non-empty object';
+      for (const [value, c] of Object.entries(e.cases)) {
+        if (!value || value.length > LIMITS.text) return name + ' has an invalid case name';
+        if (!isObj(c) || !onlyKeys(c, CASE_KEYS)) return name + ': a case has an unknown key';
+        if (c.require !== undefined && !strList(c.require)) return name + ': a case require must be a list of paths';
+        for (const rel of c.require || []) {
+          if (!REL_PATH.test(rel)) return name + ': ' + safeText(rel, 80) + ' is not a path inside an element (keys joined by ".", no "[]")';
+          if (!listed(p + '.' + rel) && !opaqueSet.has(p + '.' + rel)) return name + ': ' + safeText(rel, 80) + ' is required in an element but not in body.paths';
+        }
+      }
+      hard.push(p);
+    }
+  }
+  const digestPaths = new Set();
+  if (b.digests !== undefined) {
+    if (!isObj(b.digests) || Object.keys(b.digests).length > LIMITS.list) return 'body.digests must be an object';
+    for (const [p, list] of Object.entries(b.digests)) {
+      if (!listed(p)) return 'body.digests: ' + safeText(p, 80) + ' is not a listed path';
+      if (!Array.isArray(list) || !list.length || list.length > LIMITS.list || !list.every(d => typeof d === 'string' && DIGEST.test(d))) return 'body.digests.' + safeText(p, 80) + ' must be a non-empty list of SHA-256 digests (64 lowercase hex characters)';
+      digestPaths.add(p);
+      hard.push(p);
+    }
+  }
+  if (b.observe_digests !== undefined) {
+    if (!strList(b.observe_digests)) return 'body.observe_digests must be a list of paths';
+    for (const p of b.observe_digests) {
+      if (!listed(p)) return 'body.observe_digests: ' + safeText(p, 80) + ' is not a listed path';
+      digestPaths.add(p);
+    }
+  }
+  // Bir değer en çok bir kez özetlenir: iç içe özet yolları aynı alt ağacı yeniden yazdırırdı.
+  for (const p of digestPaths) for (const [above] of containers(p)) if (digestPaths.has(above)) return 'body digests: ' + safeText(p, 80) + ' lies inside ' + safeText(above, 80) + '; digest paths cannot be nested';
+  if (b.string_or !== undefined) {
+    if (!strList(b.string_or)) return 'body.string_or must be a list of paths';
+    const either = new Set(b.string_or);
+    for (const p of either) if (!shape.kinds.has(p)) return 'body.string_or: ' + safeText(p, 80) + ' must be a listed path that holds an object or an array';
+    for (const h of hard) for (const p of [h, ...containers(h).map(([above]) => above)]) if (either.has(p)) return 'body.string_or: ' + safeText(p, 80) + ' is at or above ' + safeText(h, 80) + ', which has an element rule or a digest pin';
+  }
+  return null;
+}
+
+// Bir değerin kurallı JSON yazımı: nesne anahtarları kod birimi sırasıyla, boşluksuz. Ayrıştırılmış değerden kurulur
+// (iletilen gövde de ondan yazılır): anahtar sırası, boşluk ve yinelenen anahtar özeti değiştirmez. digestDepth'ten
+// derin bir değer için null döner.
+function canonical(v, depth = 0) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (depth >= LIMITS.digestDepth) return null;
+  const parts = [];
+  if (Array.isArray(v)) {
+    for (const x of v) { const s = canonical(x, depth + 1); if (s === null) return null; parts.push(s); }
+    return '[' + parts.join(',') + ']';
+  }
+  for (const k of Object.keys(v).sort()) { const s = canonical(v[k], depth + 1); if (s === null) return null; parts.push(JSON.stringify(k) + ':' + s); }
+  return '{' + parts.join(',') + '}';
+}
+
+// Ayrıştırılmış bir JSON değerinin özeti (digests ve observe_digests bunu kullanır). Özetlenemeyecek kadar derin
+// değer için null.
+function valueDigest(v) {
+  const s = canonical(v);
+  return s === null ? null : crypto.createHash('sha256').update(s, 'utf8').digest('hex');
 }
 
 // Doğrulanmış kuralı arama yapılarına çevirir.
@@ -200,7 +308,12 @@ function compile(spec) {
       // Sabitlenen yollar ve kap yolları izinlidir: 'include[]' sabitlendiyse 'include' ve 'include[]' ayrıca yazılmaz.
       const shape = bodyShape(b);
       c.body = { opaque: new Set(b.opaque || []), allowed: shape.allowed, kinds: shape.kinds, require: b.require || [], observe: new Set(b.observe || []),
-        pins: new Map(Object.entries(b.pins || {}).map(([k, v]) => [k, v])) };
+        pins: new Map(Object.entries(b.pins || {}).map(([k, v]) => [k, v])),
+        // Durumlar Map'tedir: aranan ad adayın gönderdiği bir değerdir ('__proto__', 'constructor' bir durum bulmasın).
+        elements: new Map(Object.entries(b.elements || {}).map(([p, e]) => [p, { by: e.by,
+          cases: new Map(Object.entries(e.cases).map(([value, k]) => [value, (k.require || []).map(rel => ({ keys: rel.split('.'), full: p + '.' + rel }))])) }])),
+        digests: new Map(Object.entries(b.digests || {}).map(([k, v]) => [k, new Set(v)])),
+        observeDigests: new Set(b.observe_digests || []), stringOr: new Set(b.string_or || []) };
     }
     return c;
   });
@@ -367,6 +480,45 @@ function requestBody(rules, route, buf) {
     if (list.length >= LIMITS.observedValues || observedBytes + cost > LIMITS.observedBytes) { out.observedTruncated = true; return; }
     list.push(s); observedBytes += cost;
   };
+  // Özetler (digests, observe_digests): değer yürünmeden önce özetlenir. Özetlenemeyen (çok derin) değer sabiti
+  // karşılamaz; gözlemde eksik diye işaretlenir.
+  const digestsSeen = new Map();
+  let digestsBytes = 0;
+  const digest = (q, x) => {
+    const pin = b.digests.get(q);
+    const watched = b.observeDigests.has(q);
+    if (!pin && !watched) return;
+    const hex = valueDigest(x);
+    if (pin && !(hex && pin.has(hex))) fail('digest_not_allowed', q);
+    if (!watched) return;
+    if (!hex) { out.digestsTruncated = true; return; }
+    const list = digestsSeen.get(q) || [];
+    if (list.includes(hex)) return;
+    const cost = hex.length + 3;
+    if (list.length >= LIMITS.digestValues || digestsBytes + cost > LIMITS.digestsBytes) { out.digestsTruncated = true; return; }
+    list.push(hex); digestsBytes += cost;
+    digestsSeen.set(q, list);
+  };
+  // Öğe içinde bir yol bulunuyor mu (elements'in require'ı): anahtarlar öğenin kendi alanları olmalı, ara değerler nesne.
+  const inElement = (x, r) => {
+    let cur = x;
+    for (let i = 0; i < r.keys.length; i++) {
+      if (!isObj(cur) || !Object.hasOwn(cur, r.keys[i])) return false;
+      cur = cur[r.keys[i]];
+    }
+    if (b.opaque.has(r.full)) return true;
+    const kind = b.kinds.get(r.full);
+    if (!kind) return cur === null || typeof cur !== 'object';
+    if (typeof cur === 'string') return b.stringOr.has(r.full);
+    return cur !== null && typeof cur === 'object' && kind === (Array.isArray(cur) ? 'array' : 'object');
+  };
+  const element = (q, x, rule) => {
+    const value = Object.hasOwn(x, rule.by) ? x[rule.by] : undefined;
+    const required = typeof value === 'string' ? rule.cases.get(value) : undefined;
+    if (!required) { fail('element_not_allowed', q); return; }
+    for (const r of required) if (!inElement(x, r)) { fail('element_field_missing', r.full); return; }
+  };
+  const stringForms = new Set();
   // Özyinelemesiz yürüyüş: derin bir gövde yığını taşırmaz.
   const stack = [[root, '']];
   const visit = (q, x) => {
@@ -376,14 +528,23 @@ function requestBody(rules, route, buf) {
     // record kipinde listede olmayan alt ağacın yolları da toplanır; çok uzun bir yolun altına inilmez.
     const descend = () => { if (q.length <= LIMITS.text) stack.push([x, q]); else out.pathsTruncated = true; };
     if (!b.allowed.has(q)) { fail('field_not_allowed', q); if (record && container) descend(); return; }
+    digest(q, x);
     const kind = b.kinds.get(q);
+    const rule = b.elements.get(q);
     if (container) {
       if (kind !== (Array.isArray(x) ? 'array' : 'object')) { fail('value_not_allowed', q); if (record) descend(); return; }
       present.add(q);
+      if (rule) element(q, x, rule);
       stack.push([x, q]);
       return;
     }
-    if (kind) { if (x !== null) fail('value_not_allowed', q); return; }
+    if (kind) {
+      // Bir yolda iki biçim: kap beklenen yerde dize de izinliyse geçer ve yol bulunmuş sayılır.
+      if (typeof x === 'string' && b.stringOr.has(q)) { present.add(q); stringForms.add(q); return; }
+      // Öğe kuralı olan dizide null öğe de bir öğedir ve hiçbir duruma uymaz.
+      if (x !== null) fail('value_not_allowed', q); else if (rule) fail('element_not_allowed', q);
+      return;
+    }
     present.add(q);
     observe(q, x);
     const pin = b.pins.get(q);
@@ -407,6 +568,9 @@ function requestBody(rules, route, buf) {
   // Yürüyüş sırası anlam taşımaz: kayıt aynı gövde için hep aynı çıksın diye değerler sıralanır.
   for (const list of Object.values(out.observed)) list.sort((x, y) => (String(x) < String(y) ? -1 : String(x) > String(y) ? 1 : 0));
   if (seen) { out.paths = [...seen].sort(); out.pathsTruncated = Boolean(out.pathsTruncated); }
+  // Yalnızca kural bu anahtarları taşıyorsa dönerler. Map'ten kurulur: '__proto__' gibi bir yol da kendi alanı olur.
+  if (b.observeDigests.size) { out.digests = Object.fromEntries([...digestsSeen].map(([k, list]) => [k, list.sort()])); out.digestsTruncated = Boolean(out.digestsTruncated); }
+  if (stringForms.size) out.stringForms = [...stringForms].map(q => safeText(q, LIMITS.pathText)).sort();
   // Çok derin bir gövde yeniden yazılamaz (JSON.stringify özyinelemelidir): beklenen bir ret nedenidir, hata değil.
   if (!out.reason && !record) { try { out.replacement = Buffer.from(JSON.stringify(root), 'utf8'); } catch { fail('body_too_deep'); } }
   return out;
@@ -429,4 +593,4 @@ function inexactNumber(root) {
 // Yanıtın hangi kurala ait olduğunu bulur. Yanıt başında sorgu gizlenmiş gelir; eşleşme makine, yöntem ve yolladır.
 const responseRoute = (rules, target) => routeFor(rules, target);
 
-module.exports = { LIMITS, REASON, specProblem, compile, requestHead, requestBody, headerObserved, responseRoute, safeText };
+module.exports = { LIMITS, REASON, specProblem, compile, requestHead, requestBody, headerObserved, responseRoute, safeText, valueDigest };
