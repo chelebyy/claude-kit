@@ -25,7 +25,7 @@ Her maddenin sonunda nereden geldiği yazar.
 
 "Bugün yok" ya da "bugünkü eksik" diye yazılan her şey bir plandır, bir güvence değildir.
 
-**Çıkar çatışması.** Bu taslağı Claude Fable 5.2 ile çalışan bir oturum yazdı. Fable, ölçülecek Claude ailesindendir ve ölçülecek Mythos 5.2 ile aynı temel modeli paylaşır. Ortak karar belgesini de ölçülecek ailelerin ajanları yazdı; bu taslak yazılırken danışılan model (`gpt-6-astra`) de ölçülenlerdendir. Bu yüzden eşikler ve kurallar öneridir, onay kullanıcınındır.
+**Çıkar çatışması.** Bu taslağı Claude Fable 5.2 ile çalışan bir oturum yazdı. Fable, ölçülecek Claude ailesindendir ve ölçülecek Mythos 5.2 ile aynı temel modeli paylaşır. Ortak karar belgesini de ölçülecek ailelerin ajanları yazdı; bu taslak yazılırken danışılan model (`gpt-6-astra`) de ölçülenlerdendir. Bu yüzden eşikler ve kurallar öneri olarak yazıldı; onay kullanıcınındır ve metin için 2026-12-28'de verildi (bu dosyanın başı). Henüz yazılmamış sayılar için 13. bölümün 5. maddesi geçerlidir.
 
 ## Güven sınırı
 
