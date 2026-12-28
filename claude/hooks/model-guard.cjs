@@ -29,9 +29,13 @@ const SCAN_BUDGET = 4000000;
 const SCAN_STEPS = 20000000;
 // Adım bütçesi işi sayar, süreyi değil: 20 milyon adım hızlı bir makinede bir saniyeden az, yavaş bir makinede hook'un
 // 5 sn zaman aşımına (installer/core.mjs) yakın sürer. Seçenek taramaları bu yüzden saatle de sınırlıdır: süre dolunca
-// çağrı aynı iletiyle engellenir. Saat her SCAN_CLOCK_EVERY adımda bir okunur (2'nin kuvveti).
-const SCAN_MS = 2000;
-const SCAN_CLOCK_EVERY = 16384;
+// çağrı aynı iletiyle engellenir. Saat her adımda okunmaz (pahalıdır): yapılan iş SCAN_CLOCK_WORK birimi geçtikçe
+// okunur. Bir adım SCAN_STEP_WORK birimdir (sözcüksüz 16384 adımda bir okuma); taranan her sözcük ayrıca uzunluğu
+// kadar birim sayılır, çünkü bir adımın maliyeti sözcüğün uzunluğuyla büyür: megabaytlarca tek bir sözcük birkaç yüz
+// adımda saniyeler tutabilir ve yalnız adım sayan bir okuma ona hiç sıra getirmez.
+const SCAN_MS = 1500;
+const SCAN_STEP_WORK = 64;
+const SCAN_CLOCK_WORK = 16384 * SCAN_STEP_WORK;
 function tooComplex() { const e = new Error('command too complex'); e.tooComplex = true; throw e; }
 // Bir bash heredoc'u güvenle okunamadığında (ayırıcı okunamaz, bitiş satırı yok ya da yalnızca \r'siz eşleşir, <<
 // bir genişletme ya da aritmetik içinde olabilir) gövdenin nerede bittiği bilinemez: gövdeyi komut gibi okumak da
@@ -987,13 +991,24 @@ const TEXT_TOOLS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-s
 
 // Bir kabuk komutundaki codex exec/review ve claude -p çağrılarını, kullandıkları model
 // değerleriyle döndürür: [{ kind, models: [...], profile: bool }]
-function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0, until: Date.now() + SCAN_MS }) {
-  const step = () => {
+function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0, work: 0, until: Date.now() + SCAN_MS }) {
+  // Yapılan işi sayar ve iş SCAN_CLOCK_WORK'ü geçtikçe saate bakar. `until` taşımayan bir visited nesnesinde süre
+  // sınırı yoktur (karşılaştırma hiçbir zaman doğru olmaz).
+  const spend = units => {
+    visited.work = (visited.work || 0) + units;
+    if (visited.work < SCAN_CLOCK_WORK) return;
+    visited.work = 0;
+    if (Date.now() > visited.until) tooComplex();
+  };
+  // word: bu adımda taranan sözcük (varsa); uzunluğu işe eklenir.
+  const step = word => {
     if (++visited.steps > SCAN_STEPS) tooComplex();
-    if ((visited.steps & (SCAN_CLOCK_EVERY - 1)) === 0 && Date.now() > visited.until) tooComplex();
+    spend(SCAN_STEP_WORK + (typeof word === 'string' ? word.length : 0));
   };
   // Aynı (kabuk, betik) çifti bir denetimde bir kez taranır; toplam taranan metin bütçeyle sınırlıdır.
   const src = String(rawCommand);
+  // Anahtarın kurulması ve aranması metnin uzunluğuyla orantılıdır; aynı uzun sözcük her kabuk adında yeniden gelir.
+  spend(src.length);
   const key = `${shell}\0${src}`;
   if (visited.keys.has(key)) return out;
   visited.keys.add(key);
@@ -1015,12 +1030,12 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
   // sonra boşluk ya da yorum taşıyan çalıştırıcı (]:: Create, . InvokeScript) ham metinde aranır; orada metin
   // aracı ayrımı yapılmaz (yalnızca yanlış alarm üretir). Her sözcük ve gövde
   // bir kez taranır; ortak bütçe ve derinlik sınırı geçerlidir.
-  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(commandWord(ws, shell))) && ws.some(w => { step(); return PS_RUNNER.test(unmark(w)); }))
+  if (shell === 'ps' && (lists.some(ws => !TEXT_TOOLS.has(baseName(commandWord(ws, shell))) && ws.some(w => { step(w); return PS_RUNNER.test(unmark(w)); }))
     || PS_RUNNER_SPACED.test(src) || PS_RUNNER_SPACED.test(stripPsComments(src)))) {
     if (depth >= MAX_DEPTH) tooDeep();
     for (const ws of lists) {
       for (const w of ws) {
-        step();
+        step(w);
         const t = unmark(w).replace(PS_PARAM_PREFIX, '');
         if (!/\s/.test(t)) continue;
         invocations(t, 'ps', depth + 1, out, visited);
@@ -1051,10 +1066,11 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     const asOption = new Set();
     const walkScript = (k, nested, depth) => {
       asOption.add(k);
+      spend(words[k].length);
       let s = nextArg(k + 1), opts = true, needValue = valueCount(words[k]);
       while (s < words.length) {
-        step();
         const w = words[s];
+        step(w);
         invocations(w, nested, depth + 1, out, visited);
         if (s + 1 < words.length && FD_PREFIX.test(w) && words[s + 1].includes(REDIR)) { s = nextArg(s + 1); continue; }
         if (needValue > 0) { needValue--; s = nextArg(s + 1); continue; }
@@ -1071,8 +1087,8 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     };
     const nextArg = j => {
       while (j < words.length) {
-        step();
         const w = words[j];
+        step(w);
         if (!w.includes(REDIR)) break;
         j += w !== HEREDOC && redirTargetIsNext(w) ? 2 : 1;
       }
@@ -1114,8 +1130,8 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         if (nested === 'ps') {
           let opaque = false;
           for (let j = i + 1; j < words.length; j++) {
-            step();
             const w = words[j];
+            step(w);
             if (SCRIPT_FLAG.ps.test(w) || PS_FILE.test(w)) break; // sonrası betik ya da betiğin argümanları
             if (PS_ENCODED.test(w)) { opaque = true; break; }
           }
@@ -1134,8 +1150,8 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
         // hangi okumanın doğru olduğu bilinmez; aşağıda listedeki her betik bayrağından sonraki sözcük de taranır.
         let ambiguous = false;
         for (let j = i + 1; j < words.length; j++) {
-          step();
           const w = words[j];
+          step(w);
           // Yönlendirmeler seçenek ayrıştırmasını bitirmez (bash 2>/dev/null -c "…").
           if (w === HEREDOC) continue;
           if (w.includes(REDIR)) { if (redirTargetIsNext(w)) j++; continue; }
@@ -1189,7 +1205,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           ambScanned = true;
           if (depth >= MAX_DEPTH) tooDeep();
           for (let j = nextArg(i + 1); j < words.length; j = nextArg(j + 1)) {
-            step();
+            step(words[j]);
             if (asOption.has(j) || !SCRIPT_FLAG.bash.test(words[j])) continue;
             walkScript(j, 'bash', depth);
           }
@@ -1222,7 +1238,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
           let p = i + 1;
           let fileFirst = false;
           while (p < words.length && PS_OPTION.test(words[p])) {
-            step();
+            step(words[p]);
             if (PS_FILE.test(words[p])) { fileFirst = true; break; }
             p += PS_VALUE_FLAGS.has(psFlagName(words[p])) ? 2 : 1;
           }
