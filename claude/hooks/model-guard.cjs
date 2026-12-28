@@ -35,10 +35,27 @@ const SCAN_STEPS = 20000000;
 // adımda saniyeler tutabilir ve yalnız adım sayan bir okuma ona hiç sıra getirmez.
 // Saat tekdüzedir (performance.now): sistem saatinin geri ya da ileri alınması süre sınırını kapatmaz ya da
 // yersiz yere doldurmaz.
+// Süre sınırı yalnız seçenek taramalarını değil, taramanın bütününü kapsar: sözcüklere ayırma (lexOnce, lexOnceRaw),
+// tekrarların atılması ve liste döngüsü de iş sayar. Çok sayıda kısa komuttan oluşan birkaç megabaytlık bir metin
+// hiç adım atmadan saniyeler tutabilir. Süre denetimin başından sayılır (taramadan önceki iş de süreden düşer).
+// scanUntil yalnızca check() içindeki tarama sürerken sonludur; dışarıdan doğrudan çağrılan lex() ve invocations()
+// süreyle sınırlanmaz.
 const SCAN_MS = 1500;
 const SCAN_STEP_WORK = 64;
 const SCAN_CLOCK_WORK = 16384 * SCAN_STEP_WORK;
+const LEX_CHAR_WORK = 16;
+const LEX_CALL_WORK = 256;
 function tooComplex() { const e = new Error('command too complex'); e.tooComplex = true; throw e; }
+let scanUntil = Infinity;
+let scanWork = 0;
+// Yapılan işi sayar ve iş SCAN_CLOCK_WORK'ü geçtikçe saate bakar. Yalnızca tooComplex fırlatır; çağrıldığı her yer
+// check() içindeki taramanın (invocations) altındadır, hata orada engele çevrilir.
+function spendWork(units) {
+  scanWork += units;
+  if (scanWork < SCAN_CLOCK_WORK) return;
+  scanWork = 0;
+  if (performance.now() > scanUntil) tooComplex();
+}
 // Bir bash heredoc'u güvenle okunamadığında (ayırıcı okunamaz, bitiş satırı yok ya da yalnızca \r'siz eşleşir, <<
 // bir genişletme ya da aritmetik içinde olabilir) gövdenin nerede bittiği bilinemez: gövdeyi komut gibi okumak da
 // güvenli değildir (gövdedeki bir kesme işareti tırnak açıp sonrasını gizler). Kalan metinde (tırnak ve ters bölüler
@@ -164,6 +181,7 @@ function lex(src, shell) {
   }
   for (const words of all) {
     const key = JSON.stringify(words);
+    spendWork(SCAN_STEP_WORK + key.length);
     if (!seen.has(key)) { seen.add(key); out.push(words); }
   }
   return out;
@@ -172,6 +190,7 @@ function lex(src, shell) {
 // heredocBody: src bir tırnaksız heredoc gövdesidir; yalnızca $( … ) ve `…` ikameleri komut olarak
 // taranır, geri kalanı (tırnaklar dahil) düz metindir.
 function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
+  spendWork(LEX_CALL_WORK + src.length);
   const out = [];
   const esc = shell === 'bash' ? '\\' : shell === 'ps' ? '`' : '^';
   // PowerShell kaçış dizileri gerçek karakterlere çevrilir (`n satır sonu, `t sekme …); aksi halde
@@ -282,6 +301,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
     const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
 
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i];
       // Liste aynı satırda kapanırsa ((cat <<EOF), $(cat <<EOF)) bash gövdeyi sonraki satırdan okur; bu liste onu
       // okuyamaz ve gövde komut gibi taranırdı (gövdedeki kesme işareti sonrasını gizler): kalan metin belirsizdir.
@@ -494,6 +514,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
 
   if (heredocBody) {
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i];
       if (c === '\\') { i += 2; continue; }
       if (c === '$' && src[i + 1] === '(') { const ar = src[i + 2] === '('; i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1, ar); else tooDeep(); continue; }
@@ -509,6 +530,7 @@ function lexOnce(src, shell, comments, depth0 = 0, heredocBody = false) {
 // lex() iki okumanın birleşimini kullanır: biri engellerse komut engellenir, böylece bu tarama lexOnce'un
 // engellediği hiçbir şeye izin veremez, yalnızca ek engel getirir.
 function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
+  spendWork(LEX_CALL_WORK + src.length);
   const out = [];
   const esc = shell === 'bash' ? '\\' : shell === 'ps' ? '`' : '^';
   // PowerShell kaçış dizileri gerçek karakterlere çevrilir (`n satır sonu, `t sekme …); aksi halde
@@ -642,6 +664,7 @@ function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
     const flushCmd = () => { flushWord(); if (words.length) out.push(words); words = []; };
 
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i];
       // Liste aynı satırda kapanırsa ((cat <<EOF), $(cat <<EOF)) bash gövdeyi sonraki satırdan okur; bu liste onu
       // okuyamaz ve gövde komut gibi taranırdı (gövdedeki kesme işareti sonrasını gizler): kalan metin belirsizdir.
@@ -902,6 +925,7 @@ function lexOnceRaw(src, shell, comments, depth0 = 0, heredocBody = false) {
 
   if (heredocBody) {
     while (i < src.length) {
+      spendWork(LEX_CHAR_WORK);
       const c = src[i];
       if (c === '\\') { i += 2; continue; }
       if (c === '$' && src[i + 1] === '(') { const ar = src[i + 2] === '('; i += 2; if (depth0 < MAX_DEPTH) list(')', depth0 + 1, ar); else tooDeep(); continue; }
@@ -993,15 +1017,8 @@ const TEXT_TOOLS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-s
 
 // Bir kabuk komutundaki codex exec/review ve claude -p çağrılarını, kullandıkları model
 // değerleriyle döndürür: [{ kind, models: [...], profile: bool }]
-function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0, work: 0, until: performance.now() + SCAN_MS }) {
-  // Yapılan işi sayar ve iş SCAN_CLOCK_WORK'ü geçtikçe saate bakar. `until` taşımayan bir visited nesnesinde süre
-  // sınırı yoktur (karşılaştırma hiçbir zaman doğru olmaz).
-  const spend = units => {
-    visited.work = (visited.work || 0) + units;
-    if (visited.work < SCAN_CLOCK_WORK) return;
-    visited.work = 0;
-    if (performance.now() > visited.until) tooComplex();
-  };
+function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = { keys: new Set(), chars: 0, steps: 0 }) {
+  const spend = spendWork;
   // word: bu adımda taranan sözcük (varsa); uzunluğu işe eklenir.
   const step = word => {
     if (++visited.steps > SCAN_STEPS) tooComplex();
@@ -1054,6 +1071,7 @@ function invocations(rawCommand, shell = 'bash', depth = 0, out = [], visited = 
     }
   }
   for (const words of lists) {
+    spend(SCAN_STEP_WORK * (1 + words.length));
     // Yönlendirme sözcüklerini (ve ayrı yazılmış hedeflerini) atlayıp j'den sonraki ilk argümanın yerini
     // verir. Kabuk yönlendirmeleri komutun argümanlarına girmez: bash -c > /dev/null '…' içinde betik
     // '…'dur. Heredoc işareti tek sözcüktür (gövdeyi lexer zaten okudu); <<< işleneni atlanır.
@@ -1773,6 +1791,8 @@ function check(input, registry, local = {}, projectDir = input && input.cwd) {
   const ti = (input && input.tool_input) || {};
   const issues = [];
   if ((tool === 'Bash' || tool === 'PowerShell') && typeof ti.command === 'string') {
+    // Süre sınırı buradan sayılır: aşağıdaki ön denetimler de süreden düşer (saat onlarda okunmaz).
+    const started = performance.now();
     if (ti.command.includes(REDIR)) return ['the command contains a U+0001 control character and cannot be checked; remove it'];
     // Yalnızca bilgi çağrısı (agy --help, --version, models): komutun tamamı bu, başka bir şey çalışmaz.
     if (AGY_INFO.test(ti.command)) return [];
@@ -1784,6 +1804,8 @@ function check(input, registry, local = {}, projectDir = input && input.cwd) {
     if (tp) return [tp];
     let invs;
     heredocWork = 0;
+    scanWork = 0;
+    scanUntil = started + SCAN_MS;
     try {
       invs = invocations(ti.command, tool === 'Bash' ? 'bash' : 'ps');
     } catch (e) {
@@ -1792,6 +1814,8 @@ function check(input, registry, local = {}, projectDir = input && input.cwd) {
       if (e && e.agy) return [AGY_MSG];
       if (!e || !e.tooDeep) throw e;
       return [`the command nests $( ), backticks, parentheses or shell scripts more than ${MAX_DEPTH} levels deep and cannot be checked; flatten it`];
+    } finally {
+      scanUntil = Infinity;
     }
     const templateChecked = new Set();
     for (const inv of invs) {

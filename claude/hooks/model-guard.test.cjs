@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { check } = require('./model-guard.cjs');
+const { check, lex } = require('./model-guard.cjs');
 
 const REGISTRY_FILE = path.join(__dirname, '..', 'models', 'registry.json');
 const registry = require(REGISTRY_FILE);
@@ -527,6 +527,40 @@ test('seçenek taraması saatle de sınırlıdır: adım bütçesi yavaş bir ma
     denied(cmd, /too large or too deeply nested to check/);
   } finally { performance.now = realNow; }
   denied(cmd, /unapproved/);
+});
+
+test('süre sınırı sözcüklere ayırmayı da kapsar: hiç kabuk adı geçmeyen, çok sayıda kısa komut', () => {
+  // Seçenek taraması hiç adım atmaz (kabuk adı yok); iş sözcüklere ayırmada, tekrarların atılmasında ve liste
+  // döngüsündedir. Saat oralarda okunmazsa süre sınırı bu girdiyi hiç görmez. Sahte saat her okunuşta 1 sn ilerler.
+  const cmd = bash('b;'.repeat(200000) + ' codex exec -m gpt-0-unapproved -');
+  denied(cmd, /unapproved/);
+  const realNow = performance.now;
+  let fake = performance.now();
+  performance.now = () => (fake += 1000);
+  try {
+    denied(cmd, /too large or too deeply nested to check/);
+  } finally { performance.now = realNow; }
+  // Süre her denetimde yeniden başlar: süreyle engellenen bir denetimden sonraki denetim olağan kararını verir ve
+  // doğrudan çağrılan lex() süreyle sınırlanmaz (sahte saatle de).
+  denied(cmd, /unapproved/);
+  performance.now = () => (fake += 1000);
+  try {
+    assert.ok(lex('b;'.repeat(200000), 'bash').length > 0);
+  } finally { performance.now = realNow; }
+});
+
+test('süre sınırı sözcüklere ayırmayı da kapsar: gerçek hook süreci çok sayıda ters tırnaklı komutta zaman aşımından önce biter', () => {
+  // Yaklaşık 4 milyon karakter, her biri ayrı bir ters tırnak ikamesi: süre sınırı olmadan hızlı bir makinede de
+  // yaklaşık 3 sn tutar (ölçüldü), yavaş bir makinede hook'un 5 sn zaman aşımını geçer. Hızlı makinede eski kodda da
+  // geçer; eski kodda başarısız olduğu gösterilen test yukarıdaki sahte saatli testtir.
+  let c = '';
+  for (let k = 0; c.length < 3990000; k++) c += '`' + k.toString(36).replace(/a/g, 'z') + '`;';
+  c += 'codex exec -m gpt-0-unapproved -';
+  const t0 = Date.now();
+  const r = runHook(bash(c), {}, 5000);
+  const ms = Date.now() - t0;
+  assert.strictEqual(r.status, 0, `hook bitmedi (${ms} ms, ${r.error?.code || r.signal || r.status})`);
+  assert.strictEqual(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, 'deny');
 });
 
 test('saat, adım sayısı az ama her adımı pahalı olan taramada da okunur: çok uzun tek sözcük', () => {
