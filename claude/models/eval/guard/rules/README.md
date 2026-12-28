@@ -53,7 +53,7 @@ Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): üç k
 - Yol listeleri kesilmemiştir (`paths_truncated` yok; işareti 256 karakteri aşan ya da karakteri değiştirilen yol, yol ayırıcı taşıyan ya da boş anahtar, içine inilmeyen çok uzun yol ve 1000 yol ya da 96 KiB sınırı koyar).
 - Gözlenen gövde değerleri aslına sadıktır (`observed_truncated` yok; işareti 160 karakteri aşan ya da karakteri değiştirilen değer ve alan başına 64 değer ya da toplam 32 KiB sınırı koyar; karakteri değiştirilenler: çift tırnak, ters bölü ve yazdırılabilir ASCII dışındaki her karakter).
 - Gözlenen başlık değerleri aslına sadıktır, yan isteklerde de (`header_values_truncated` yok; işareti 1024 karakteri aşan ya da karakteri değiştirilen değer, başlık başına 8 değer ya da toplam 8 KiB sınırı ve OpenShell'in sınırına dayanan istek başı koyar).
-- Hiçbir satır kısaltılmamıştır (`line_truncated` yok: satır sınırını aşan satırın ayrıntı alanları, yol listesi ve gözlenen değerler dahil, atılır ve öteki işaretler de onlarla gider).
+- Hiçbir satır kısaltılmamıştır (`line_truncated` yok: satır sınırını aşan istek satırından ayrıntı alanları atılır: yol listesi, gözlenen alan ve başlık değerleri, başlık adları. Öteki kesilme işaretleri konmuşsa satırda kalır; konmamışsa atılan listenin kesilmemiş olduğu anlamına gelir, ama liste yine yoktur. Yanıt satırında önce yalnızca başlık adları atılır; yine sığmazsa öteki ayrıntılar ve son olarak yanıttan okunan alanlar da atılır).
 - Kayıt klasöründe o sandbox için işaret dosyası (`.dropped`) yoktur ve karar verilmeden biten istek (`request_end` satırı) yoktur.
 - Her yan istekte gövde taşıyıp taşımadığı görünür.
 
