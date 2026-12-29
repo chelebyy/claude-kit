@@ -60,7 +60,7 @@ Bu kayıt aşağıdaki listeyi ("Bu taslakla yapılan bir gözlem koşusundan so
 
 ### Bu taslakla yapılan bir gözlem koşusundan sonra
 
-Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): kayıttan okunan üç koşul sayar, onların dışındaki her durumun eksiksizliği bozduğunu söyler ve sürüm 0.10 taslağı (kullanıcının onayını bekler) taslak kural dosyasından okunan dördüncü bir koşul ekler. Aşağıdaki liste o maddenin bu servisin kaydındaki ve bu dosyadaki karşılığıdır, onun yerine geçmez ve tam olduğu iddia edilmez; ikisi ayrışırsa sözleşme geçerlidir. Kayıt şunları göstermelidir:
+Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): kayıttan okunan üç koşul sayar, onların dışındaki her durumun eksiksizliği bozduğunu söyler ve sürüm 0.10 (kullanıcı 2026-12-29'da onayladı) taslak kural dosyasından okunan dördüncü bir koşul ekler. Aşağıdaki liste o maddenin bu servisin kaydındaki ve bu dosyadaki karşılığıdır, onun yerine geçmez ve tam olduğu iddia edilmez; ikisi ayrışırsa sözleşme geçerlidir. Kayıt şunları göstermelidir:
 
 - Her isteğin yolu taslakta tanımlıdır (`route_not_allowed` yok).
 - Her model isteğinin bir istek satırı ve o satırda yol listesi (`paths`) vardır. Gövdesi okunamayan (sunulmayan, sıkıştırılmış, sınırı aşan), UTF-8 ya da JSON olmayan gövdeli istekte liste hiç yazılmaz ve kesilme işareti de olmaz; yalnızca işaretin yokluğuna bakmak yetmez.
