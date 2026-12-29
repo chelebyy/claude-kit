@@ -60,7 +60,7 @@ Bu kayıt aşağıdaki listeyi ("Bu taslakla yapılan bir gözlem koşusundan so
 
 ### Bu taslakla yapılan bir gözlem koşusundan sonra
 
-Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): üç koşul sayar ve onların dışındaki her durumun eksiksizliği bozduğunu söyler. Aşağıdaki liste o maddenin bu servisin kaydındaki karşılığıdır, onun yerine geçmez ve tam olduğu iddia edilmez; ikisi ayrışırsa sözleşme geçerlidir. Kayıt şunları göstermelidir:
+Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): kayıttan okunan üç koşul sayar, onların dışındaki her durumun eksiksizliği bozduğunu söyler ve, sürüm 0.10'dan beri, taslak kural dosyasından okunan dördüncü bir koşul ekler. Aşağıdaki liste o maddenin bu servisin kaydındaki ve bu dosyadaki karşılığıdır, onun yerine geçmez ve tam olduğu iddia edilmez; ikisi ayrışırsa sözleşme geçerlidir. Kayıt şunları göstermelidir:
 
 - Her isteğin yolu taslakta tanımlıdır (`route_not_allowed` yok).
 - Her model isteğinin bir istek satırı ve o satırda yol listesi (`paths`) vardır. Gövdesi okunamayan (sunulmayan, sıkıştırılmış, sınırı aşan), UTF-8 ya da JSON olmayan gövdeli istekte liste hiç yazılmaz ve kesilme işareti de olmaz; yalnızca işaretin yokluğuna bakmak yetmez.
@@ -70,6 +70,10 @@ Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): üç k
 - Hiçbir satır kısaltılmamıştır (`line_truncated` yok: satır sınırını aşan istek satırından ayrıntı alanları atılır: yol listesi, gözlenen alan ve başlık değerleri, başlık adları. Öteki kesilme işaretleri konmuşsa satırda kalır; konmamışsa atılan listenin kesilmemiş olduğu anlamına gelir, ama liste yine yoktur. Yanıt satırında önce yalnızca başlık adları atılır; yine sığmazsa öteki ayrıntılar ve son olarak yanıttan okunan alanlar da atılır).
 - Kayıt klasöründe o sandbox için işaret dosyası (`.dropped`) yoktur ve karar verilmeden biten istek (`request_end` satırı) yoktur.
 - Her yan istekte gövde taşıyıp taşımadığı görünür.
+
+Taslak dosyasının kendisi şunu göstermelidir (sözleşmenin (d) koşulu; kayıttan okunamaz, çünkü servis `opaque` diye yazılı bir alt ağacın yalnızca adını kaydeder, içine inmez ve kesilme işareti koymaz):
+
+- Model yolunda `opaque` yoktur; varsa her biri, bu gözlemden yazılacak kalıcı kuralda da içine bakılmayan bölüm olarak kalacak ve gerekçesiyle sayılacak serbest metindir. Araç tanımlarının ya da araç girdilerinin bulunduğu bölüm `opaque` olamaz. Bu dosyanın ve `claude-gozlem.json`'ın bugünkü halinde `opaque` yoktur; bunu bugün hiçbir kod zorlamaz.
 
 Bunlardan biri sağlanmıyorsa nedeni giderilir (taslak ya da servis düzeltilir) ve gözlem yinelenir.
 
