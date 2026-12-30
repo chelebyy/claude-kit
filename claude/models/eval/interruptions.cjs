@@ -14,7 +14,7 @@
 // hesap bu yüzden burada yapılmaz: yalnızca adlandırılır. Bu modül hiçbir karşılaştırma için sonuç ya da öneri üretmez.
 const fs = require('fs');
 const path = require('path');
-const { answerStem, ATTEMPT_FILE_EXTS, REPEATS_MAX, stemProblem } = require('./stems.cjs');
+const { SLUG_RE, answerStem, ATTEMPT_FILE_EXTS, REPEATS_MAX, stemProblem } = require('./stems.cjs');
 
 const isObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const keyOf = t => `${t.id}#${t.run}`;
@@ -224,15 +224,26 @@ function main(argv) {
   const n = repeats !== undefined ? repeats : recorded !== undefined ? recorded : 1;
   if (!(Number.isInteger(n) && n >= 1 && n <= REPEATS_MAX)) throw new Error(`tekrar sayısı 1-${REPEATS_MAX} arası bir tam sayı olmalı`);
   // Setin kilitli görev kimlikleri çalıştırıcının okuduğu yoldan okunur (yalnızca task.json'lar; run.cjs splitTaskIds).
-  const { splitTaskIds } = require('./run.cjs');
+  // Yazarı güvenilmeyen set çalıştırıcıdaki kuralla belirlenir: --untrusted ya da görev yazarının özel kökünün altındaki
+  // her set (run.cjs untrustedTaskSet); bayrağın unutulması güvenilmeyen bir seti güvenilen yoldan okutmaz.
+  const { splitTaskIds, untrustedTaskSet } = require('./run.cjs');
+  const root = path.resolve(tasksRoot);
+  untrusted = untrusted || untrustedTaskSet(root);
   let ids;
-  try { ids = splitTaskIds('frozen', path.resolve(tasksRoot), 'results', { untrusted }); } catch (e) { throw new Error(untrusted ? 'görev seti okunamadı' : `görev seti okunamadı: ${e.message}`); }
+  try { ids = splitTaskIds('frozen', root, 'results', { untrusted }); } catch (e) { throw new Error(untrusted ? 'görev seti okunamadı' : `görev seti okunamadı: ${e.message}`); }
   let names;
   try { names = fs.readdirSync(dir); } catch (e) { throw new Error('sonuç klasörü okunamadı (' + (e.code || 'hata') + ')'); }
   let list;
   try { list = interruptionList({ summary, names, ids, repeats: n }); } catch (e) { throw new Error(untrusted ? 'deneme dosya kökleri tek anlamlı değil' : e.message); }
-  console.log(JSON.stringify({ model: summary.model, effort: summary.effort, repeats: n, plannedTrials: ids.length * n, ...list,
-    calculations: calculations(), unreadRecords: unreadRecords(list, null) }, null, 2));
+  // Çıktıya giren metin: kısa kimlik biçimindeki görev kimlikleri ve onlardan türeyen dosya adları. Bu biçimde olmayan
+  // bir kimlik (özette, setin planı dışında) gösterilmez (deneme listede kalır); planlanan hiçbir denemeye uymayan dosya
+  // adları güvenilen sette ve yalnızca kısa, yazdırılabilir ASCII ise gösterilir, sayıları her zaman yazılır.
+  const shownTrial = t => (SLUG_RE.test(t.id) ? t : { ...t, id: null, idHidden: true });
+  const unread = unreadRecords(list, null).map(shownTrial);
+  const names2 = untrusted ? [] : list.unmatchedFiles.filter(x => /^[\x21-\x7e]{1,150}$/.test(x));
+  console.log(JSON.stringify({ model: summary.model, effort: summary.effort, repeats: n, plannedTrials: ids.length * n, untrusted, ...list,
+    trials: list.trials.map(shownTrial), unmatchedFiles: names2, unmatchedFileCount: list.unmatchedFiles.length,
+    calculations: calculations(), unreadRecords: unread }, null, 2));
 }
 
 if (require.main === module) {

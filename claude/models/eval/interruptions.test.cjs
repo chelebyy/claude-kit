@@ -184,6 +184,8 @@ function fixture() {
   return { root, set, out, write };
 }
 const cli = (...args) => spawnSync(process.execPath, [path.join(__dirname, 'interruptions.cjs'), ...args], { encoding: 'utf8' });
+// home: os.homedir() için sahte ev klasörü (görev yazarının özel kökü onun altındadır).
+const cliHome = (home, ...args) => spawnSync(process.execPath, [path.join(__dirname, 'interruptions.cjs'), ...args], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
 
 test('komut satırı: özetten ve dosyalardan listeyi JSON olarak yazar; yerel yol taşımaz', () => {
   const f = fixture();
@@ -198,7 +200,7 @@ test('komut satırı: özetten ve dosyalardan listeyi JSON olarak yazar; yerel y
   assert.deepStrictEqual([j.model, j.effort, j.repeats, j.plannedTrials], ['gpt-fake', 'low', 2, 4]);
   assert.deepStrictEqual(j.trials.map(t => [t.id, t.run, t.sources]), [['alpha', 1, ['summary', 'files']], ['beta.v2', 2, ['files']]]);
   // Kilitli bölümde olmayan görevin dosyası planlanan bir denemeyi göstermez.
-  assert.deepStrictEqual([j.unmatchedFiles, j.summaryCopies, j.interruptedAttempts], [['egzersiz.interrupted1.md'], 1, { markers: 1, fileGroups: 2 }]);
+  assert.deepStrictEqual([j.unmatchedFiles, j.unmatchedFileCount, j.summaryCopies, j.interruptedAttempts, j.untrusted], [['egzersiz.interrupted1.md'], 1, 1, { markers: 1, fileGroups: 2 }, false]);
   assert.strictEqual(j.calculations.length, 8);
   // Atıf bu komutta yapılmaz: listedeki her denemenin kaydı okunmamış görünür.
   assert.deepStrictEqual(j.unreadRecords.map(x => [x.id, x.reason]), [['alpha', 'no_attribution'], ['beta.v2', 'no_attribution']]);
@@ -236,4 +238,43 @@ test('komut satırı: eksik seçenek, kilitli olmayan özet, uyuşmayan tekrar s
   const quiet = cli(f.out, '--tasks', f.set, '--untrusted');
   assert.strictEqual(quiet.status, 1);
   assert.ok(/deneme dosya kökleri tek anlamlı değil/.test(quiet.stderr) && !quiet.stderr.includes('alpha'), quiet.stderr);
+});
+
+test('komut satırı: güven çalıştırıcıdaki kuralla belirlenir; özel kökün altındaki set bayrak verilmeden de güvenilmeyen settir', () => {
+  const home = tmp();
+  const set = path.join(home, 'model-eval-private', 'tur', 'tasks'), out = path.join(home, 'out');
+  fs.mkdirSync(set, { recursive: true }); fs.mkdirSync(out);
+  const task = (id, text) => { fs.mkdirSync(path.join(set, id)); fs.writeFileSync(path.join(set, id, 'task.json'), text === undefined ? JSON.stringify({ id, split: 'frozen', prompt: 'x' }) : text); };
+  task('alpha');
+  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ model: 'm', effort: 'low', split: 'frozen', repeats: 2, tasks: [
+    { id: 'alpha', pass: null, attemptOpen: open() },
+    // Kısa kimlik biçiminde olmayan bir kimlik çıktıya metin olarak girmez; deneme listede kalır.
+    { id: 'Gizli\u202eMetin', pass: null, attemptOpen: open() },
+  ] }));
+  for (const n of ['alpha.interrupted1.md', 'yabanci.interrupted1.md']) fs.writeFileSync(path.join(out, n), 'x');
+  const ok = cliHome(home, out, '--tasks', set);
+  assert.strictEqual(ok.status, 0, ok.stderr);
+  const j = JSON.parse(ok.stdout);
+  assert.strictEqual(j.untrusted, true);
+  assert.deepStrictEqual(j.trials.map(t => [t.id, t.idHidden === true, t.sources]), [[null, true, ['summary']], ['alpha', false, ['summary', 'files']]]);
+  // Güvenilmeyen sette eşleşmeyen dosya adları gösterilmez, sayılır.
+  assert.deepStrictEqual([j.unmatchedFiles, j.unmatchedFileCount], [[], 1]);
+  assert.ok(!ok.stdout.includes('Gizli') && !ok.stdout.includes('yabanci'));
+  assert.deepStrictEqual(j.unreadRecords.map(x => x.id), [null, 'alpha']);
+  // Aynı ev klasörünün dışındaki set güvenilen settir: bayrak yoksa adlar gösterilir.
+  const other = fixture();
+  fs.writeFileSync(path.join(other.out, 'summary.json'), JSON.stringify({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, tasks: [] }));
+  fs.writeFileSync(path.join(other.out, 'yabanci.interrupted1.md'), 'x');
+  const trusted = JSON.parse(cliHome(home, other.out, '--tasks', other.set).stdout);
+  assert.deepStrictEqual([trusted.untrusted, trusted.unmatchedFiles, trusted.unmatchedFileCount], [false, ['yabanci.interrupted1.md'], 1]);
+  // Çakışan set ve bozuk task.json: ileti, bayrak verilmeden de, yazarın metnini taşımaz.
+  task('alpha.run2');
+  const clash = cliHome(home, out, '--tasks', set);
+  assert.strictEqual(clash.status, 1);
+  assert.ok(/deneme dosya kökleri tek anlamlı değil/.test(clash.stderr) && !clash.stderr.includes('alpha'), clash.stderr);
+  fs.rmSync(path.join(set, 'alpha.run2'), { recursive: true });
+  task('bozuk', '{ "id": "SIZINTI');
+  const broken = cliHome(home, out, '--tasks', set);
+  assert.strictEqual(broken.status, 1);
+  assert.strictEqual(broken.stderr.trim(), 'interruptions: görev seti okunamadı');
 });
