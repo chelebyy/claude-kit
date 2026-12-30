@@ -66,6 +66,10 @@ test('kök denetimi: her kimlik kısa kimlik biçiminde olmalı (büyük harf, b
   const p = stemProblem(['bad\u001b[31m\n' + 'x'.repeat(500)], 1);
   assert.ok(!/[\u0000-\u001f]/.test(p), 'denetim karakteri yok');
   assert.ok(p.length < 300, 'kısaltılmış');
+  // Yazdırılabilir ASCII dışındaki her karakter kaçışlıdır: yön değiştiren karakter, satır ayırıcı, DEL, harf, emoji.
+  const u = stemProblem(['a\u202eb\u2028c\u007fd\u00f6e\ud83d\ude00'], 1);
+  assert.ok(/^[\x20-\x7e]+$/.test(u.slice(u.indexOf('"'))), u);
+  assert.ok(u.endsWith('"a\\u202eb\\u2028c\\u007fd\\u00f6e\\ud83d\\ude00"'), u);
 });
 
 test('kök denetimi: geçersiz girdi hata verir (sessizce geçmez)', () => {

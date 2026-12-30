@@ -4527,14 +4527,50 @@ test('kilitli bölüm, yazarı güvenilmeyen set: tek görevlik koşu öteki tas
     assert.throws(ids, contentFree);
     fs.writeFileSync(tj, JSON.stringify({ ...JSON.parse(good), id: 'SECRET' }));
     assert.throws(ids, contentFree);
-    // Görev başına dosya sınırını aşan task.json okunmaz.
-    fs.writeFileSync(tj, good);
-    fs.truncateSync(tj, runModule.UNTRUSTED_LIMITS.fileBytes + 1);
+    // Görev başına dosya sınırını aşan task.json okunmaz. Dosya geçerli JSON'dur (sonu boşlukla doldurulur): reddeden
+    // JSON hatası değil, boyut sınırıdır; tam sınırdaki aynı dosya okunur.
+    fs.writeFileSync(tj, good.padEnd(runModule.UNTRUSTED_LIMITS.fileBytes, ' '));
+    assert.deepStrictEqual(ids().sort(), ['bar', 'foo']);
+    fs.writeFileSync(tj, good.padEnd(runModule.UNTRUSTED_LIMITS.fileBytes + 1, ' '));
     assert.throws(ids, contentFree);
+    // JSON nesnesi olmayan tanım (null) kilitli sayılmaz, hata da vermez.
+    fs.writeFileSync(tj, 'null');
+    assert.deepStrictEqual(ids(), ['foo']);
     // Güvenilen sette aynı dosyalar olağan biçimde okunur (bağlantı izlenir): sınır yalnızca güvenilmeyen settedir.
     fs.rmSync(tj);
     fs.symlinkSync(outside, tj);
     assert.deepStrictEqual(runModule.splitTaskIds('frozen', s.tasks, null).sort(), ['bar', 'foo']);
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('kilitli bölüm, yazarı güvenilmeyen set: kökteki girdi sayısı ve okunan task.json toplamı sınırlıdır', () => {
+  const s = reviewSet(['foo']);
+  try {
+    const { entries, taskJsonBytes } = runModule.UNTRUSTED_SET_LIMITS;
+    const ids = () => runModule.splitTaskIds('frozen', s.tasks, null, { untrusted: true });
+    const good = fs.readFileSync(path.join(s.tasks, 'foo', 'task.json'), 'utf8');
+    const add = (id, text) => { fs.mkdirSync(path.join(s.tasks, id)); if (text !== undefined) fs.writeFileSync(path.join(s.tasks, id, 'task.json'), text); };
+    const limitError = re => e => { assert.ok(!/foo|pad|big/.test(e.message), e.message); return re.test(e.message); };
+    // Girdi sayısı: sınırda geçer, bir fazlası (task.json'ı olmayan bir klasör bile) durdurur. loadTasks aynı sınırı uygular.
+    for (let i = 1; i < entries; i++) add('pad' + i);
+    assert.deepStrictEqual(ids(), ['foo']);
+    assert.strictEqual(runModule.loadTasks('foo', 'frozen', s.tasks, null, { untrusted: true }).length, 1);
+    add('pad' + entries);
+    assert.throws(ids, limitError(/kökünde çok fazla girdi/));
+    assert.throws(() => runModule.loadTasks('foo', 'frozen', s.tasks, null, { untrusted: true }), limitError(/kökünde çok fazla girdi/));
+    // Güvenilen sette sınır yoktur.
+    assert.deepStrictEqual(runModule.splitTaskIds('frozen', s.tasks, null), ['foo']);
+    for (let i = 1; i <= entries; i++) fs.rmSync(path.join(s.tasks, 'pad' + i), { recursive: true });
+    // Toplam boyut: her biri görev başına sınırın içinde, başka bölümde ve geçerli JSON olan dosyalar toplam sınırı aşınca
+    // tarama durur; toplamı tam sınırda olan set geçer (foo'nun dosyası dahil: son dosya o kadar kısa yazılır).
+    const per = runModule.UNTRUSTED_LIMITS.fileBytes;
+    const dev = JSON.stringify({ ...JSON.parse(good), split: 'dev' });
+    const n = Math.floor(taskJsonBytes / per);
+    for (let i = 1; i <= n; i++) add('big' + i, JSON.stringify({ ...JSON.parse(good), id: 'big' + i, split: 'dev' }).padEnd(i === n ? per - good.length : per, ' '));
+    assert.strictEqual(n * per, taskJsonBytes, 'test düzeni: toplam tam sınırda');
+    assert.deepStrictEqual(ids(), ['foo']);
+    add('big' + (n + 1), dev.padEnd(per, ' '));
+    assert.throws(ids, limitError(/task\.json dosyaları toplamda çok büyük/));
   } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
 });
 
