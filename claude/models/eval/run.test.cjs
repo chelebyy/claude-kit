@@ -4026,3 +4026,283 @@ test('denetim servisi: uçtan uca çalıştırma (main): seçenekler özete ve a
     g.cleanup();
   }
 });
+
+// --- Girişimlerin kalıcı kaydı (2026-12-30) ---
+// Çalıştırıcı bir girişim sürerken ya da iki girişimin arasında durursa biten girişimin sonucu ve harcadığı süre aşımı
+// hakkı kaybolmamalı, başlamış girişim kayıtta görünmeli; yarım yazılmış bir özet boş sayılmamalı.
+
+const T0 = '2026-12-30T10:00:00.000Z';
+// now(): her çağrıda bir saniye ilerleyen saat.
+const tick = () => { let i = 0; return () => new Date(Date.parse(T0) + 1000 * i++).toISOString(); };
+
+test('runTrial: kesintisiz deneme özeti girişimin başında ve sonunda yazar; satır eski alanları ve zamanları taşır', () => {
+  const writes = [];
+  const base = [{ id: 'other', run: 1, pass: true }];
+  const { results, result } = runModule.runTrial({ results: base, task: { id: 't', run: 2 }, now: tick(),
+    runOnce: () => ({ id: 't', run: 2, pass: true, durationMs: 5 }), persist: rows => writes.push(JSON.parse(JSON.stringify(rows))) });
+  assert.strictEqual(writes.length, 2);
+  // Başta: aday başlamadan önce, sonucu olmayan açık girişim.
+  assert.deepStrictEqual(writes[0][1], { id: 't', run: 2, pass: null, trialStartedAt: T0, attemptOpen: { attempt: 1, startedAt: T0 } });
+  assert.deepStrictEqual(result, { id: 't', run: 2, pass: true, durationMs: 5, trialStartedAt: T0, startedAt: T0, endedAt: '2026-12-30T10:00:01.000Z' });
+  assert.deepStrictEqual(writes[1], results);
+  assert.deepStrictEqual(results, [base[0], result]);
+  assert.ok(!('attemptOpen' in result) && !('previousAttempts' in result));
+});
+
+test('runTrial: süre aşımına düşen ilk girişimin sonucu ikinci girişim başlamadan yazılır; dosyaları kenara alınır', () => {
+  const writes = [], order = [];
+  let calls = 0, redactions = 0;
+  const { result } = runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(),
+    runOnce: () => { order.push('run'); return ++calls === 1 ? { id: 't', run: 1, pass: false, timedOut: true, patchFile: 't.patch', note: 'RAW' } : { id: 't', run: 1, pass: true, note: 'RAW' }; },
+    persist: rows => { order.push('write'); writes.push(JSON.parse(JSON.stringify(rows))); },
+    setAside: tag => { order.push(`aside:${tag}`); return { 't.patch': 't.timeout1.patch', 't.md': 't.timeout1.md' }; },
+    redact: x => { redactions++; return { ...x, note: `${x.note}-redacted` }; } });
+  assert.deepStrictEqual(order, ['write', 'run', 'aside:timeout', 'write', 'write', 'run', 'write']);
+  // 2. yazım: ilk girişimin sonucu (ölçülmedi, süre aşımı), karartılmış ve yama dosyası yeni adıyla.
+  const first = writes[1][0];
+  assert.strictEqual(first.pass, null);
+  assert.strictEqual(first.timedOut, true);
+  assert.strictEqual(first.timeoutUnmeasured, true);
+  assert.strictEqual(first.patchFile, 't.timeout1.patch');
+  assert.strictEqual(first.note, 'RAW-redacted');
+  assert.ok(!('attemptOpen' in first));
+  assert.strictEqual(runModule.priorTimeouts(first), 1, 'devam ettirilen çalıştırma harcanan hakkı bu satırdan okur');
+  // 3. yazım: aynı satır, ikinci girişim açık.
+  assert.deepStrictEqual(writes[2][0], { ...first, attemptOpen: { attempt: 2, startedAt: '2026-12-30T10:00:02.000Z' } });
+  // Son satır: eski biçim (timeoutRetries altında ilk girişim), karartma her satıra bir kez.
+  assert.strictEqual(result.pass, true);
+  assert.deepStrictEqual(result.timeoutRetries, [first]);
+  assert.strictEqual(result.note, 'RAW-redacted');
+  assert.strictEqual(redactions, 2);
+  assert.ok(!('previousAttempts' in result), 'ilk girişim hem previousAttempts hem timeoutRetries altında yer almaz');
+  assert.strictEqual(result.trialStartedAt, T0);
+  assert.strictEqual(result.startedAt, '2026-12-30T10:00:02.000Z');
+  assert.strictEqual(result.endedAt, '2026-12-30T10:00:03.000Z');
+  assert.strictEqual(runModule.priorTimeouts(result), 1);
+});
+
+test('runTrial: çalıştırıcı ikinci girişim sürerken durursa kayıt ilk girişimin sonucunu taşır; devam ettirmede hak sıfırlanmaz', () => {
+  let saved = null, calls = 0;
+  const crash = new Error('süreç öldü');
+  assert.throws(() => runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), persist: rows => { saved = JSON.parse(JSON.stringify(rows)); },
+    runOnce: () => { if (++calls === 2) throw crash; return { id: 't', run: 1, pass: false, timedOut: true }; } }), e => e === crash);
+  assert.strictEqual(saved[0].timedOut, true);
+  assert.strictEqual(saved[0].pass, null);
+  assert.deepStrictEqual(saved[0].attemptOpen, { attempt: 2, startedAt: '2026-12-30T10:00:02.000Z' });
+  // Devam: yeni bir süre aşımı artık model başarısızlığıdır ve deneme yeniden yinelenmez.
+  let again = 0;
+  const aside = [];
+  const { results, result } = runModule.runTrial({ results: saved, task: { id: 't', run: 1 }, now: tick(), persist: () => {}, setAside: tag => { aside.push(tag); return {}; },
+    runOnce: () => { again++; return { id: 't', run: 1, pass: false, timedOut: true }; } });
+  assert.strictEqual(again, 1);
+  assert.strictEqual(result.pass, false);
+  assert.strictEqual(result.timedOutTwice, true);
+  assert.ok(!result.timeoutRetries);
+  assert.deepStrictEqual(aside, ['interrupted'], 'yarıda kalan girişimin dosyaları kenara alınır');
+  // Dönen result bu çalıştırmanın satırıdır; önceki satır özete giren satırda (results) previousAttempts altındadır.
+  assert.deepStrictEqual(results, [{ ...result, previousAttempts: saved }]);
+  assert.deepStrictEqual(results[0].previousAttempts[0].attemptOpen, { attempt: 2, startedAt: '2026-12-30T10:00:02.000Z' });
+  assert.strictEqual(runModule.priorTimeouts(results[0]), 2, 'iki süre aşımı da kayıtta: ilk girişim ve devam ettirilen');
+  assert.strictEqual(result.trialStartedAt, T0, 'denemenin başı süreçler arasında kayıttan taşınır');
+});
+
+test('runTrial: yarıda kesilen ilk girişim kayıtta işaretiyle kalır; deneme yeniden koşulur ve hak ya da başarısızlık yazılmaz', () => {
+  let saved = null;
+  assert.throws(() => runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), persist: rows => { saved = JSON.parse(JSON.stringify(rows)); },
+    runOnce: () => { throw new Error('süreç öldü'); } }));
+  assert.deepStrictEqual(saved, [{ id: 't', run: 1, pass: null, trialStartedAt: T0, attemptOpen: { attempt: 1, startedAt: T0 } }]);
+  assert.strictEqual(runModule.priorTimeouts(saved[0]), 0);
+  assert.strictEqual(runModule.priorNoFinalMessage(saved[0]), 0);
+  let calls = 0;
+  const later = () => '2026-12-30T12:00:00.000Z';
+  const { results, result } = runModule.runTrial({ results: saved, task: { id: 't', run: 1 }, now: later, persist: () => {},
+    runOnce: () => (++calls === 1 ? { id: 't', run: 1, pass: false, timedOut: true } : { id: 't', run: 1, pass: true }) });
+  assert.strictEqual(calls, 2, 'süre aşımı hakkı harcanmış sayılmaz');
+  assert.strictEqual(result.pass, true);
+  assert.deepStrictEqual(results[0].previousAttempts, [saved[0]]);
+  assert.strictEqual(result.trialStartedAt, T0);
+  assert.strictEqual(result.startedAt, '2026-12-30T12:00:00.000Z');
+});
+
+test('runTrial: zaman alanı olmayan eski bir satırdan devam eden denemenin başı yazılmaz (dar bir aralık uydurulmaz)', () => {
+  const old = [{ id: 't', run: 1, pass: null, environmentError: 'x' }];
+  const { result } = runModule.runTrial({ results: old, task: { id: 't', run: 1 }, now: tick(), persist: () => {}, runOnce: () => ({ id: 't', run: 1, pass: true }) });
+  assert.ok(!('trialStartedAt' in result));
+  assert.strictEqual(result.startedAt, T0);
+  assert.strictEqual(result.endedAt, '2026-12-30T10:00:01.000Z');
+});
+
+test('girişim dosyaları çakışmayan bir adla kenara alınır; bir girişimin dosyaları aynı sayıyı taşır', () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    assert.deepStrictEqual(runModule.setAsideAttemptFiles(outDir, 't', 'timeout'), {});
+    fs.writeFileSync(path.join(outDir, 't.md'), 'a1');
+    fs.writeFileSync(path.join(outDir, 't.stderr.txt'), 'e1');
+    assert.deepStrictEqual(runModule.setAsideAttemptFiles(outDir, 't', 'timeout'), { 't.md': 't.timeout1.md', 't.stderr.txt': 't.timeout1.stderr.txt' });
+    // İkinci kez: var olan .timeout1 dosyalarının üzerine yazılmaz; yalnızca .patch ve .md olsa da sayı ortaktır.
+    fs.writeFileSync(path.join(outDir, 't.md'), 'a2');
+    fs.writeFileSync(path.join(outDir, 't.patch'), 'p2');
+    assert.deepStrictEqual(runModule.setAsideAttemptFiles(outDir, 't', 'timeout'), { 't.md': 't.timeout2.md', 't.patch': 't.timeout2.patch' });
+    fs.writeFileSync(path.join(outDir, 't.md'), 'a3');
+    assert.deepStrictEqual(runModule.setAsideAttemptFiles(outDir, 't', 'interrupted'), { 't.md': 't.interrupted1.md' });
+    assert.deepStrictEqual(fs.readdirSync(outDir).sort(), ['t.interrupted1.md', 't.timeout1.md', 't.timeout1.stderr.txt', 't.timeout2.md', 't.timeout2.patch']);
+    assert.strictEqual(fs.readFileSync(path.join(outDir, 't.timeout1.md'), 'utf8'), 'a1');
+    assert.strictEqual(fs.readFileSync(path.join(outDir, 't.timeout2.md'), 'utf8'), 'a2');
+  } finally { fs.rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('özet yerinde yazılmaz: geçici dosyadan yerine konur; okunamayan ya da yarım yazılmış özet boş sayılmaz', () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  const a = { model: 'fake', effort: 'low', tier: 'fast', repeats: 1 };
+  try {
+    assert.strictEqual(runModule.readSummaryFile(outDir), null);
+    assert.deepStrictEqual(runModule.previousResults(outDir, a, null, ENV), []);
+    const full = JSON.stringify({ model: 'fake', effort: 'low', tier: 'fast', repeats: 1, environment: ENV, tasks: [{ id: 't', pass: true }] });
+    runModule.writeSummaryFile(outDir, full);
+    assert.deepStrictEqual(fs.readdirSync(outDir), ['summary.json']);
+    assert.deepStrictEqual(runModule.previousResults(outDir, a, null, ENV), [{ id: 't', pass: true }]);
+    // Yazım ortasında ölen süreç (yerine koymadan önce): eski özet olduğu gibi durur.
+    testHooks.beforeSummaryRename = () => { throw new Error('öldü'); };
+    assert.throws(() => runModule.writeSummaryFile(outDir, '{"tasks":[]}'), /öldü/);
+    delete testHooks.beforeSummaryRename;
+    assert.strictEqual(fs.readFileSync(path.join(outDir, 'summary.json'), 'utf8'), full);
+    // Kalan geçici dosya silinmez, kenara alınır; ikincisi öncekinin üzerine yazmaz.
+    assert.strictEqual(runModule.keepStaleTemp(outDir), 'summary.json.tmp.interrupted1');
+    assert.strictEqual(runModule.keepStaleTemp(outDir), null);
+    fs.writeFileSync(path.join(outDir, 'summary.json.tmp'), 'x');
+    assert.strictEqual(runModule.keepStaleTemp(outDir), 'summary.json.tmp.interrupted2');
+    assert.strictEqual(fs.readFileSync(path.join(outDir, 'summary.json.tmp.interrupted1'), 'utf8'), '{"tasks":[]}');
+    // Yarım yazılmış (kesik) özet: ölçülmüş deneme "yok" sayılıp yeniden koşulmaz, çalıştırma durur.
+    fs.writeFileSync(path.join(outDir, 'summary.json'), full.slice(0, full.length - 9));
+    assert.throws(() => runModule.previousResults(outDir, a, null, ENV), /summary\.json geçerli JSON değil/);
+    assert.throws(() => runModule.previousTaskVersions(outDir), /summary\.json geçerli JSON değil/);
+    fs.writeFileSync(path.join(outDir, 'summary.json'), '[]');
+    assert.throws(() => runModule.previousResults(outDir, a, null, ENV), /beklenen biçimde değil/);
+    fs.rmSync(path.join(outDir, 'summary.json'));
+    fs.mkdirSync(path.join(outDir, 'summary.json'));
+    assert.throws(() => runModule.previousResults(outDir, a, null, ENV), /summary\.json okunamadı/);
+  } finally {
+    delete testHooks.beforeSummaryRename;
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+// Ayrı süreçte çalışan çalıştırıcı (run-child.test-helper.cjs): süreç gerçekten öldürülür.
+const RUN_CHILD = path.join(__dirname, 'run-child.test-helper.cjs');
+function childSet(timeoutSec) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-kill-')));
+  const tasks = path.join(root, 'tasks'), results = path.join(root, 'results'), registry = path.join(root, 'registry.json'), log = path.join(root, 'claude.log');
+  fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(tasks, 'fix-pagination'), { recursive: true });
+  const tj = path.join(tasks, 'fix-pagination', 'task.json');
+  fs.writeFileSync(tj, JSON.stringify({ ...JSON.parse(fs.readFileSync(tj, 'utf8')), timeoutSec }));
+  fs.writeFileSync(registry, JSON.stringify({ codex: {} }));
+  fs.mkdirSync(results);
+  const date = new Date().toISOString().slice(0, 10);
+  const out = path.join(results, `${date}-claude-haiku-5-5-low`);
+  const argv = [RUN_CHILD, '--model', 'claude-haiku-5-5', '--effort', 'low', '--tasks', tasks, '--results', results, '--date', date];
+  const env = extra => ({ ...process.env, RUN_CHILD_REGISTRY: registry, FAKE_CLAUDE_LOG: log, ...extra });
+  const summary = () => JSON.parse(fs.readFileSync(path.join(out, 'summary.json'), 'utf8'));
+  const starts = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []);
+  // Öldürülen çalıştırıcının geride bıraktıkları: bekleyen sahte claude süreci ve çalışma klasörü.
+  const cleanup = () => {
+    for (const s of starts()) {
+      try { process.kill(s.pid, 'SIGKILL'); } catch {}
+      if (path.basename(s.cwd).startsWith('model-eval-')) fs.rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  };
+  return { out, argv, env, summary, starts, cleanup };
+}
+const spawnSyncChild = (s, extra) => require('child_process').spawnSync(process.execPath, s.argv, { env: s.env(extra), encoding: 'utf8', timeout: 120000 });
+
+test('girişim sürerken öldürülen çalıştırıcı: başlamış girişim özette kalır; devam ettirilen deneme onu işaretiyle saklar', async () => {
+  const s = childSet(60);
+  try {
+    const child = require('child_process').spawn(process.execPath, s.argv, { env: s.env({ FAKE_MODE: 'claude-hang' }), stdio: 'ignore' });
+    const exited = new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal })));
+    // Uyumadan beklenir: aday başlatılana kadar (sahte claude kendini kaydeder) özet zaten yazılmış olmalıdır.
+    for (const end = Date.now() + 60000; !s.starts().length;) {
+      assert.ok(Date.now() < end && child.exitCode === null, 'aday başlatılmadı');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    const during = s.summary();
+    assert.strictEqual(during.tasks.length, 1);
+    assert.strictEqual(during.tasks[0].pass, null);
+    assert.strictEqual(during.tasks[0].attemptOpen.attempt, 1);
+    assert.match(during.tasks[0].attemptOpen.startedAt, /^\d{4}-\d\d-\d\dT/);
+    assert.strictEqual(during.notMeasured, 1);
+    child.kill('SIGKILL');
+    await exited;
+    // Öldükten sonra: özet değişmedi, kilit kaldı (kendiliğinden silinmez).
+    assert.deepStrictEqual(s.summary(), during);
+    assert.ok(fs.existsSync(path.join(s.out, '.lock')));
+    for (const st of s.starts()) { try { process.kill(st.pid, 'SIGKILL'); } catch {} }
+    // Kilit durdukça devam edilemez; elle silinince deneme yeniden koşulur.
+    const blocked = spawnSyncChild(s, { FAKE_MODE: 'claude-fix' });
+    assert.strictEqual(blocked.status, 1);
+    assert.match(blocked.stderr, /\.lock/);
+    fs.rmSync(path.join(s.out, '.lock'));
+    const r = spawnSyncChild(s, { FAKE_MODE: 'claude-fix' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    const after = s.summary();
+    assert.strictEqual(after.tasks.length, 1);
+    assert.strictEqual(after.tasks[0].pass, true, JSON.stringify(after.tasks[0]));
+    assert.deepStrictEqual(after.tasks[0].previousAttempts, [during.tasks[0]]);
+    assert.strictEqual(after.tasks[0].trialStartedAt, during.tasks[0].attemptOpen.startedAt);
+    assert.ok(after.tasks[0].startedAt >= after.tasks[0].trialStartedAt && after.tasks[0].endedAt >= after.tasks[0].startedAt);
+    assert.ok(!after.tasks[0].attemptOpen);
+  } finally { s.cleanup(); }
+});
+
+test('iki girişimin arasında, özet yazılırken ölen çalıştırıcı: ilk girişimin sonucu ve hakkı kalır; devam ettirmede süre aşımı yinelenmez', () => {
+  const s = childSet(2);
+  try {
+    // Yazımlar: 1 ilk girişim açık, 2 ilk girişimin sonucu, 3 ikinci girişim açık (burada, yerine konmadan önce ölür).
+    const first = spawnSyncChild(s, { FAKE_MODE: 'claude-hang', RUN_CHILD_DIE_AT_WRITE: '3' });
+    assert.ok(first.signal === 'SIGKILL' || first.status !== 0, `ölmeliydi: ${first.status} ${first.signal} ${first.stderr}`);
+    assert.strictEqual(s.starts().length, 1, 'ikinci girişim başlamadan öldü');
+    const mid = s.summary(); // yarım kalan yazım özeti bozmadı
+    assert.strictEqual(mid.tasks.length, 1);
+    assert.strictEqual(mid.tasks[0].pass, null);
+    assert.strictEqual(mid.tasks[0].timedOut, true);
+    assert.strictEqual(mid.tasks[0].timeoutUnmeasured, true);
+    assert.ok(!mid.tasks[0].attemptOpen);
+    assert.ok(mid.tasks[0].startedAt && mid.tasks[0].endedAt >= mid.tasks[0].startedAt);
+    // İlk girişimin dosyaları kenara alınmış, yarım yazılan geçici dosya duruyor.
+    assert.ok(fs.existsSync(path.join(s.out, 'fix-pagination.timeout1.md')));
+    assert.ok(!fs.existsSync(path.join(s.out, 'fix-pagination.md')));
+    assert.ok(fs.existsSync(path.join(s.out, 'summary.json.tmp')));
+    fs.rmSync(path.join(s.out, '.lock'));
+    // Devam: aday yine süreyi aşar. Hak harcanmıştı: tek girişim, model başarısızlığı.
+    const second = spawnSyncChild(s, { FAKE_MODE: 'claude-hang' });
+    assert.strictEqual(second.status, 0, second.stderr);
+    assert.match(second.stderr, /summary\.json\.tmp\.interrupted1/);
+    assert.strictEqual(s.starts().length, 2, 'devam ettirilen deneme bir kez koşar');
+    const after = s.summary();
+    assert.strictEqual(after.tasks[0].pass, false);
+    assert.strictEqual(after.tasks[0].timedOutTwice, true);
+    assert.ok(!after.tasks[0].timeoutRetries);
+    assert.deepStrictEqual(after.tasks[0].previousAttempts, [mid.tasks[0]]);
+    assert.strictEqual(after.tasks[0].trialStartedAt, mid.tasks[0].trialStartedAt);
+    assert.ok(fs.existsSync(path.join(s.out, 'summary.json.tmp.interrupted1')));
+    assert.ok(fs.existsSync(path.join(s.out, 'fix-pagination.timeout1.md')), 'ilk girişimin dosyasının üzerine yazılmadı');
+  } finally { s.cleanup(); }
+});
+
+test('yarım yazılmış özetle çalıştırma durur: ölçülmüş denemeler yeniden koşulmaz, dosya değişmez', () => {
+  const s = childSet(60);
+  try {
+    const ok = spawnSyncChild(s, { FAKE_MODE: 'claude-fix' });
+    assert.strictEqual(ok.status, 0, ok.stderr);
+    assert.strictEqual(s.summary().tasks[0].pass, true);
+    const f = path.join(s.out, 'summary.json');
+    const cut = fs.readFileSync(f, 'utf8').slice(0, -20);
+    fs.writeFileSync(f, cut);
+    const r = spawnSyncChild(s, { FAKE_MODE: 'claude-fix' });
+    assert.strictEqual(r.status, 1);
+    assert.match(r.stderr, /summary\.json geçerli JSON değil/);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), cut);
+    assert.strictEqual(s.starts().length, 1, 'aday yeniden başlatılmadı');
+    assert.ok(!fs.existsSync(path.join(s.out, '.lock')));
+  } finally { s.cleanup(); }
+});

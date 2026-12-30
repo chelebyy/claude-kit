@@ -340,3 +340,41 @@ test('kontrolü olan kör puanlı görevde kontrol başarısızsa puan 0 (iyi no
   assert.strictEqual(scoreOf({ id: 'q', run: 1, pass: false, checkPassed: false }, { 'q#1': { score: 4, max: 4 } }, new Set(['q'])), 0);
   assert.strictEqual(scoreOf({ id: 'q', run: 1, pass: true, checkPassed: true }, { 'q#1': { score: 3, max: 4 } }, new Set(['q'])), 0.75);
 });
+
+test('onay denetimi: yarıda kesilen girişimler (attemptOpen) sayılır, yalnızca bilgi içindir', () => {
+  const a = frozenSummary('gpt-cand', IDS, () => true);
+  a.tasks[0].previousAttempts = [{ pass: null, attemptOpen: { attempt: 1, startedAt: '2026-12-30T10:00:00.000Z' } }, { pass: null }];
+  a.tasks[1].previousAttempts = [{ pass: null, timedOut: true, attemptOpen: { attempt: 2, startedAt: '2026-12-30T10:00:05.000Z' } }];
+  const base = frozenSummary('gpt-base', IDS, () => true);
+  const plain = approvalCheck(frozenSummary('gpt-cand', IDS, () => true), base, EXP);
+  const r = approvalCheck(a, base, EXP);
+  assert.deepStrictEqual(r.interruptedAttempts, { A: 2, B: 0 });
+  assert.deepStrictEqual(plain.interruptedAttempts, { A: 0, B: 0 });
+  assert.deepStrictEqual(r.blockers, plain.blockers, 'bir sonuç yüklenmez: engeller değişmez');
+  assert.ok(r.attest.some(x => /interruptedAttempts/.test(x)));
+});
+
+test('onay denetimi: çalıştırıcı durduğu için kendi satırı olarak yazılmış süre aşımı da timeoutRetries sayısına girer', () => {
+  const base = frozenSummary('gpt-base', IDS, () => true);
+  const first = { pass: null, timedOut: true, timeoutUnmeasured: true };
+  // Kesintisiz deneme: ilk girişim timeoutRetries altında.
+  const whole = frozenSummary('gpt-cand', IDS, () => true);
+  whole.tasks[0].timeoutRetries = [first];
+  assert.deepStrictEqual(approvalCheck(whole, base, EXP).timeoutRetries, { A: 1, B: 0 });
+  // İki girişimin arasında duran çalıştırıcı: devam ettirilen denemede ilk girişim previousAttempts altında.
+  const between = frozenSummary('gpt-cand', IDS, () => true);
+  between.tasks[0].previousAttempts = [first];
+  assert.deepStrictEqual(approvalCheck(between, base, EXP).timeoutRetries, { A: 1, B: 0 });
+  // İkinci girişim sürerken duran çalıştırıcı: aynı satır başlamış girişimin işaretini de taşır.
+  const during = frozenSummary('gpt-cand', IDS, () => true);
+  during.tasks[0].previousAttempts = [{ ...first, attemptOpen: { attempt: 2, startedAt: '2026-12-30T10:00:05.000Z' } }];
+  const d = approvalCheck(during, base, EXP);
+  assert.deepStrictEqual(d.timeoutRetries, { A: 1, B: 0 });
+  assert.deepStrictEqual(d.interruptedAttempts, { A: 1, B: 0 });
+  // Henüz devam ettirilmemiş koşu: süre aşımı satırın kendisinde.
+  const open = frozenSummary('gpt-cand', IDS, () => true);
+  Object.assign(open.tasks[0], first);
+  assert.deepStrictEqual(approvalCheck(open, base, EXP).timeoutRetries, { A: 1, B: 0 });
+  // Süre aşımı olmayan özet: sayı sıfır.
+  assert.deepStrictEqual(approvalCheck(frozenSummary('gpt-cand', IDS, () => true), base, EXP).timeoutRetries, { A: 0, B: 0 });
+});
