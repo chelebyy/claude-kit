@@ -14,7 +14,7 @@
 // hesap bu yüzden burada yapılmaz: yalnızca adlandırılır. Bu modül hiçbir karşılaştırma için sonuç ya da öneri üretmez.
 const fs = require('fs');
 const path = require('path');
-const { SLUG_RE, answerStem, ATTEMPT_FILE_EXTS, REPEATS_MAX, stemProblem } = require('./stems.cjs');
+const { answerStem, ATTEMPT_FILE_EXTS, REPEATS_MAX, stemProblem } = require('./stems.cjs');
 
 const isObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const keyOf = t => `${t.id}#${t.run}`;
@@ -178,27 +178,43 @@ function calculations() {
 
 // Kaydı okunmamış kesintiler ("İstek kaydıyla", (b)): listedeki bir denemenin yarıda kesilen girişiminin kaydı o girişime
 // atfedilip okunmamışsa deneme burada listelenir. attributed: record-attribution.cjs attribute() çıktısının interrupted
-// alanı ([{ id, run, read, status }]); verilmezse (düzenek çalıştırılmadı) listedeki her deneme okunmamış sayılır.
-// Bir denemenin okunmuş sayılması için özetteki her işaretinin okunmuş bir kaydı olmalı; yalnızca dosya kaynağından
-// listeye giren denemenin (işareti yok) kaydı hiçbir girişime atfedilemez. Bu yalnızca bir listedir: o satır için öneri
-// yapılıp yapılmayacağına karar hesabı bakar.
+// alanı ([{ id, run, at, read, status }]; her işaret için bir girdi); verilmezse (düzenek çalıştırılmadı) listedeki her
+// deneme okunmamış sayılır.
+// Bir denemenin okunmuş sayılması için bilinen her kesintisinin okunmuş bir kaydı olmalı. Kesinti sayısı iki kaynağın
+// büyüğüdür: özetteki işaretler ve kenara alınmış girişimler (groups). Dosya kaynağı özettekinden çok kesinti gösteriyorsa
+// (ya da deneme yalnızca dosyadan listeye girdiyse) fazlasının işareti yoktur ve kaydı hiçbir girişime atfedilemez:
+// deneme okunmamış sayılır. Bu yalnızca bir listedir: o satır için öneri yapılıp yapılmayacağına karar hesabı bakar.
 function unreadRecords(list, attributed) {
   const trials = Array.isArray(list) ? list : list.trials;
+  // Atıf girdisi başka bir aracın çıktısıdır ve burada sıkı okunur: her girdi bir denemenin bir işaretini (at: işaretin
+  // özetteki yeri) gösterir. Biçimi bozuk, deneme numarası ya da yeri eksik, ya da aynı işareti iki kez gösteren bir girdi
+  // varsa çıktının bütünü güvenilmez sayılır ve listedeki her deneme okunmamış döner: eksik bir alan varsayılan değerle
+  // doldurulup bir kaydı okunmuş saydırmasın.
   const read = new Map(), seen = new Map();
-  for (const x of Array.isArray(attributed) ? attributed : []) {
-    if (!isObj(x) || typeof x.id !== 'string') continue;
-    const k = keyOf({ id: x.id, run: runOf(x) });
-    seen.set(k, (seen.get(k) || 0) + 1);
-    if (x.read === true && x.status === 'read') read.set(k, (read.get(k) || 0) + 1);
+  let bad = false;
+  if (Array.isArray(attributed)) {
+    const places = new Set();
+    for (const x of attributed) {
+      const ok = isObj(x) && typeof x.id === 'string' && Number.isInteger(x.run) && x.run >= 1 && typeof x.at === 'string' && x.at !== ''
+        && typeof x.read === 'boolean' && typeof x.status === 'string' && (x.read === (x.status === 'read'));
+      const place = ok ? JSON.stringify([x.id, x.run, x.at]) : null;
+      if (!ok || places.has(place)) { bad = true; break; }
+      places.add(place);
+      const k = keyOf(x);
+      seen.set(k, (seen.get(k) || 0) + 1);
+      if (x.read) read.set(k, (read.get(k) || 0) + 1);
+    }
   }
   const out = [];
   for (const t of trials) {
     const k = keyOf(t);
     let reason = null;
     if (!Array.isArray(attributed)) reason = 'no_attribution';
-    else if (!t.markers) reason = 'no_marker';
-    else if ((read.get(k) || 0) < t.markers || (seen.get(k) || 0) !== (read.get(k) || 0)) reason = 'unread';
-    if (reason) out.push({ id: t.id, run: t.run, reason, markers: t.markers, read: read.get(k) || 0 });
+    else if (bad) reason = 'bad_attribution';
+    else if (!t.markers || (t.groups || 0) > t.markers) reason = 'no_marker';
+    // Her işaretin tam bir girdisi ve o girdinin okunmuş bir kaydı olmalı: eksik ya da fazla girdi de okunmamıştır.
+    else if ((seen.get(k) || 0) !== t.markers || (read.get(k) || 0) !== t.markers) reason = 'unread';
+    if (reason) out.push({ id: t.id, run: t.run, reason, markers: t.markers, groups: t.groups || 0, read: bad ? 0 : read.get(k) || 0 });
   }
   return out;
 }
@@ -218,32 +234,48 @@ function main(argv) {
   try { summary = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8')); } catch (e) { throw new Error('summary.json okunamadı (' + (e.code || 'JSON') + ')'); }
   if (!isObj(summary)) throw new Error('summary.json bir nesne değil');
   if (summary.split !== 'frozen') throw new Error('özet kilitli bölümün bir koşusu değil (split: frozen değil)');
-  // Tekrar sayısı: verilmezse özetteki; ikisi de varsa aynı olmalı.
-  const recorded = Number.isInteger(summary.repeats) ? summary.repeats : undefined;
-  if (repeats !== undefined && recorded !== undefined && repeats !== recorded) throw new Error('--repeats özetteki tekrar sayısıyla aynı değil');
-  const n = repeats !== undefined ? repeats : recorded !== undefined ? recorded : 1;
-  if (!(Number.isInteger(n) && n >= 1 && n <= REPEATS_MAX)) throw new Error(`tekrar sayısı 1-${REPEATS_MAX} arası bir tam sayı olmalı`);
+  // Tekrar sayısı özetten okunur; --repeats verildiyse aynı olmalı. Özette yoksa (bu alandan önce yazılmış özet) --repeats
+  // gerekir; özetteki değer bozuksa durulur: tahmin edilen küçük bir sayı, sonraki denemelerin kesinti dosyalarını plan
+  // dışı sayardı.
+  const validRepeats = x => Number.isInteger(x) && x >= 1 && x <= REPEATS_MAX;
+  if (summary.repeats !== undefined && !validRepeats(summary.repeats)) throw new Error(`özetteki tekrar sayısı 1-${REPEATS_MAX} arası bir tam sayı değil`);
+  if (repeats !== undefined && !validRepeats(repeats)) throw new Error(`tekrar sayısı 1-${REPEATS_MAX} arası bir tam sayı olmalı`);
+  if (repeats !== undefined && summary.repeats !== undefined && repeats !== summary.repeats) throw new Error('--repeats özetteki tekrar sayısıyla aynı değil');
+  const n = summary.repeats !== undefined ? summary.repeats : repeats;
+  if (n === undefined) throw new Error('özette tekrar sayısı yok; --repeats ile ver');
   // Setin kilitli görev kimlikleri çalıştırıcının okuduğu yoldan okunur (yalnızca task.json'lar; run.cjs splitTaskIds).
   // Yazarı güvenilmeyen set çalıştırıcıdaki kuralla belirlenir: --untrusted ya da görev yazarının özel kökünün altındaki
   // her set (run.cjs untrustedTaskSet); bayrağın unutulması güvenilmeyen bir seti güvenilen yoldan okutmaz.
-  const { splitTaskIds, untrustedTaskSet } = require('./run.cjs');
+  const { splitTaskIds, untrustedTaskSet, resultsLayout } = require('./run.cjs');
   const root = path.resolve(tasksRoot);
   untrusted = untrusted || untrustedTaskSet(root);
   let ids;
-  try { ids = splitTaskIds('frozen', root, 'results', { untrusted }); } catch (e) { throw new Error(untrusted ? 'görev seti okunamadı' : `görev seti okunamadı: ${e.message}`); }
+  try {
+    // Sonuç kökü (satırın sonuç klasörünün üst klasörü) görev setinin doğrudan altındaysa görev sayılmaz; başka yerdeyse
+    // hiçbir klasör dışarıda bırakılmaz (çalıştırıcıdaki kural: "results" adlı bir görev de geçerlidir).
+    const resultsDirName = resultsLayout(root, path.dirname(path.resolve(dir)));
+    ids = splitTaskIds('frozen', root, resultsDirName, { untrusted });
+  } catch (e) { throw new Error(untrusted ? 'görev seti okunamadı' : `görev seti okunamadı: ${e.message}`); }
+  // Set, özetin koşulduğu set olmalı: yanlış ya da boş bir sette dosya kaynağı planlanan hiçbir kökü tanımaz ve kesilen
+  // denemeler sessizce listeden düşerdi. İletiler görev kimliği taşımaz.
+  if (!ids.length) throw new Error('görev setinde kilitli görev yok (--tasks doğru seti mi gösteriyor?)');
+  const known = new Set(ids);
+  const rowIds = (Array.isArray(summary.tasks) ? summary.tasks : []).filter(r => isObj(r) && typeof r.id === 'string');
+  const versionIds = isObj(summary.taskVersions) ? Object.keys(summary.taskVersions) : [];
+  const foreign = new Set([...rowIds.map(r => r.id), ...versionIds].filter(id => !known.has(id)));
+  if (foreign.size) throw new Error(`özetteki ${foreign.size} görev bu setin kilitli görevleri arasında değil (--tasks doğru seti mi gösteriyor?)`);
+  if (rowIds.some(r => runOf(r) > n)) throw new Error('özetteki bir deneme numarası tekrar sayısını aşıyor');
   let names;
   try { names = fs.readdirSync(dir); } catch (e) { throw new Error('sonuç klasörü okunamadı (' + (e.code || 'hata') + ')'); }
   let list;
   try { list = interruptionList({ summary, names, ids, repeats: n }); } catch (e) { throw new Error(untrusted ? 'deneme dosya kökleri tek anlamlı değil' : e.message); }
-  // Çıktıya giren metin: kısa kimlik biçimindeki görev kimlikleri ve onlardan türeyen dosya adları. Bu biçimde olmayan
-  // bir kimlik (özette, setin planı dışında) gösterilmez (deneme listede kalır); planlanan hiçbir denemeye uymayan dosya
-  // adları güvenilen sette ve yalnızca kısa, yazdırılabilir ASCII ise gösterilir, sayıları her zaman yazılır.
-  const shownTrial = t => (SLUG_RE.test(t.id) ? t : { ...t, id: null, idHidden: true });
-  const unread = unreadRecords(list, null).map(shownTrial);
+  // Çıktıya giren metin: setin kısa kimlik biçimindeki görev kimlikleri (yukarıda: özetteki her kimlik setin kimliğidir ve
+  // kökler denetimden geçmiştir) ve onlardan türeyen dosya adları. Planlanan hiçbir denemeye uymayan dosya adları güvenilen
+  // sette ve yalnızca kısa, yazdırılabilir ASCII ise gösterilir; sayıları her zaman yazılır.
   const names2 = untrusted ? [] : list.unmatchedFiles.filter(x => /^[\x21-\x7e]{1,150}$/.test(x));
   console.log(JSON.stringify({ model: summary.model, effort: summary.effort, repeats: n, plannedTrials: ids.length * n, untrusted, ...list,
-    trials: list.trials.map(shownTrial), unmatchedFiles: names2, unmatchedFileCount: list.unmatchedFiles.length,
-    calculations: calculations(), unreadRecords: unread }, null, 2));
+    unmatchedFiles: names2, unmatchedFileCount: list.unmatchedFiles.length,
+    calculations: calculations(), unreadRecords: unreadRecords(list, null) }, null, 2));
 }
 
 if (require.main === module) {

@@ -150,32 +150,67 @@ test('kaydı okunmamış kesintiler: her işaretin okunmuş bir kaydı yoksa den
   const list = { trials: [
     { id: 'a', run: 1, markers: 1 }, { id: 'b', run: 1, markers: 2 }, { id: 'c', run: 2, markers: 1 }, { id: 'd', run: 1, markers: 0 }, { id: 'e', run: 1, markers: 1 },
   ] };
+  const ok = (id, run, at = 'row') => ({ id, run, at, read: true, status: 'read' });
+  const no = (id, run, status, at = 'row') => ({ id, run, at, read: false, status });
   const attributed = [
-    { id: 'a', run: 1, read: true, status: 'read' },
+    ok('a', 1),
     // b: iki işaretten biri okunmuş.
-    { id: 'b', run: 1, read: true, status: 'read' }, { id: 'b', run: 1, read: false, status: 'not_found' },
-    { id: 'c', run: 2, read: false, status: 'no_link' },
+    ok('b', 1), no('b', 1, 'not_found', 'previousAttempts[0]'),
+    no('c', 2, 'no_link'),
     // e: atıf çıktısında hiç yok.
   ];
   assert.deepStrictEqual(unreadRecords(list, attributed), [
-    { id: 'b', run: 1, reason: 'unread', markers: 2, read: 1 },
-    { id: 'c', run: 2, reason: 'unread', markers: 1, read: 0 },
+    { id: 'b', run: 1, reason: 'unread', markers: 2, groups: 0, read: 1 },
+    { id: 'c', run: 2, reason: 'unread', markers: 1, groups: 0, read: 0 },
     // Yalnızca dosya kaynağından giren denemenin işareti yoktur: kaydı hiçbir girişime atfedilemez.
-    { id: 'd', run: 1, reason: 'no_marker', markers: 0, read: 0 },
-    { id: 'e', run: 1, reason: 'unread', markers: 1, read: 0 },
+    { id: 'd', run: 1, reason: 'no_marker', markers: 0, groups: 0, read: 0 },
+    { id: 'e', run: 1, reason: 'unread', markers: 1, groups: 0, read: 0 },
   ]);
+  // İki işaretin ikisi de okunmuşsa deneme okunmuştur.
+  assert.deepStrictEqual(unreadRecords([{ id: 'b', run: 1, markers: 2 }], [ok('b', 1), ok('b', 1, 'previousAttempts[0]')]), []);
+  // Dosyalar özettekinden çok kesinti gösteriyorsa (iki kenara alınmış girişim, tek işaret) fazlasının kaydı hiçbir
+  // girişime atfedilemez: işaretli girişimin kaydı okunmuş olsa da deneme okunmamıştır. Eşit ya da az ise okunmuştur.
+  const one = [ok('a', 1)];
+  assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1, groups: 2 }], one), [{ id: 'a', run: 1, reason: 'no_marker', markers: 1, groups: 2, read: 1 }]);
+  assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1, groups: 1 }], one), []);
+  assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1, groups: 0 }], one), []);
   // Atıf çıktısı verilmediyse (düzenek çalıştırılmadı) listedeki her deneme okunmamıştır.
   assert.deepStrictEqual(unreadRecords(list, null).map(x => [x.id, x.reason]), [['a', 'no_attribution'], ['b', 'no_attribution'], ['c', 'no_attribution'], ['d', 'no_attribution'], ['e', 'no_attribution']]);
-  // read: true tek başına yetmez (status read olmalı); bozuk girdiler okunmuş saymaz.
-  assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1 }], [{ id: 'a', run: 1, read: true, status: 'conflict' }, null, 7]).map(x => x.reason), ['unread']);
-  assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1 }], [{ id: 'a', read: true, status: 'read' }]), []);
+  assert.deepStrictEqual(unreadRecords(list, undefined).length, 5);
+  assert.deepStrictEqual(unreadRecords(list, {}).length, 5);
+});
+
+test('kaydı okunmamış kesintiler: atıf girdisi sıkı okunur; eksik alan varsayılanla doldurulmaz, yinelenen girdi iki kez sayılmaz', () => {
+  const a1 = [{ id: 'a', run: 1, markers: 1 }], a2 = [{ id: 'a', run: 1, markers: 2 }];
+  const ok = (over = {}) => ({ id: 'a', run: 1, at: 'row', read: true, status: 'read', ...over });
+  assert.deepStrictEqual(unreadRecords(a1, [ok()]), []);
+  const bad = { id: 'a', run: 1, reason: 'bad_attribution', markers: 1, groups: 0, read: 0 };
+  // Deneme numarası ya da işaretin yeri eksik ya da bozuk: 1. deneme diye okunmaz.
+  for (const over of [{ run: undefined }, { run: 0 }, { run: '1' }, { run: 1.5 }, { at: undefined }, { at: '' }, { at: 7 }, { id: 7 }, { read: 'true' }, { status: undefined }]) {
+    assert.deepStrictEqual(unreadRecords(a1, [ok(over)]), [bad], JSON.stringify(over));
+  }
+  // read ile status çelişiyorsa girdi bozuktur.
+  assert.deepStrictEqual(unreadRecords(a1, [ok({ status: 'conflict' })]), [bad]);
+  assert.deepStrictEqual(unreadRecords(a1, [ok({ read: false })]), [bad]);
+  // Nesne olmayan girdi.
+  for (const junk of [null, 7, 'x', []]) assert.deepStrictEqual(unreadRecords(a1, [ok(), junk]), [bad], JSON.stringify(junk));
+  // Aynı işaretin iki kopyası iki ayrı kesintinin kaydı sayılmaz.
+  assert.deepStrictEqual(unreadRecords(a2, [ok(), ok()]), [{ ...bad, markers: 2 }]);
+  // Bozuk tek bir girdi bütün çıktıyı güvenilmez kılar: başka denemeler de okunmuş sayılmaz.
+  assert.deepStrictEqual(unreadRecords([...a1, { id: 'b', run: 1, markers: 1 }], [ok(), ok({ id: 'b', run: undefined })]).map(x => [x.id, x.reason]), [['a', 'bad_attribution'], ['b', 'bad_attribution']]);
+  // İşaretten çok girdi (aynı denemeye fazladan atıf) da okunmuş saymaz.
+  assert.deepStrictEqual(unreadRecords(a1, [ok(), ok({ at: 'previousAttempts[0]' })]).map(x => x.reason), ['unread']);
+  assert.deepStrictEqual(unreadRecords(a1, [ok(), ok({ at: 'previousAttempts[0]', read: false, status: 'not_found' })]).map(x => [x.reason, x.read]), [['unread', 1]]);
+  // Başka bir denemenin okunmuş kaydı bu denemeye sayılmaz.
+  assert.deepStrictEqual(unreadRecords(a1, [ok({ run: 2 })]).map(x => x.reason), ['unread']);
 });
 
 // Komut satırı: gerçek bir sonuç klasörü ve görev seti (task.json'ların yalnızca kimliği ve bölümü okunur).
 function fixture() {
   const root = tmp();
-  const set = path.join(root, 'set'), out = path.join(root, 'out');
-  fs.mkdirSync(set); fs.mkdirSync(out);
+  // Gerçek düzen: sonuç kökü görev setinin yanında, satırın klasörü onun altında.
+  const set = path.join(root, 'set'), out = path.join(root, 'sonuclar', 'satir');
+  fs.mkdirSync(set); fs.mkdirSync(out, { recursive: true });
   for (const [id, split] of [['alpha', 'frozen'], ['beta.v2', 'frozen'], ['egzersiz', 'dev']]) {
     fs.mkdirSync(path.join(set, id));
     fs.writeFileSync(path.join(set, id, 'task.json'), JSON.stringify({ id, split, prompt: 'x' }));
@@ -220,12 +255,22 @@ test('komut satırı: eksik seçenek, kilitli olmayan özet, uyuşmayan tekrar s
   fails([path.join(f.out, 'yok'), '--tasks', f.set], /summary\.json okunamadı \(ENOENT\)/);
   fails([f.out, '--tasks', f.set, '--repeats', '3'], /--repeats özetteki tekrar sayısıyla aynı değil/);
   fails([f.out, '--tasks', path.join(f.set, 'yok')], /görev seti okunamadı/);
-  // Tekrar sayısı özette yoksa seçenekten okunur; sınır dışındaysa reddedilir.
+  // Tekrar sayısı özette yoksa seçenekten okunur ve seçenek gerekir; sınır dışındaysa reddedilir.
   f.write({ model: 'm', effort: 'low', split: 'frozen', tasks: [] });
   fails([f.out, '--tasks', f.set, '--repeats', '11'], /tekrar sayısı 1-10 arası/);
   fails([f.out, '--tasks', f.set, '--repeats', 'x'], /tekrar sayısı 1-10 arası/);
+  fails([f.out, '--tasks', f.set], /özette tekrar sayısı yok; --repeats ile ver/);
   assert.strictEqual(JSON.parse(cli(f.out, '--tasks', f.set, '--repeats', '3').stdout).plannedTrials, 6);
-  assert.strictEqual(JSON.parse(cli(f.out, '--tasks', f.set).stdout).plannedTrials, 2);
+  // Özetteki tekrar sayısı bozuksa tahmin edilmez: ikinci denemenin kesinti dosyası plan dışı sayılıp liste boş çıkmasın.
+  fs.writeFileSync(path.join(f.out, 'alpha.run2.interrupted1.md'), 'x');
+  for (const bad of ['2', 2.5, 0, 11, null]) {
+    f.write({ model: 'm', effort: 'low', split: 'frozen', repeats: bad, tasks: [] });
+    fails([f.out, '--tasks', f.set], /özetteki tekrar sayısı 1-10 arası bir tam sayı değil/);
+    fails([f.out, '--tasks', f.set, '--repeats', '2'], /özetteki tekrar sayısı 1-10 arası bir tam sayı değil/);
+  }
+  f.write({ model: 'm', effort: 'low', split: 'frozen', repeats: 2, tasks: [] });
+  assert.deepStrictEqual(JSON.parse(cli(f.out, '--tasks', f.set).stdout).trials.map(t => [t.id, t.run]), [['alpha', 2]]);
+  fs.rmSync(path.join(f.out, 'alpha.run2.interrupted1.md'));
   f.write({ model: 'm', effort: 'low', split: 'dev', tasks: [] });
   fails([f.out, '--tasks', f.set], /kilitli bölümün bir koşusu değil/);
   f.write('x');
@@ -242,25 +287,27 @@ test('komut satırı: eksik seçenek, kilitli olmayan özet, uyuşmayan tekrar s
 
 test('komut satırı: güven çalıştırıcıdaki kuralla belirlenir; özel kökün altındaki set bayrak verilmeden de güvenilmeyen settir', () => {
   const home = tmp();
-  const set = path.join(home, 'model-eval-private', 'tur', 'tasks'), out = path.join(home, 'out');
-  fs.mkdirSync(set, { recursive: true }); fs.mkdirSync(out);
+  const set = path.join(home, 'model-eval-private', 'tur', 'tasks'), out = path.join(home, 'sonuclar', 'satir');
+  fs.mkdirSync(set, { recursive: true }); fs.mkdirSync(out, { recursive: true });
   const task = (id, text) => { fs.mkdirSync(path.join(set, id)); fs.writeFileSync(path.join(set, id, 'task.json'), text === undefined ? JSON.stringify({ id, split: 'frozen', prompt: 'x' }) : text); };
   task('alpha');
-  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ model: 'm', effort: 'low', split: 'frozen', repeats: 2, tasks: [
-    { id: 'alpha', pass: null, attemptOpen: open() },
-    // Kısa kimlik biçiminde olmayan bir kimlik çıktıya metin olarak girmez; deneme listede kalır.
-    { id: 'Gizli\u202eMetin', pass: null, attemptOpen: open() },
-  ] }));
+  const writeSummary = (tasks, more = {}) => fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ model: 'm', effort: 'low', split: 'frozen', repeats: 2, tasks, ...more }));
+  writeSummary([{ id: 'alpha', pass: null, attemptOpen: open() }]);
   for (const n of ['alpha.interrupted1.md', 'yabanci.interrupted1.md']) fs.writeFileSync(path.join(out, n), 'x');
   const ok = cliHome(home, out, '--tasks', set);
   assert.strictEqual(ok.status, 0, ok.stderr);
   const j = JSON.parse(ok.stdout);
   assert.strictEqual(j.untrusted, true);
-  assert.deepStrictEqual(j.trials.map(t => [t.id, t.idHidden === true, t.sources]), [[null, true, ['summary']], ['alpha', false, ['summary', 'files']]]);
+  assert.deepStrictEqual(j.trials.map(t => [t.id, t.sources]), [['alpha', ['summary', 'files']]]);
   // Güvenilmeyen sette eşleşmeyen dosya adları gösterilmez, sayılır.
   assert.deepStrictEqual([j.unmatchedFiles, j.unmatchedFileCount], [[], 1]);
-  assert.ok(!ok.stdout.includes('Gizli') && !ok.stdout.includes('yabanci'));
-  assert.deepStrictEqual(j.unreadRecords.map(x => x.id), [null, 'alpha']);
+  assert.ok(!ok.stdout.includes('yabanci'));
+  assert.deepStrictEqual(j.unreadRecords.map(x => x.id), ['alpha']);
+  // Özetteki bir görev setin kilitli görevleri arasında değilse durulur; ileti kimliği taşımaz.
+  writeSummary([{ id: 'alpha', pass: true }, { id: 'Gizli\u202eMetin', pass: null, attemptOpen: open() }]);
+  const stray = cliHome(home, out, '--tasks', set);
+  assert.deepStrictEqual([stray.status, stray.stdout, stray.stderr.trim()], [1, '', 'interruptions: özetteki 1 görev bu setin kilitli görevleri arasında değil (--tasks doğru seti mi gösteriyor?)']);
+  writeSummary([{ id: 'alpha', pass: null, attemptOpen: open() }]);
   // Aynı ev klasörünün dışındaki set güvenilen settir: bayrak yoksa adlar gösterilir.
   const other = fixture();
   fs.writeFileSync(path.join(other.out, 'summary.json'), JSON.stringify({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, tasks: [] }));
@@ -277,4 +324,59 @@ test('komut satırı: güven çalıştırıcıdaki kuralla belirlenir; özel kö
   const broken = cliHome(home, out, '--tasks', set);
   assert.strictEqual(broken.status, 1);
   assert.strictEqual(broken.stderr.trim(), 'interruptions: görev seti okunamadı');
+});
+
+test('komut satırı: sonuç kökü çalıştırıcıdaki kuralla ayrılır; "results" adlı bir görev de planlanan bir denemedir', () => {
+  // Sonuçlar görev setinin dışında: setteki "results" bir görevdir.
+  const f = fixture();
+  fs.mkdirSync(path.join(f.set, 'results'));
+  fs.writeFileSync(path.join(f.set, 'results', 'task.json'), JSON.stringify({ id: 'results', split: 'frozen', prompt: 'x' }));
+  f.write({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, tasks: [] });
+  fs.writeFileSync(path.join(f.out, 'results.interrupted1.md'), 'x');
+  const j = JSON.parse(cli(f.out, '--tasks', f.set).stdout);
+  assert.deepStrictEqual([j.plannedTrials, j.trials.map(t => [t.id, t.sources]), j.unmatchedFileCount], [3, [['results', ['files']]], 0]);
+  // Sonuç kökü görev setinin doğrudan altında: o klasör görev sayılmaz (adı ne olursa olsun).
+  const g = fixture();
+  const inner = path.join(g.set, 'sonuclar', '2026-12-30-m-low-frozen');
+  fs.mkdirSync(inner, { recursive: true });
+  fs.writeFileSync(path.join(inner, 'summary.json'), JSON.stringify({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, tasks: [{ id: 'alpha', pass: null, attemptOpen: open() }] }));
+  const k = JSON.parse(cli(inner, '--tasks', g.set).stdout);
+  assert.deepStrictEqual([k.plannedTrials, k.trials.map(t => t.id)], [2, ['alpha']]);
+  // Sonuç klasörü bir görev klasörünün içindeyse durulur.
+  const bad = path.join(g.set, 'alpha', 'out');
+  fs.mkdirSync(bad);
+  fs.writeFileSync(path.join(bad, 'summary.json'), JSON.stringify({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, tasks: [] }));
+  const r = cli(bad, '--tasks', g.set);
+  assert.strictEqual(r.status, 1);
+  assert.match(r.stderr, /görev seti okunamadı: sonuç kökü/);
+});
+
+test('komut satırı: set özetin koşulduğu set değilse durulur (boş set, yabancı görev, sürüm listesi, plan dışı deneme numarası)', () => {
+  const f = fixture();
+  const fails = (args, re) => { const r = cli(...args); assert.strictEqual(r.status, 1, r.stdout); assert.match(r.stderr, re); assert.strictEqual(r.stdout, ''); };
+  // Özette alpha kesilmiş; dosyası da duruyor. Doğru setle listededir.
+  const rows = [{ id: 'alpha', pass: true, previousAttempts: [{ id: 'alpha', pass: null, attemptOpen: open() }] }];
+  f.write({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, taskVersions: { alpha: 'v1' }, tasks: rows });
+  fs.writeFileSync(path.join(f.out, 'alpha.interrupted1.md'), 'x');
+  assert.deepStrictEqual(JSON.parse(cli(f.out, '--tasks', f.set).stdout).trials.map(t => t.id), ['alpha']);
+  // Görev taşımayan klasör: liste boş çıkmaz, durulur.
+  const empty = path.join(f.root, 'bos');
+  fs.mkdirSync(empty);
+  fails([f.out, '--tasks', empty], /görev setinde kilitli görev yok/);
+  // Başka bir set (alpha yok): durulur.
+  const other = fixture();
+  fs.rmSync(path.join(other.set, 'alpha'), { recursive: true });
+  fails([f.out, '--tasks', other.set], /özetteki 1 görev bu setin kilitli görevleri arasında değil/);
+  // Satırı olmayan ama sürüm listesinde duran görev de sayılır (özet o setle koşulmuştur).
+  f.write({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, taskVersions: { alpha: 'v1', 'beta.v2': 'v1' }, tasks: [] });
+  fs.rmSync(path.join(other.set, 'beta.v2'), { recursive: true });
+  fs.mkdirSync(path.join(other.set, 'kalan'));
+  fs.writeFileSync(path.join(other.set, 'kalan', 'task.json'), JSON.stringify({ id: 'kalan', split: 'frozen', prompt: 'x' }));
+  fails([f.out, '--tasks', other.set], /özetteki 2 görev bu setin kilitli görevleri arasında değil/);
+  // Kilitli bölümde olmayan görevin satırı (dev) da yabancıdır.
+  f.write({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, tasks: [{ id: 'egzersiz', pass: true }] });
+  fails([f.out, '--tasks', f.set], /özetteki 1 görev bu setin kilitli görevleri arasında değil/);
+  // Deneme numarası tekrar sayısını aşıyorsa plan özetle uyuşmuyordur.
+  f.write({ model: 'm', effort: 'low', split: 'frozen', repeats: 1, tasks: [{ id: 'alpha', run: 2, pass: true }] });
+  fails([f.out, '--tasks', f.set], /özetteki bir deneme numarası tekrar sayısını aşıyor/);
 });
