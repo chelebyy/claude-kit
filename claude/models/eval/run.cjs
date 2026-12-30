@@ -34,9 +34,9 @@ const { spawnSync } = require('child_process');
 const { taskStats } = require('./stats.cjs');
 const { OpenShellSession, SB_WORK, LAST_MESSAGE } = require('./openshell.cjs');
 const guardAttach = require('./guard-attach.cjs');
+const { SLUG_RE, answerStem, ATTEMPT_FILE_EXTS, SET_ASIDE_TAGS, stemProblem } = require('./stems.cjs');
 
 const ROOT = __dirname;
-const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const TIERS = new Set(['fast', 'default']);
 const SANDBOXES = new Set(['read-only', 'workspace-write']);
@@ -1507,8 +1507,7 @@ function evaluate(a, task, outDir) {
   return result;
 }
 
-// Deneme dosyalarının adı: 1. deneme <görev>.md (eski sonuçlarla aynı), sonrakiler <görev>.run<n>.md.
-const answerStem = task => (task.run > 1 ? `${task.id}.run${task.run}` : task.id);
+// Deneme dosyalarının adı: 1. deneme <görev>.md (eski sonuçlarla aynı), sonrakiler <görev>.run<n>.md (stems.cjs answerStem).
 
 function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
     const stem = answerStem(task);
@@ -1762,7 +1761,7 @@ const ENV_FIELDS = ['runner', 'taskSet', 'codexWindowsSandbox', 'codexAuthStore'
 
 // Çalıştırıcının yüklediği kaynak dosyalar (bu klasörde; testler ve yardımcılar hariç). run.cjs'e yeni bir yerel
 // require eklenirse buraya da eklenir (run.test.cjs denetler).
-const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs', 'guard-attach.cjs', 'guard/rules.cjs'];
+const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs', 'guard-attach.cjs', 'guard/rules.cjs', 'stems.cjs'];
 function runnerDigest() {
   const h = crypto.createHash('sha256');
   for (const f of [...RUNNER_FILES].sort()) {
@@ -1980,9 +1979,11 @@ function keepStaleTemp(outDir) {
 // ya da siler (evaluateIn); üzerine yazılmasın diye çakışmayan bir adla kenara alınırlar: <kök>.<etiket><n><uzantı>
 // (n: o etiketle hiçbir uzantıda kullanılmamış ilk sayı, böylece bir girişimin dosyaları aynı sayıyı taşır).
 // etiket: timeout (süre aşımıyla yinelenen girişim) ya da interrupted (çalıştırıcı girişim sürerken durdu).
+// Uzantılar ve etiketler stems.cjs'tedir: kilitli setin dosya kökü denetimi (stemProblem) aynı tanımı kullanır; burada
+// tanımsız bir etiketle kenara alınan dosya o denetimin dışında kalırdı.
 // Dönen: { eski ad: yeni ad }.
-const ATTEMPT_FILE_EXTS = ['.md', '.stderr.txt', '.patch'];
 function setAsideAttemptFiles(outDir, stem, tag) {
+  if (!SET_ASIDE_TAGS.includes(tag)) throw new Error('setAsideAttemptFiles: unknown tag');
   const present = ATTEMPT_FILE_EXTS.filter(ext => fs.existsSync(path.join(outDir, `${stem}${ext}`)));
   const moved = {};
   if (!present.length) return moved;
@@ -2269,6 +2270,14 @@ function mainRun(a) {
   if (untrusted && a.backend !== 'openshell') throw new Error('yazarı güvenilmeyen görev seti yalnızca --backend openshell ile çalışır (Windows sandbox\'ı okumayı ve ağı kısıtlamaz; doğrulayıcı ve sürücü yazarın kodudur)');
   const tasks = loadTasks(a.task, a.split, tasksRoot, resultsDirName, { untrusted });
   if (!tasks.length) throw new Error('görev bulunamadı');
+  // Kilitli bölüm: deneme dosya kökleri tek anlamlı olmalı (stems.cjs stemProblem); çakışan setle hiçbir deneme başlamaz,
+  // plan da çıkmaz. Sonuç klasörünü bölümün bütün görevleri paylaşır: --task ile tek görev koşulurken de bölümün tamamına
+  // bakılır. Tekrar sayısı bu klasörün tekrar sayısıdır (previousResults başka bir sayıyla devam etmez).
+  if (a.split === 'frozen') {
+    const set = a.task === undefined ? tasks : loadTasks(undefined, a.split, tasksRoot, resultsDirName, { untrusted });
+    const sp = stemProblem(set.map(t => t.id), a.repeats);
+    if (sp) throw new Error(`kilitli görev seti reddedildi: deneme dosya kökleri tek anlamlı değil: ${sp}`);
+  }
   if (a.provider === 'codex' && a.backend !== 'openshell') codexIsolation(a); // ayar seçenekleri eksikse hiçbir deneme başlamadan dur
   if (a.backend === 'openshell') {
     const bad = tasks.find(t => t.check && !t.check.driver && t.check.command.split(' ')[0] !== 'node');

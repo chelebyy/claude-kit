@@ -4306,3 +4306,124 @@ test('yarım yazılmış özetle çalıştırma durur: ölçülmüş denemeler y
     assert.ok(!fs.existsSync(path.join(s.out, '.lock')));
   } finally { s.cleanup(); }
 });
+
+// --- Kilitli setin deneme dosya kökleri (stems.cjs; ölçüm sözleşmesi 11. bölüm, 3. alt bölüm, 10. madde, "Dosyadan") ---
+
+// ids: görev kimlikleri; her biri fix-pagination'ın kopyasıdır. splitOf(id): görevin bölümü (yoksa bölümsüz).
+function stemSet(ids, splitOf = () => 'frozen') {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-stems-')));
+  const tasks = path.join(root, 'tasks');
+  for (const id of ids) {
+    fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(tasks, id), { recursive: true });
+    const f = path.join(tasks, id, 'task.json');
+    const t = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const split = splitOf(id);
+    fs.writeFileSync(f, JSON.stringify({ ...t, id, ...(split ? { split } : {}) }));
+  }
+  const results = path.join(root, 'results');
+  fs.mkdirSync(results);
+  return { root, tasks, results, cli: (...extra) => runCli('--tasks', tasks, '--results', results, ...extra) };
+}
+
+test('kilitli bölüm: dosya kökleri çakışan setle hiçbir deneme başlamaz, plan da çıkmaz; bölümün tamamına bakılır', () => {
+  const s = stemSet(['foo', 'foo.run2', 'bar']);
+  try {
+    const refused = /kilitli görev seti reddedildi: deneme dosya kökleri tek anlamlı değil: foo#2 ile foo\.run2#1/;
+    const two = s.cli('--split', 'frozen', '--repeats', '2');
+    assert.strictEqual(two.status, 1, two.stderr);
+    assert.match(two.stderr, refused);
+    assert.strictEqual(two.stdout, '', 'hiçbir deneme gösterilmedi');
+    // Tek görevlik koşu da durur: sonuç klasörünü bölümün bütün görevleri paylaşır.
+    for (const extra of [['--task', 'bar'], ['--task', 'foo']]) {
+      const r = s.cli('--split', 'frozen', '--repeats', '2', ...extra);
+      assert.strictEqual(r.status, 1, extra.join(' '));
+      assert.match(r.stderr, refused, extra.join(' '));
+    }
+    // --plan da durur (round.cjs ortamı bununla okur; --dry-run ile birlikte verilmez).
+    const plan = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'run.cjs'), '--model', 'claude-haiku-5-5', '--effort', 'low',
+      '--plan', '--tasks', s.tasks, '--results', s.results, '--split', 'frozen', '--repeats', '2'], { encoding: 'utf8' });
+    assert.strictEqual(plan.status, 1, plan.stderr);
+    assert.match(plan.stderr, refused);
+    assert.strictEqual(plan.stdout, '');
+    // Planlanan denemelere bakılır: tek tekrarda "foo" hiç ".run2" kökü üretmez.
+    const one = s.cli('--split', 'frozen', '--repeats', '1');
+    assert.strictEqual(one.status, 0, one.stderr);
+    assert.strictEqual(JSON.parse(one.stdout).tasks.length, 3);
+    assert.deepStrictEqual(fs.readdirSync(s.results), [], 'reddedilen ve kuru koşular sonuç köküne bir şey yazmaz');
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('kilitli bölüm: kenara alma adını taşıyan görev ve kısa kimlik biçimine uymayan kimlik reddedilir', () => {
+  const aside = stemSet(['foo', 'foo.interrupted1']);
+  try {
+    const r = aside.cli('--split', 'frozen');
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.match(r.stderr, /tek anlamlı değil: foo\.interrupted1#1 denemesinin dosya kökü/);
+  } finally { fs.rmSync(aside.root, { recursive: true, force: true }); }
+  // Güvenilen sette görev klasörünün adı ayrıca denetlenmez (loadTasks); kilitli bölümde kısa kimlik biçimi şarttır.
+  const slug = stemSet(['foo', 'Bar_X']);
+  try {
+    const r = slug.cli('--split', 'frozen');
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.match(r.stderr, /tek anlamlı değil: görev kimliği kısa kimlik biçiminde değil.*"Bar_X"/);
+  } finally { fs.rmSync(slug.root, { recursive: true, force: true }); }
+});
+
+test('kilitli bölüm dışında kök denetimi çalışmaz: bölümsüz koşu, başka bölüm ve kilitli olmayan görevle çakışma', () => {
+  // Çakışan iki görev de deneme bölümünde: kilitli bölümün koşusu onları yüklemez, deneme bölümünün koşusu denetlenmez.
+  const dev = stemSet(['foo', 'foo.run2', 'bar'], id => (id === 'bar' ? 'frozen' : 'dev'));
+  try {
+    for (const extra of [['--split', 'frozen'], ['--split', 'dev'], []]) {
+      const r = dev.cli('--repeats', '2', ...extra);
+      assert.strictEqual(r.status, 0, extra.join(' ') + ' ' + r.stderr);
+    }
+  } finally { fs.rmSync(dev.root, { recursive: true, force: true }); }
+});
+
+test('kök denetimi çalıştırıcının yazdığı adları tanır: kenara alınan dosyaların adı denetimin kalıbına uyar', () => {
+  const { SET_ASIDE_RE, SET_ASIDE_TAGS, ATTEMPT_FILE_EXTS } = require('./stems.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-aside-'));
+  try {
+    for (const tag of SET_ASIDE_TAGS) {
+      for (const stem of ['foo', runModule.answerStem({ id: 'foo', run: 3 })]) {
+        // İki tur: ikinci turda sayı artar (var olan dosyanın üzerine yazılmaz).
+        for (let round = 1; round <= 2; round++) {
+          for (const ext of ATTEMPT_FILE_EXTS) fs.writeFileSync(path.join(dir, stem + ext), 'x');
+          const moved = runModule.setAsideAttemptFiles(dir, stem, tag);
+          assert.strictEqual(Object.keys(moved).length, ATTEMPT_FILE_EXTS.length);
+          for (const [from, to] of Object.entries(moved)) {
+            const ext = ATTEMPT_FILE_EXTS.find(e => from === stem + e);
+            assert.ok(ext && to.endsWith(ext), to);
+            const m = SET_ASIDE_RE.exec(to.slice(0, -ext.length));
+            assert.ok(m, `${to} kalıba uymuyor`);
+            assert.strictEqual(m[1], stem);
+            assert.ok(to.slice(0, -ext.length).endsWith(`.${tag}${round}`), to);
+          }
+        }
+      }
+    }
+    // Tanımsız bir etiketle dosya kenara alınmaz: denetimin kapsamadığı bir ad üretilmez.
+    fs.writeFileSync(path.join(dir, 'bar.md'), 'x');
+    assert.throws(() => runModule.setAsideAttemptFiles(dir, 'bar', 'paused'), /unknown tag/);
+    assert.ok(fs.existsSync(path.join(dir, 'bar.md')), 'dosya yerinde');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('validate-tasks: kilitli bölümün dosya kökleri çakışıyorsa set geçmez; güvenilmeyen sette satır içeriksizdir', () => {
+  const { stemLine } = require('./validate-tasks.cjs');
+  const t = (id, split) => ({ id, ...(split ? { split } : {}) });
+  assert.strictEqual(stemLine([t('foo', 'frozen'), t('bar', 'frozen')]), null);
+  assert.match(stemLine([t('foo', 'frozen'), t('foo.run2', 'frozen')]), /^FAIL set: foo#2 ile foo\.run2#1/);
+  assert.strictEqual(stemLine([t('foo', 'frozen'), t('foo.run2', 'frozen')], true), 'FAIL set: trial file stems');
+  // Tekrar sayısı bilinmez: en yüksek tekrar sayısıyla bakılır.
+  assert.match(stemLine([t('foo', 'frozen'), t('foo.run10', 'frozen')]), /foo#10 ile foo\.run10#1/);
+  // Yalnızca kilitli bölüm: deneme bölümündeki ya da bölümsüz görev kilitli bir görevle aynı klasöre yazmaz.
+  assert.strictEqual(stemLine([t('foo', 'frozen'), t('foo.run2', 'dev'), t('foo.interrupted1')]), null);
+  // Komut satırı: çakışan kilitli set çıkış kodu 1 ve "FAIL set" satırı verir.
+  const s = stemSet(['foo', 'foo.run2']);
+  try {
+    const v = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'validate-tasks.cjs'), s.tasks], { encoding: 'utf8', timeout: 120000 });
+    assert.strictEqual(v.status, 1, v.stdout + v.stderr);
+    assert.match(v.stdout, /^FAIL set: foo#2 ile foo\.run2#1/m);
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
