@@ -742,13 +742,18 @@ class OpenShellSession {
       settled = again.found === facts.found && again.digest === facts.digest && again.problem === facts.problem;
       facts = again;
     }
-    return { ...facts, settled, final };
+    // sandbox, sandboxId: kaydın ait olduğu kutu (biten girişimin kayıt dosyasıyla bağı; record-attribution.cjs).
+    return { ...facts, settled, final, sandbox: box.name, sandboxId: typeof box.id === 'string' ? box.id : null };
   }
 
   // agentArgs: başlatma betiğine verilen argümanlar (codex exec … ya da claude -p …); codexArgs eski adıdır.
   // onStart: model başlatılmadan hemen önce çağrılır (çağıran, sonraki hataları "model çalıştıktan sonra" sayar).
   // maxBuffer: adayın stdout ve stderr'inin toplamı için yakalama sınırı (run.cjs CAPTURE_MAX).
-  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work, onStart, maxBuffer }, holder) {
+  // onBox({ name, id }): aday kutusu açılıp doğrulandıktan sonra, içine hiçbir şey yüklenmeden ve aday başlatılmadan önce
+  // çağrılır (çağıran, kutunun adını girişimin kaydına kalıcı yazar: çalıştırıcı girişim sürerken durursa o kutunun
+  // istek kaydı girişime bağlanabilsin). id yalnızca denetim servisi bağlıyken okunur, yoksa null. onBox hata verirse
+  // aday başlatılmaz (kutu silinir): bağı yazılamayan bir girişim istek göndermez.
+  candidate({ fixture, prompt, agentArgs, codexArgs, readOnly, timeoutSec, work, onStart, onBox, maxBuffer }, holder) {
     const args = agentArgs || codexArgs;
     if (!Array.isArray(args)) return { envError: 'candidate arguments are missing' };
     let tree;
@@ -756,6 +761,7 @@ class OpenShellSession {
     const T = timeoutSec;
     const box = holder.box = this.create('candidate', true, T + 1800);
     if (box.error) return { envError: box.error };
+    if (onBox) onBox({ name: box.name, id: typeof box.id === 'string' ? box.id : null });
     const up = this.stageUpload(box, tree, 'work');
     if (up) return { envError: up };
     const mk = this.exec(box, [BIN.mkdir, '-p', SB_OUT, SB_HOME]);

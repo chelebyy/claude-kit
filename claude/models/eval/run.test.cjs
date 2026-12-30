@@ -3737,6 +3737,7 @@ test('OpenShell klasör dökümü, gerçek find ile: geçersiz UTF-8 baytlı far
 
 // --- Denetim servisinin bağlanması (--guard; varsayılan kapalı) ---
 const guardAttach = require('./guard-attach.cjs');
+const recordAttribution = require('./record-attribution.cjs');
 const GUARD_RULES = { version: 1, mode: 'enforce', routes: [{ id: 'responses', host: 'chatgpt.com', method: 'POST', path: '/backend-api/codex/responses', kind: 'model',
   response: 'openai-responses', body: { opaque: ['input'], paths: ['model'], pins: { model: ['${model}'] }, require: ['model'] } }] };
 // Sahte ortamda Linux'taki yol; kayıt dosyasının durulması beklenmez.
@@ -3862,7 +3863,11 @@ test('denetim servisi: eksik, adla bulunan ya da hiç olmayan kayıt yalnızca b
     const byName = go({ FAKE_OS_RECORD: 'by-name' });
     assert.deepStrictEqual([byName.pass, byName.requestRecord.found, byName.requestRecord.locatedBy], [true, true, 'name']);
     const none = go({ FAKE_OS_RECORD: 'none' });
-    assert.deepStrictEqual([none.pass, none.requestRecord], [true, { found: false, problem: 'not_found', settled: true, final: true }]);
+    // Kayıt bulunmasa da sonuç hangi kutunun kaydının arandığını taşır (sandbox, sandboxId: kaydın girişimle bağı).
+    const { sandbox: noneBox, sandboxId: noneId, ...noneFacts } = none.requestRecord;
+    assert.deepStrictEqual([none.pass, noneFacts], [true, { found: false, problem: 'not_found', settled: true, final: true }]);
+    assert.match(noneBox, /^mev-[0-9a-f]{10}-1$/);
+    assert.ok(typeof noneId === 'string' && noneId.length > 0);
     // Aday sandbox'ının silindiği doğrulanamadıysa kayıt hâlâ büyüyebilir: final false.
     const kept = go({ FAKE_OS_DELETE: 'fail-candidate' }, { deleteWaitMs: 300 });
     assert.deepStrictEqual([kept.requestRecord.found, kept.requestRecord.final], [true, false]);
@@ -3917,16 +3922,18 @@ test('denetim servisi: kayıt klasörü oturum açılırken yeniden sınanır; d
     // Her okumada değişen dosya: ilk okumadan sonra on okuma yapılır ve sonuç "durulmadı" diye işaretlenir.
     let reads = 0;
     guardAttach.readRecord = () => ({ found: true, digest: 'd' + (++reads) });
-    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, true), { found: true, digest: 'd11', settled: false, final: true });
+    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, true), { found: true, digest: 'd11', settled: false, final: true, sandbox: 'n', sandboxId: 'i' });
     assert.strictEqual(reads, 11);
     // Okuyucu hata verirse kayıt okunamadı sayılır; hata yukarı çıkmaz.
     guardAttach.readRecord = () => { throw new Error('beklenmeyen'); };
-    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, false), { found: false, problem: 'unreadable', settled: true, final: false });
+    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, false), { found: false, problem: 'unreadable', settled: true, final: false, sandbox: 'n', sandboxId: 'i' });
+    // Kimliği okunmamış kutu (denetim servisi bağlı değilken ya da kimlik metin değilken): sandboxId null.
+    assert.strictEqual(s.recordFacts({ name: 'n' }, false).sandboxId, null);
     // Klasör oturum açıldıktan sonra başka bir klasörle değiştirildiyse kayıt okunmaz.
     guardAttach.readRecord = saved;
     fs.renameSync(g.recordDir, g.recordDir + '-eski');
     fs.mkdirSync(g.recordDir, { mode: 0o700 });
-    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, true), { found: false, problem: 'folder_changed', settled: true, final: true });
+    assert.deepStrictEqual(s.recordFacts({ id: 'i', name: 'n' }, true), { found: false, problem: 'folder_changed', settled: true, final: true, sandbox: 'n', sandboxId: 'i' });
   } finally { guardAttach.readRecord = saved; env.cleanup(); g.cleanup(); }
 });
 
@@ -3988,8 +3995,20 @@ test('denetim servisi: uçtan uca çalıştırma (main): seçenekler özete ve a
     testHooks.registryPath = path.join(codexHome, 'registry.json');
     testHooks.platform = 'linux';
     testHooks.recordSettleMs = 0;
-    let given = null;
-    testHooks.openshellSession = o => { given = o; return env.make(o); };
+    let given = null, session = null;
+    // Aday başlatılırken diskteki özet: çalıştırıcı o anda dursaydı geride kalacak kayıt.
+    const atStart = [];
+    testHooks.openshellSession = o => {
+      given = o;
+      session = env.make(o);
+      const candidate = session.candidate.bind(session);
+      session.candidate = (opts, holder) => candidate({ ...opts, onStart: () => {
+        const d = fs.readdirSync(resultsRoot).filter(n => n !== 'runs.jsonl')[0];
+        atStart.push(JSON.parse(fs.readFileSync(path.join(resultsRoot, d, 'summary.json'), 'utf8')));
+        if (opts.onStart) opts.onStart();
+      } }, holder);
+      return session;
+    };
     process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
       '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', codexHome, '--tasks', set, '--results', resultsRoot,
       '--guard', 'eval-guard', '--guard-rules', g.file, '--guard-record-dir', g.recordDir];
@@ -4004,6 +4023,22 @@ test('denetim servisi: uçtan uca çalıştırma (main): seçenekler özete ve a
     assert.deepStrictEqual(s.environment.isolation.args.slice(-2), ['--disable', 'enable_request_compression']);
     assert.strictEqual(s.tasks[0].pass, true, JSON.stringify(s.tasks[0]));
     assert.deepStrictEqual([s.tasks[0].requestRecord.found, s.tasks[0].requestRecord.modelRequests], [true, { admitted: 1, unanswered: 0 }]);
+    // İstek kaydının girişime bağı: aday başlatılırken diskteki özet oturumun kimliğini ve aday kutusunu taşır (karartma
+    // bu alanlara dokunmaz); biten satır işareti taşımaz, kaydı aynı kutuyu gösterir. Okuyucu ikisini de dosyaya bağlar.
+    assert.strictEqual(atStart.length, 1);
+    const marker = atStart[0].tasks[0].attemptOpen;
+    // (Oturum, aday kutusundan önce kimlik okumak için bir kutu daha açar: sıra numarası 1 değildir.)
+    const boxName = marker.box.name;
+    assert.deepStrictEqual([marker.attempt, marker.runId], [1, session.runId]);
+    assert.ok(boxName.startsWith(`mev-${session.runId}-`) && recordAttribution.BOX_NAME_RE.test(boxName), boxName);
+    assert.ok(typeof marker.box.id === 'string' && marker.box.id.length > 0);
+    assert.ok(!('attemptOpen' in s.tasks[0]));
+    assert.deepStrictEqual([s.tasks[0].requestRecord.sandbox, s.tasks[0].requestRecord.sandboxId], [boxName, marker.box.id]);
+    const cut = recordAttribution.attribute(atStart[0], g.recordDir, { modelRoutes: g.guard.rules.modelRoutes });
+    assert.deepStrictEqual(cut.interrupted.map(x => [x.id, x.status, x.file, x.facts.modelRequests]), [['fix-pagination', 'read', `${marker.box.id}.jsonl`, { admitted: 1, unanswered: 0 }]]);
+    const done = recordAttribution.attribute(s, g.recordDir, { modelRoutes: g.guard.rules.modelRoutes });
+    assert.deepStrictEqual([done.interrupted, done.rowOnly, done.unattributed, done.runIds], [[], [], [], [session.runId]]);
+    assert.deepStrictEqual(done.finished, [{ id: 'fix-pagination', run: 1, at: 'row', sandbox: boxName, file: `${marker.box.id}.jsonl` }]);
     // Aday komutunda sıkıştırmayı kapatan bayrak var.
     // (Kimlik okunurken başlatıcının özeti de alınır; aday komutu, modelin adını taşıyan çağrıdır.)
     const start = sub(env.calls(), 'exec').find(c => c.includes(osb.IMAGE_START) && c.includes('gpt-fake-model'));
@@ -4305,4 +4340,166 @@ test('yarım yazılmış özetle çalıştırma durur: ölçülmüş denemeler y
     assert.strictEqual(s.starts().length, 1, 'aday yeniden başlatılmadı');
     assert.ok(!fs.existsSync(path.join(s.out, '.lock')));
   } finally { s.cleanup(); }
+});
+
+// --- İstek kaydının girişime bağı (2026-12-30) ---
+// Ölçüm sözleşmesi 11.3/10, "İstek kaydıyla": yarıda kesilen girişimin kaydı o girişime atfedilebilsin diye çalıştırıcı
+// oturumun kimliğini ve aday kutusunu girişimin işaretine, aday başlamadan önce yazar. Okuyan: record-attribution.cjs.
+const RUN_X = '0123456789';
+
+test('runTrial: işaret oturumun kimliğini taşır; aday kutusu açılınca kutu, aday başlamadan önce işarete yazılır', () => {
+  const writes = [], order = [];
+  const { result, results } = runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), runId: RUN_X,
+    runOnce: hooks => { order.push('box'); hooks.onBox({ name: `mev-${RUN_X}-1`, id: 'box-1' }); order.push('start'); return { id: 't', run: 1, pass: true }; },
+    persist: rows => { order.push('write'); writes.push(JSON.parse(JSON.stringify(rows))); } });
+  assert.deepStrictEqual(order, ['write', 'box', 'write', 'start', 'write']);
+  assert.deepStrictEqual(writes[0], [{ id: 't', run: 1, pass: null, trialStartedAt: T0, attemptOpen: { attempt: 1, startedAt: T0, runId: RUN_X } }]);
+  assert.deepStrictEqual(writes[1], [{ id: 't', run: 1, pass: null, trialStartedAt: T0, attemptOpen: { attempt: 1, startedAt: T0, runId: RUN_X, box: { name: `mev-${RUN_X}-1`, id: 'box-1' } } }]);
+  // Biten denemenin satırı işaret taşımaz.
+  assert.ok(!('attemptOpen' in result) && !('attemptOpen' in results[0]));
+  // Oturum kimliği olmayan arka uçta (yerel) işaret eskisi gibidir.
+  const plain = [];
+  runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), runOnce: () => ({ id: 't', run: 1, pass: true }), persist: rows => plain.push(JSON.parse(JSON.stringify(rows))) });
+  assert.deepStrictEqual(plain[0][0].attemptOpen, { attempt: 1, startedAt: T0 });
+  // Biçimi beklenmeyen oturum kimliğiyle hiçbir şey yazılmaz ve aday başlatılmaz.
+  for (const bad of ['', 'x', '012345678', '01234567890', '012345678G', 7, {}, `${RUN_X}\n`]) {
+    let touched = 0;
+    assert.throws(() => runModule.runTrial({ results: [], task: { id: 't', run: 1 }, runId: bad, runOnce: () => { touched++; return { id: 't', run: 1, pass: true }; }, persist: () => { touched++; } }),
+      /runId beklenmeyen biçimde/, JSON.stringify(bad));
+    assert.strictEqual(touched, 0);
+  }
+});
+
+test('runTrial: ikinci girişimin işareti kendi kutusunu taşır; ilk girişimin kaydı satırda kalır', () => {
+  const writes = [];
+  let calls = 0;
+  const first = { found: true, sandbox: `mev-${RUN_X}-1`, sandboxId: 'box-1' };
+  const { result } = runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), runId: RUN_X, persist: rows => writes.push(JSON.parse(JSON.stringify(rows))),
+    runOnce: hooks => {
+      const n = ++calls;
+      hooks.onBox({ name: `mev-${RUN_X}-${n === 1 ? 1 : 3}`, id: `box-${n === 1 ? 1 : 3}` });
+      return n === 1 ? { id: 't', run: 1, pass: false, timedOut: true, requestRecord: first } : { id: 't', run: 1, pass: true, requestRecord: { found: true, sandbox: `mev-${RUN_X}-3`, sandboxId: 'box-3' } };
+    } });
+  // Yazımlar: işaret, kutulu işaret, ilk girişimin sonucu, ikinci işaret, ikinci kutulu işaret, son satır.
+  assert.strictEqual(writes.length, 6);
+  assert.deepStrictEqual(writes[1][0].attemptOpen.box, { name: `mev-${RUN_X}-1`, id: 'box-1' });
+  assert.ok(!('attemptOpen' in writes[2][0]));
+  assert.deepStrictEqual(writes[3][0].attemptOpen, { attempt: 2, startedAt: '2026-12-30T10:00:02.000Z', runId: RUN_X });
+  assert.deepStrictEqual(writes[4][0].attemptOpen, { attempt: 2, startedAt: '2026-12-30T10:00:02.000Z', runId: RUN_X, box: { name: `mev-${RUN_X}-3`, id: 'box-3' } });
+  // İkinci girişim sürerken özet: satır ilk girişimin kaydını, işaret ikinci girişimin kutusunu taşır; okuyucu ikisini ayırır.
+  assert.deepStrictEqual(writes[4][0].requestRecord, first);
+  assert.deepStrictEqual(recordAttribution.attemptsOf({ tasks: writes[4] }).map(a => [a.at, a.interrupted, a.box.name]),
+    [['row (first attempt)', false, `mev-${RUN_X}-1`], ['row', true, `mev-${RUN_X}-3`]]);
+  assert.deepStrictEqual(recordAttribution.attemptsOf({ tasks: [result] }).map(a => [a.at, a.interrupted, a.box.name]),
+    [['row.timeoutRetries[0]', false, `mev-${RUN_X}-1`], ['row', false, `mev-${RUN_X}-3`]]);
+});
+
+test('runTrial: biçimi beklenmeyen ya da başka bir oturumun kutu adı işarete yazılmaz ve aday başlatılmaz; sade olmayan kimlik yazılmaz', () => {
+  for (const bad of [{ name: 'kutu', id: 'i' }, { name: `mev-${RUN_X}-0`, id: 'i' }, { name: `mev-${RUN_X}-1\n`, id: 'i' }, { name: 'mev-9999999999-1', id: 'i' }, { id: 'i' }, null, { name: 7 }]) {
+    const writes = [];
+    let started = false;
+    assert.throws(() => runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), runId: RUN_X, persist: rows => writes.push(JSON.parse(JSON.stringify(rows))),
+      runOnce: hooks => { hooks.onBox(bad); started = true; return { id: 't', run: 1, pass: true }; } }), /aday kutusunun adı girişimin kaydına yazılamadı/, JSON.stringify(bad));
+    assert.strictEqual(started, false);
+    assert.strictEqual(writes.length, 1);
+    assert.ok(!('box' in writes[0][0].attemptOpen));
+  }
+  // Kimlik: kısa, boşluksuz, yazdırılabilir ASCII değilse yazılmaz; bağ adla kalır.
+  for (const [id, want] of [['a b', null], ['x'.repeat(201), null], ['kimlik-ı', null], ['', null], [7, null], [undefined, null], ['57f8daf9-d5a5-488d-9782-732cb2af2499', '57f8daf9-d5a5-488d-9782-732cb2af2499'], ['a/b:c', 'a/b:c']]) {
+    const writes = [];
+    runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), runId: RUN_X, persist: rows => writes.push(JSON.parse(JSON.stringify(rows))),
+      runOnce: hooks => { hooks.onBox({ name: `mev-${RUN_X}-2`, id }); return { id: 't', run: 1, pass: true }; } });
+    assert.deepStrictEqual(writes[1][0].attemptOpen.box, { name: `mev-${RUN_X}-2`, id: want }, JSON.stringify(id));
+  }
+});
+
+test('OpenShell: aday kutusu, içine bir şey yüklenmeden ve aday başlatılmadan önce bildirilir; sonuçtaki kayıt aynı kutuyu gösterir', () => {
+  const g = guardSetup();
+  const env = osEnv({ ...GUARD_LINUX, guard: g.guard });
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  try {
+    withEnv({ FAKE_MODE: 'fix', FAKE_OS_RECORD_DIR: g.recordDir }, () => {
+      const seen = [];
+      const r = evaluate({ ...osArgs(env.session), ...GUARD_ARGS }, load('fix-pagination'), outDir, { onBox: box => {
+        seen.push({ box, creates: created(env.entries()).length, uploads: sub(env.calls(), 'upload').length, execs: sub(env.calls(), 'exec').length, records: fs.readdirSync(g.recordDir).length });
+      } });
+      assert.strictEqual(r.pass, true, JSON.stringify(r));
+      // Bir kez, aday kutusu için (kontrol kutusu bildirilmez); o anda kutu açılmış, hiçbir şey yüklenmemiş, aday başlamamış.
+      assert.strictEqual(seen.length, 1);
+      assert.deepStrictEqual([seen[0].creates, seen[0].uploads, seen[0].records], [1, 0, 0]);
+      assert.ok(!sub(env.calls(), 'exec').slice(0, seen[0].execs).some(c => c.includes(osb.IMAGE_START)), 'aday bildirimden önce başlatılmadı');
+      assert.match(seen[0].box.name, recordAttribution.BOX_NAME_RE);
+      assert.strictEqual(seen[0].box.name, `mev-${env.session.runId}-1`);
+      assert.ok(typeof seen[0].box.id === 'string' && seen[0].box.id.length > 0);
+      assert.deepStrictEqual([r.requestRecord.sandbox, r.requestRecord.sandboxId], [seen[0].box.name, seen[0].box.id]);
+      // Kutunun kayıt dosyası kimliğinden adlanır: bağ dosyayı gösterir.
+      assert.deepStrictEqual(fs.readdirSync(g.recordDir), [`${seen[0].box.id}.jsonl`]);
+    });
+    // Bildirim hata verirse (bağ yazılamadı) aday başlatılmaz, kutu silinir ve kayıt dosyası oluşmaz.
+    fs.rmSync(path.join(g.recordDir, fs.readdirSync(g.recordDir)[0]));
+    withEnv({ FAKE_MODE: 'fix', FAKE_OS_RECORD_DIR: g.recordDir }, () => {
+      const before = sub(env.calls(), 'exec').filter(c => c.includes(osb.IMAGE_START)).length;
+      const r = evaluate({ ...osArgs(env.session), ...GUARD_ARGS }, load('fix-pagination'), outDir, { onBox: () => { throw new Error('özet yazılamadı'); } });
+      assert.strictEqual(r.pass, null);
+      assert.match(r.error, /özet yazılamadı/);
+      assert.ok(!r.errorAfterModel);
+      assert.strictEqual(sub(env.calls(), 'exec').filter(c => c.includes(osb.IMAGE_START)).length, before);
+      assert.deepStrictEqual(fs.readdirSync(g.recordDir), []);
+      assert.deepStrictEqual(env.boxes(), []);
+    });
+    // Denetim servisi bağlı değilken kimlik okunmaz: bildirim adı taşır, kimlik null'dır.
+    const plain = osEnv(GUARD_LINUX);
+    try {
+      withEnv({ FAKE_MODE: 'fix' }, () => {
+        const seen = [];
+        evaluate(osArgs(plain.session), load('fix-pagination'), outDir, { onBox: box => seen.push(box) });
+        assert.deepStrictEqual(seen, [{ name: `mev-${plain.session.runId}-1`, id: null }]);
+      });
+    } finally { plain.cleanup(); }
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    env.cleanup();
+    g.cleanup();
+  }
+});
+
+test('yarıda kesilen girişim uçtan uca: çalıştırıcı adaydan sonra durursa özetteki işaret kaydı o girişime bağlar', () => {
+  const g = guardSetup();
+  const env = osEnv({ ...GUARD_LINUX, guard: g.guard });
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  const routes = { modelRoutes: g.guard.rules.modelRoutes };
+  try {
+    withEnv({ FAKE_MODE: 'fix', FAKE_OS_RECORD_DIR: g.recordDir, FAKE_OS_RECORD: 'unanswered' }, () => {
+      const a = { ...osArgs(env.session), ...GUARD_ARGS };
+      const task = load('fix-pagination');
+      const writes = [];
+      const crash = new Error('süreç öldü');
+      // Aday koşar (kayıt dosyası yazılır), sonra çalıştırıcı sonucu yazamadan durur: özette yalnızca işaret kalır.
+      assert.throws(() => runModule.runTrial({ results: [], task, runId: env.session.runId, persist: rows => writes.push(JSON.parse(JSON.stringify(rows))),
+        runOnce: hooks => { evaluate(a, task, outDir, hooks); throw crash; } }), e => e === crash);
+      assert.strictEqual(writes.length, 2);
+      const summary = { model: 'gpt-fake', effort: 'low', tasks: writes[1] };
+      const box = summary.tasks[0].attemptOpen.box;
+      assert.deepStrictEqual([summary.tasks[0].attemptOpen.runId, box.name], [env.session.runId, `mev-${env.session.runId}-1`]);
+      const out = recordAttribution.attribute(summary, g.recordDir, routes);
+      assert.deepStrictEqual([out.problem, out.unreadInterrupted, out.rowOnly, out.unattributed], [null, 0, [], []]);
+      assert.deepStrictEqual(out.interrupted.map(x => [x.id, x.status, x.read, x.file, x.facts.locatedBy, x.facts.modelRequests]),
+        [['fix-pagination', 'read', true, `${box.id}.jsonl`, 'id', { admitted: 1, unanswered: 1 }]]);
+      // Çalıştırıcı işaret ile kutunun yazımı arasında durduysa (ilk yazım): bağ yoktur, kayıt o girişime okunmuş
+      // sayılmaz; ama aynı oturumun kaydı olduğu kutu adından anlaşılır ve satıra atfedilir.
+      const early = recordAttribution.attribute({ tasks: writes[0] }, g.recordDir, routes);
+      assert.deepStrictEqual(early.interrupted.map(x => [x.status, x.reason, x.read]), [['no_link', 'box_not_recorded', false]]);
+      assert.strictEqual(early.unreadInterrupted, 1);
+      assert.deepStrictEqual(early.rowOnly.map(x => [x.file, x.sandbox, x.facts.modelRequests]), [[`${box.id}.jsonl`, box.name, { admitted: 1, unanswered: 1 }]]);
+      // Kayıt dosyası yoksa girişim okunmamış sayılır ("istek yok" değil).
+      fs.rmSync(path.join(g.recordDir, `${box.id}.jsonl`));
+      const gone = recordAttribution.attribute(summary, g.recordDir, routes);
+      assert.deepStrictEqual(gone.interrupted.map(x => [x.status, x.read, 'facts' in x]), [['not_found', false, false]]);
+      assert.strictEqual(gone.unreadInterrupted, 1);
+    });
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    env.cleanup();
+    g.cleanup();
+  }
 });

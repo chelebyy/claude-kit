@@ -1,0 +1,183 @@
+'use strict';
+// İstek kaydı dosyalarının bir sonuç özetinin satırına (model ve efor) ve girişimlerine atfı (ölçüm sözleşmesi, 11. bölüm,
+// 3. alt bölüm, 10. madde, "İstek kaydıyla"; 15. bölüm, 10. açık madde).
+//
+// Kullanım: node claude/models/eval/record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü>
+//           [--guard-rules <kural-dosyası>]
+// Çıktı JSON'dur ve yerel yol taşımaz. Ağ ve alt süreç yoktur; hiçbir dosya yazılmaz.
+//
+// Bağ: çalıştırıcı (run.cjs runTrial) OpenShell arka ucunda her girişimin işaretine oturumun kimliğini (runId) ve, aday
+// kutusu açılınca, kutunun adını ve kimliğini yazar (attemptOpen.box); biten girişimin sayıları da kutusunu taşır
+// (requestRecord.sandbox, sandboxId). Kutu adları mev-<runId>-<sıra> biçimindedir; kayıt dosyası kutunun kimliğinden
+// adlanır ve satırları kutunun adını taşır (guard/record.cjs).
+//
+// Bu modül yalnızca atfeder ve sayar (guard-attach.cjs readRecord): bir kaydın eksik ya da kurala aykırı olup olmadığına,
+// bir denemenin nasıl okunacağına ve hiçbir öneriye karar vermez. Kapalı başarısız olur: bağı olmayan, dosyası
+// bulunamayan, birden çok dosyaya uyan ya da başka bir kutunun satırlarını taşıyan kayıt "okunmadı" sayılır, "istek yok"
+// diye değil.
+//
+// Sınırlar: özet de kayıt klasörü de sınavı yöneten oturumun yazabildiği yerdedir (sözleşme, "Kalan", (a)); bu modül
+// onların doğruluğunu kanıtlamaz. Bağ taşımayan (bu alanlardan önce yazılmış) işaretlerin kaydı hiçbir girişime
+// bağlanamaz. Çalıştırıcı işareti yazdıktan sonra, kutunun adını yazamadan durduysa işaret kutu taşımaz: o girişimin
+// kaydı da bağlanamaz (aday o anda başlamamıştır; kutu açıldıysa kaydı varsa satıra atfedilmiş olarak listelenir).
+const fs = require('fs');
+const path = require('path');
+const guardAttach = require('./guard-attach.cjs');
+
+// openshell.cjs create: 'mev-' + runId (10 onaltılık basamak) + '-' + sıra.
+const BOX_NAME_RE = /^mev-([0-9a-f]{10})-([1-9][0-9]{0,8})$/;
+const RUN_ID_RE = /^[0-9a-f]{10}$/;
+// Kutu kimliği: kısa, boşluksuz, yazdırılabilir ASCII (run.cjs boxLink ile aynı sınır).
+const ID_RE = /^[\x21-\x7e]{1,200}$/;
+
+const isObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const runIdOf = name => { const m = typeof name === 'string' ? BOX_NAME_RE.exec(name) : null; return m ? m[1] : null; };
+const validId = id => (typeof id === 'string' && ID_RE.test(id) ? id : null);
+const validName = name => (typeof name === 'string' && BOX_NAME_RE.test(name) ? name : null);
+
+// Bir özetin girişimleri, kayıt bağlarıyla. Her satır ve previousAttempts altındaki her eski satır şunları verir:
+// - timeoutRetries altındaki her girişim: bitmiş (süre aşımına düşen ilk girişim).
+// - attemptOpen taşıyan satır: yarıda kesilen girişim (bağı işaretten). Böyle bir satırın requestRecord alanı, varsa,
+//   süre aşımına düşen ilk girişiminindir (runTrial ara satırı): ayrı, bitmiş bir girişim olarak sayılır.
+// - attemptOpen taşımayan satır: bitmiş girişim (bağı requestRecord'dan; kayıt yoksa bağ da yoktur).
+// Dönen her girişim: { id, run, at, interrupted, attempt?, startedAt?, runId, box: { name, id } | null }.
+function attemptsOf(summary) {
+  const out = [];
+  const rows = isObj(summary) && Array.isArray(summary.tasks) ? summary.tasks : [];
+  const finished = (trial, at, x) => {
+    const rec = isObj(x.requestRecord) ? x.requestRecord : null;
+    const name = rec ? validName(rec.sandbox) : null;
+    out.push({ ...trial, at, interrupted: false, ...(typeof x.startedAt === 'string' ? { startedAt: x.startedAt } : {}),
+      runId: runIdOf(name), box: name ? { name, id: validId(rec.sandboxId) } : null });
+  };
+  for (const row of rows) {
+    if (!isObj(row)) continue;
+    const trial = { id: row.id, run: row.run || 1 };
+    const each = [row, ...(Array.isArray(row.previousAttempts) ? row.previousAttempts : [])];
+    each.forEach((x, k) => {
+      if (!isObj(x)) return;
+      const at = k === 0 ? 'row' : `previousAttempts[${k - 1}]`;
+      (Array.isArray(x.timeoutRetries) ? x.timeoutRetries : []).forEach((t, j) => { if (isObj(t)) finished(trial, `${at}.timeoutRetries[${j}]`, t); });
+      if (x.attemptOpen) {
+        if (isObj(x.requestRecord)) finished(trial, `${at} (first attempt)`, x);
+        const m = isObj(x.attemptOpen) ? x.attemptOpen : {};
+        const name = isObj(m.box) ? validName(m.box.name) : null;
+        const marked = typeof m.runId === 'string' && RUN_ID_RE.test(m.runId) ? m.runId : null;
+        out.push({ ...trial, at, interrupted: true, ...(Number.isInteger(m.attempt) ? { attempt: m.attempt } : {}),
+          ...(typeof m.startedAt === 'string' ? { startedAt: m.startedAt } : {}),
+          // İşaretin runId alanı ile kutu adındaki kimlik ayrışıyorsa bağ çelişkilidir (aşağıda "conflict").
+          runId: marked || runIdOf(name), box: name ? { name, id: validId(m.box.id) } : null,
+          ...(marked && name && runIdOf(name) !== marked ? { mismatch: true } : {}),
+          // Kutu alanı var ama beklenen biçimde değilse bağ yok sayılır ve bu ayrıca söylenir.
+          ...(isObj(m.box) && !name ? { badBox: true } : {}) });
+      } else finished(trial, at, x);
+    });
+  }
+  return out;
+}
+
+// summary: summary.json'ın içeriği. recordDir: denetim servisinin kayıt klasörü (guard-attach.cjs recordDirState'ten
+// geçmiş yol). modelRoutes: kuraldaki model yollarının kimlikleri (verilmezse model isteği sayıları sıfır kalır).
+// dirState: recordDirState'in döndürdüğü klasör kimliği; verilirse her kayıt okunurken klasörün aynı klasör olduğu
+// yeniden sınanır (değiştiyse o kayıt okunmamış sayılır: folder_changed).
+// Dönüş:
+//   problem: kayıt klasörü listelenemediyse nedeni (unreadable, too_many_files); o zaman hiçbir kayıt okunmuş sayılmaz.
+//   runIds: özetin bağ taşıyan çalıştırmalarının kimlikleri.
+//   interrupted: yarıda kesilen her girişim: { id, run, at, attempt?, startedAt?, runId, box, status, read, file?, facts? }.
+//     status: read | no_link (reason: old_format, box_not_recorded, bad_box) | conflict (reason) | not_found | ambiguous |
+//     unreadable | too_large | too_many_files | folder_changed. read yalnızca status read iken true'dur.
+//   finished: biten girişimlerin bağlı olduğu kayıt dosyaları: { id, run, at, sandbox, file | null, problem? } (sayıları
+//     özetteki requestRecord'dadır; burada yeniden okunmaz). problem: not_found, ambiguous, conflict ...
+//   rowOnly: bu özetin bir çalıştırmasına ait olduğu kutu adından anlaşılan, ama hiçbir girişime bağlanamayan (ya da bir
+//     girişime bağlanması çelişkili ya da okunamamış olan) kayıt dosyaları: { file, sandbox, runId, facts } (sözleşme (a):
+//     satıra atfedilir ve okunur; facts.found false olabilir).
+//   unattributed: bu özetin hiçbir çalıştırmasına bağlanamayan kayıt dosyaları: { file, sandbox | null } (başka bir satırın
+//     ya da bağ taşımayan eski bir çalıştırmanın olabilir).
+//   unreadInterrupted: read olmayan yarıda kesilmiş girişimlerin sayısı.
+function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
+  const attempts = attemptsOf(summary);
+  const runIds = [...new Set(attempts.map(a => a.runId).filter(Boolean))].sort();
+  const listed = guardAttach.listRecords(recordDir);
+  const strip = a => { const { mismatch, badBox, interrupted, ...rest } = a; return rest; };
+  if (listed.problem) {
+    const interrupted = attempts.filter(a => a.interrupted).map(a => ({ ...strip(a), status: listed.problem, read: false }));
+    return { problem: listed.problem, runIds, interrupted, finished: [], rowOnly: [], unattributed: [], unreadInterrupted: interrupted.length };
+  }
+  const owner = new Map(listed.files.map(f => [f.file, f.sandbox]));
+  // Her bağlı girişimin dosyası (locate: önce kimlikten türeyen ad, yoksa sahibi o kutu olan tek dosya).
+  const located = attempts.map(a => (a.box ? guardAttach.locate(recordDir, a.box, listed) : null));
+  const fileOf = i => (located[i] && located[i].file ? path.basename(located[i].file) : null);
+  const claims = new Map();
+  attempts.forEach((a, i) => { const f = fileOf(i); if (f) claims.set(f, [...(claims.get(f) || []), i]); });
+  // Aynı kutuyu gösteren iki kayıt (ör. ara satırda ve timeoutRetries altında aynı ilk girişim) tek bağdır; aynı dosyaya
+  // farklı kutularla ulaşan iki girişim çelişkidir.
+  const contested = f => new Set((claims.get(f) || []).map(i => attempts[i].box.name)).size > 1;
+
+  // Kimlikten bulunan dosyanın sahibi de o kutu olmalı: başka bir kutunun kaydı bu girişime yazılmasın. Sahibi okunamayan
+  // (ad taşıyan satırı olmayan) dosya kimliğiyle kabul edilir.
+  const foreign = (f, a) => owner.get(f) !== undefined && owner.get(f) !== a.box.name;
+  // Bir girişime bağlanmış sayılan dosyalar; kalanlar aşağıda satıra atfedilir ya da "bağlanamayan" diye listelenir.
+  const consumed = new Set();
+  const interrupted = [];
+  const finished = [];
+  attempts.forEach((a, i) => {
+    if (!a.interrupted) {
+      if (!a.box) return;
+      const f = fileOf(i);
+      const problem = !f ? located[i].problem : contested(f) || foreign(f, a) ? 'conflict' : null;
+      if (!problem) consumed.add(f);
+      finished.push({ id: a.id, run: a.run, at: a.at, sandbox: a.box.name, file: problem ? null : f, ...(problem ? { problem } : {}) });
+      return;
+    }
+    const base = strip(a);
+    const unread = (status, reason) => interrupted.push({ ...base, status, ...(reason ? { reason } : {}), read: false });
+    if (a.mismatch) return unread('conflict', 'run_id_differs_from_box_name');
+    if (!a.box) return unread('no_link', a.badBox ? 'bad_box' : a.runId ? 'box_not_recorded' : 'old_format');
+    const f = fileOf(i);
+    if (!f) return unread(located[i].problem);
+    if (contested(f)) return unread('conflict', 'file_claimed_by_another_box');
+    if (foreign(f, a)) return unread('conflict', 'file_belongs_to_another_box');
+    const facts = guardAttach.readRecord(recordDir, { id: a.box.id || undefined, name: a.box.name, modelRoutes, dirState });
+    if (!facts.found) return unread(facts.problem || 'unreadable');
+    if (facts.otherSandbox > 0) return unread('conflict', 'lines_from_another_box');
+    consumed.add(f);
+    interrupted.push({ ...base, status: 'read', read: true, file: f, facts });
+  });
+
+  const rowOnly = [];
+  const unattributed = [];
+  for (const f of listed.files) {
+    if (consumed.has(f.file)) continue;
+    const rid = runIdOf(f.sandbox);
+    if (rid && runIds.includes(rid)) {
+      rowOnly.push({ file: f.file, sandbox: f.sandbox, runId: rid,
+        facts: guardAttach.readRecord(recordDir, { id: f.file.slice(0, -'.jsonl'.length), name: f.sandbox, modelRoutes, dirState }) });
+    } else unattributed.push({ file: f.file, sandbox: typeof f.sandbox === 'string' ? f.sandbox.slice(0, 80) : null });
+  }
+  return { problem: null, runIds, interrupted, finished, rowOnly, unattributed, unreadInterrupted: interrupted.filter(x => !x.read).length };
+}
+
+function main(argv) {
+  let dir, recordDir, rulesFile;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--guard-record-dir') recordDir = argv[++i];
+    else if (argv[i] === '--guard-rules') rulesFile = argv[++i];
+    else if (argv[i].startsWith('--') || dir !== undefined) throw new Error('kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>]');
+    else dir = argv[i];
+  }
+  if (dir === undefined || typeof recordDir !== 'string') throw new Error('kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>]');
+  const state = guardAttach.recordDirState(recordDir);
+  if (state.problem) throw new Error('--guard-record-dir: ' + state.problem);
+  let summary;
+  try { summary = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8')); } catch (e) { throw new Error('summary.json okunamadı (' + (e.code || 'JSON') + ')'); }
+  if (!isObj(summary)) throw new Error('summary.json bir nesne değil');
+  const modelRoutes = rulesFile === undefined ? [] : guardAttach.loadRules(rulesFile, { model: summary.model, effort: summary.effort }).modelRoutes;
+  const out = attribute(summary, state.path, { modelRoutes, dirState: state });
+  console.log(JSON.stringify({ model: summary.model, effort: summary.effort, rules: rulesFile !== undefined, ...out }, null, 2));
+}
+
+if (require.main === module) {
+  try { main(process.argv.slice(2)); } catch (e) { console.error(`record-attribution: ${e.message}`); process.exit(1); }
+}
+
+module.exports = { BOX_NAME_RE, attemptsOf, attribute, main };

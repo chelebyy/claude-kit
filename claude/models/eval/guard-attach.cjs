@@ -221,34 +221,46 @@ const parseLine = text => { try { const j = JSON.parse(text); return isObj(j) ? 
 // O sandbox'ın kayıt dosyası: önce kimliğinden türeyen ad (<kimlik>.jsonl). Bulunamazsa ilk satırındaki sandbox adı
 // bu kutunun adı olan tek dosya aranır (servisin dosya adında kullandığı kimliğin gateway'in bildirdiğiyle aynı olduğu
 // canlı görülmedi). Kutu adları koşuya özgü ve rastgeledir.
-function locate(dir, { id, name }) {
+// listed: önceden alınmış bir listRecords sonucu (verilmezse klasör burada listelenir); çok girişimi aynı klasörde arayan
+// okuyucu klasörü her girişim için yeniden taramasın.
+function locate(dir, { id, name }, listed) {
   if (typeof id === 'string' && id) {
     // Servisin dosya adı kuralı (guard/record.cjs fileFor): güvenli karakterler değilse kimliğin özeti.
     const base = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ? id : 'id-' + sha256(id).slice(0, 32);
     const f = path.join(dir, base + '.jsonl');
     try { if (fs.lstatSync(f).isFile()) return { file: f, by: 'id' }; } catch { /* aşağıda adla aranır */ }
   }
-  let names;
-  try { names = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl')); } catch { return { problem: 'unreadable' }; }
-  if (names.length > SCAN_MAX_FILES) return { problem: 'too_many_files' };
-  const hits = [];
-  for (const n of names) {
-    const head = readPlain(path.join(dir, n), FIRST_LINE_MAX, true);
-    if (!head || !head.buf) continue;
-    // Sandbox adını taşıyan ilk satıra bakılır (eski biçimli bir istek sonu satırı ad taşımaz).
-    const text = head.buf.toString('utf8');
-    let owner;
-    for (let from = 0; from < text.length && owner === undefined;) {
-      let to = text.indexOf('\n', from);
-      if (to < 0) to = text.length;
-      const j = parseLine(text.slice(from, to));
-      if (j && typeof j.sandbox === 'string') owner = j.sandbox;
-      from = to + 1;
-    }
-    if (owner === name) hits.push(n);
-  }
-  if (hits.length === 1) return { file: path.join(dir, hits[0]), by: 'name' };
+  const all = listed || listRecords(dir);
+  if (all.problem) return { problem: all.problem };
+  const hits = all.files.filter(f => f.sandbox === name);
+  if (hits.length === 1) return { file: path.join(dir, hits[0].file), by: 'name' };
   return { problem: hits.length ? 'ambiguous' : 'not_found' };
+}
+
+// Bir kayıt dosyasının sahibi: sandbox adını taşıyan ilk satırdaki ad (eski biçimli bir istek sonu satırı ad taşımaz).
+// Dosyanın yalnızca başı okunur; okunamayan ya da ad taşımayan dosyada undefined.
+function ownerOf(file) {
+  const head = readPlain(file, FIRST_LINE_MAX, true);
+  if (!head || !head.buf) return undefined;
+  const text = head.buf.toString('utf8');
+  for (let from = 0; from < text.length;) {
+    let to = text.indexOf('\n', from);
+    if (to < 0) to = text.length;
+    const j = parseLine(text.slice(from, to));
+    if (j && typeof j.sandbox === 'string') return j.sandbox;
+    from = to + 1;
+  }
+  return undefined;
+}
+
+// Kayıt klasöründeki bütün kayıt dosyaları (<ad>.jsonl) ve sahipleri: { files: [{ file, sandbox }] }; sandbox, sahibi
+// okunamayan dosyada undefined. Dosya adları sıralıdır. Klasör okunamıyorsa ya da dosya sayısı sınırı aşıyorsa
+// { problem } (unreadable, too_many_files): eksik bir liste "başka kayıt yok" diye okunmasın.
+function listRecords(dir) {
+  let names;
+  try { names = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl')).sort(); } catch { return { problem: 'unreadable' }; }
+  if (names.length > SCAN_MAX_FILES) return { problem: 'too_many_files' };
+  return { files: names.map(n => ({ file: n, sandbox: ownerOf(path.join(dir, n)) })) };
 }
 
 // Sayaç anahtarı kayıttan gelen bir metindir: kısaltılır, sayısı sınırlıdır ve nesnenin kendi alanı olarak tutulur.
@@ -341,4 +353,4 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   return out;
 }
 
-module.exports = { ENTRY, NAME_RE, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, canon };
+module.exports = { ENTRY, NAME_RE, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, locate, listRecords, canon };
