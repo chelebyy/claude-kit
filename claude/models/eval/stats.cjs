@@ -298,7 +298,10 @@ function approvalCheck(a, b, expected, opts = {}) {
   const cmp = pairedCompare(a.tasks, b.tasks, { gradesA: opts.gradesA, gradesB: opts.gradesB, graded: opts.graded, margin: APPROVAL.margin });
   if (cmp.excluded.length) reasons.push(`dışarıda kalan görevler: ${cmp.excluded.join(', ')}`);
   if (!cmp.ci || !(cmp.ci[0] > -APPROVAL.margin)) reasons.push(`aralığın alt ucu ${cmp.ci ? cmp.ci[0] : 'yok'} (-${APPROVAL.margin}'in üstünde olmalı)`);
-  const n = x => (Array.isArray(x.timeoutRetries) ? x.timeoutRetries.length : 0);
+  // Yinelenen süre aşımları: timeoutRetries altındaki ilk girişimler ve, çalıştırıcı iki girişimin arasında ya da
+  // ikincisi sürerken durduysa, kendi satırı olarak yazılmış ilk girişim (run.cjs runTrial: timeoutUnmeasured; satırın
+  // kendisi ya da previousAttempts altında). Bir girişim iki yerde birden durmaz (run.cjs), iki kez sayılmaz.
+  const n = x => (Array.isArray(x.timeoutRetries) ? x.timeoutRetries.length : 0) + (x.timeoutUnmeasured === true ? 1 : 0);
   const retries = s => s.tasks.reduce((sum, r) => sum + n(r) + (r.previousAttempts || []).reduce((t, p) => t + n(p), 0), 0);
   // Yarıda kesilen girişimler: başlamış ama sonucu yazılmamış girişimlerin sayısı (run.cjs runTrial: attemptOpen işareti;
   // çalıştırıcı girişim sürerken durmuştur). Yalnızca bilgi içindir: böyle bir girişimin nasıl sayılacağı yazılı

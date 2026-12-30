@@ -1,5 +1,6 @@
 'use strict';
-// run.test.cjs için: run.cjs'i ayrı bir süreçte, sahte claude ile çalıştırır. Süreç böylece gerçekten öldürülebilir
+// run.test.cjs için: run.cjs'i ayrı bir süreçte, sahte claude ve sahte codex (kontrol sandbox'ı) ile çalıştırır;
+// gerçek Codex ya da Claude çağrılmaz. Süreç böylece gerçekten öldürülebilir
 // (dışarıdan SIGKILL ya da RUN_CHILD_DIE_AT_WRITE ile kendi kendine) ve geride kalan kayıt sınanır.
 // Argümanlar run.cjs'inkilerdir. Ortam:
 //   RUN_CHILD_REGISTRY: model kaydı dosyası (testHooks.registryPath).
@@ -8,6 +9,7 @@
 const path = require('path');
 const run = require('./run.cjs');
 
+run.testHooks.codexCommand = () => ({ cmd: process.execPath, pre: [path.join(__dirname, 'fake-codex.test-helper.cjs')] });
 run.testHooks.claudeCommand = () => ({ cmd: process.execPath, pre: [path.join(__dirname, 'fake-claude.test-helper.cjs')] });
 run.testHooks.registryPath = process.env.RUN_CHILD_REGISTRY;
 const dieAt = Number(process.env.RUN_CHILD_DIE_AT_WRITE) || 0;
