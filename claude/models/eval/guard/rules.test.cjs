@@ -14,7 +14,7 @@ const claudeRoute = () => ({ id: 'messages', host: 'api.anthropic.com', method: 
     require: ['model', 'output_config.effort', 'messages'], observe: ['model', 'output_config.effort', 'tools[].name'] } });
 const spec = (over = {}) => ({ version: 1, mode: 'enforce', routes: [claudeRoute(),
   { id: 'settings', host: 'api.anthropic.com', method: 'GET', path: '/api/claude_code/settings', kind: 'side' },
-  { id: 'metrics', host: 'api.anthropic.com', method: 'POST', path: '/api/metrics', kind: 'side', body: 'any' }], ...over });
+  { id: 'metrics', host: 'api.anthropic.com', method: 'POST', path: '/api/metrics', kind: 'side' }], ...over });
 const body = (over = {}) => ({ model: 'model-a', max_tokens: 1000, stream: true, output_config: { effort: 'medium' },
   messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', anything: { 'a.b': 1 } }] }],
   tools: [{ name: 'Bash', description: 'x', input_schema: { type: 'object', properties: { '-A': {} } } }, { name: 'Read', description: 'y', input_schema: {} }], ...over });
@@ -116,8 +116,20 @@ test('gövdesiz yan yol: bildirilen gövde reddedilir, biçim sunulmuşsa boşlu
   }
 });
 
-test('gövdesi serbest yan yol gövdeye bakılmadan geçer', () => {
-  assert.strictEqual(requestHead(rules(), head({ path: '/api/metrics', query: '', headers: [], modes: [], unavailable: ['encoded'] })).next, 'continue');
+test('gövdesi serbest yan yol yalnızca kayıt kipinde tanınır ve orada gövdeye bakılmadan geçer; reddetme kipinde kural geçersizdir', () => {
+  const free = { id: 'events', host: 'api.anthropic.com', method: 'POST', path: '/api/events', kind: 'side', body: 'any' };
+  const withFree = mode => spec({ mode, routes: [...spec().routes, free] });
+  // Kullanıcı kararı (2026-12-28): gövde taşıyan yan istek reddedilir. Reddeden bir kuralda gövdesi serbest yan yol,
+  // adaya servisin içine bakmadığı bir çıkış verirdi; servis böyle bir kuralı hiç yüklemez.
+  assert.match(specProblem(withFree('enforce')) || 'geçerli sayıldı', /route events: an enforcing rule cannot have a side route with a free body/);
+  assert.throws(() => compile(withFree('enforce')), /free body/);
+  assert.strictEqual(specProblem(withFree('record')), null);
+  assert.strictEqual(requestHead(compile(withFree('record')), head({ path: '/api/events', query: '', headers: [], modes: [], unavailable: ['encoded'] })).next, 'continue');
+  // Gövdesiz yan yol (yazılmamış ya da 'none') iki kipte de geçerlidir; reddetme kipinde gövde taşıyan isteği reddeder.
+  const bodyless = spec({ routes: [...spec().routes, { ...free, body: 'none' }] });
+  assert.strictEqual(specProblem(bodyless), null);
+  assert.strictEqual(requestHead(compile(bodyless), head({ path: '/api/events', query: '', headers: [], modes: [], unavailable: ['encoded'] })).reason, 'body_not_allowed');
+  assert.strictEqual(requestHead(rules(), head({ path: '/api/metrics', query: '', headers: [], modes: [], unavailable: ['encoded'] })).reason, 'body_not_allowed');
 });
 
 test('kurala uyan gövde geçer ve yeniden yazılmış hali iletilir', () => {
