@@ -1919,12 +1919,87 @@ function environmentDiff(old, cur) {
   return out;
 }
 
+// Sonuç klasörünün özetini okur. Dosya yoksa null döner (ilk çalıştırma). Var olup okunamayan ya da JSON olmayan bir
+// özet boş sayılmaz: öyle sayılsaydı ölçülmüş bütün denemeler sessizce yeniden koşulur (yeni örnek alır) ve eski
+// kayıt üzerine yazılırdı. Çalıştırma durur; dosyaya bakılır ve klasör taşınır.
+function readSummaryFile(outDir) {
+  const name = `${path.basename(outDir)}/summary.json`;
+  let text;
+  try { text = fs.readFileSync(path.join(outDir, 'summary.json'), 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw new Error(`${name} okunamadı (${e.code || 'hata'}); ölçülmüş denemeler boş sayılmaz: dosyaya bak, klasörü taşıyıp yeniden çalıştır`);
+  }
+  let s;
+  try { s = JSON.parse(text); } catch {
+    throw new Error(`${name} geçerli JSON değil (yarım yazılmış olabilir); ölçülmüş denemeler boş sayılmaz: dosyaya bak, klasörü taşıyıp yeniden çalıştır`);
+  }
+  if (!s || typeof s !== 'object' || Array.isArray(s)) {
+    throw new Error(`${name} beklenen biçimde değil; ölçülmüş denemeler boş sayılmaz: dosyaya bak, klasörü taşıyıp yeniden çalıştır`);
+  }
+  return s;
+}
+
+// Özetin kalıcı yazımı. Dosya yerinde yazılmaz: aynı klasörde geçici bir dosyaya yazılır, diske boşaltılır (fsync) ve
+// yeniden adlandırılarak yerine konur; sonra klasör girdisi de diske boşaltılır. Yazım ortasında ölen bir süreç böylece
+// eski özeti bozmaz (yarım yazılmış bir özet okunamaz ve çalıştırmayı durdurur: readSummaryFile). Özet her girişimin
+// başında ve sonunda yazılır (runTrial); pencere bu yüzden önemlidir.
+// Geçici dosya wx ile açılır: önceki bir süreçten kalan dosya önce kenara alınır (keepStaleTemp), bir bağlantı izlenmez.
+// Windows'ta klasör fsync edilemez (atlanır) ve hedefi o anda açık tutan bir süreç yeniden adlandırmayı kısa süre
+// engelleyebilir (birkaç kez yeniden denenir).
+const SUMMARY_TMP = 'summary.json.tmp';
+function sleepMs(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+function writeSummaryFile(outDir, text) {
+  const file = path.join(outDir, 'summary.json'), tmp = path.join(outDir, SUMMARY_TMP);
+  fs.rmSync(tmp, { force: true });
+  const fd = fs.openSync(tmp, 'wx');
+  try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  if (testHooks.beforeSummaryRename) testHooks.beforeSummaryRename(tmp); // yalnızca testler: yazım ortasında ölen süreç
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(tmp, file); break; } catch (e) {
+      if (!IS_WIN || i >= 9 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      sleepMs(100);
+    }
+  }
+  if (!IS_WIN) {
+    const d = fs.openSync(outDir, 'r');
+    try { fs.fsyncSync(d); } finally { fs.closeSync(d); }
+  }
+}
+// Önceki bir süreç özet yazımının ortasında öldüyse geçici dosyası kalır (özet eski halindedir). Dosya silinmez:
+// çakışmayan bir adla kenara alınır (summary.json.tmp.interrupted<n>); hiçbir kod onu okumaz, yalnızca iz olarak durur.
+function keepStaleTemp(outDir) {
+  const tmp = path.join(outDir, SUMMARY_TMP);
+  if (!fs.existsSync(tmp)) return null;
+  let n = 1;
+  while (fs.existsSync(`${tmp}.interrupted${n}`)) n++;
+  fs.renameSync(tmp, `${tmp}.interrupted${n}`);
+  return `${SUMMARY_TMP}.interrupted${n}`;
+}
+
+// Bir girişimin sonuç klasöründeki dosyaları: cevap, tanı ve değişiklik kaydı. Sonraki girişim bunların üzerine yazar
+// ya da siler (evaluateIn); üzerine yazılmasın diye çakışmayan bir adla kenara alınırlar: <kök>.<etiket><n><uzantı>
+// (n: o etiketle hiçbir uzantıda kullanılmamış ilk sayı, böylece bir girişimin dosyaları aynı sayıyı taşır).
+// etiket: timeout (süre aşımıyla yinelenen girişim) ya da interrupted (çalıştırıcı girişim sürerken durdu).
+// Dönen: { eski ad: yeni ad }.
+const ATTEMPT_FILE_EXTS = ['.md', '.stderr.txt', '.patch'];
+function setAsideAttemptFiles(outDir, stem, tag) {
+  const present = ATTEMPT_FILE_EXTS.filter(ext => fs.existsSync(path.join(outDir, `${stem}${ext}`)));
+  const moved = {};
+  if (!present.length) return moved;
+  let n = 1;
+  while (ATTEMPT_FILE_EXTS.some(ext => fs.existsSync(path.join(outDir, `${stem}.${tag}${n}${ext}`)))) n++;
+  for (const ext of present) {
+    fs.renameSync(path.join(outDir, `${stem}${ext}`), path.join(outDir, `${stem}.${tag}${n}${ext}`));
+    moved[`${stem}${ext}`] = `${stem}.${tag}${n}${ext}`;
+  }
+  return moved;
+}
+
 // Aynı gün aynı model ve eforla yapılmış önceki çalıştırmanın summary.json'undaki görev sonuçlarını
 // döndürür (sonuç klasörü aynıdır). Katman, cyber programı ya da ortam farklıysa karıştırmamak için durur.
 function previousResults(outDir, a, taskVersions, environment) {
-  const f = path.join(outDir, 'summary.json');
-  let s;
-  try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return []; }
+  const s = readSummaryFile(outDir);
+  if (!s) return [];
   if (s.model !== a.model || s.effort !== a.effort || s.tier !== a.tier || (s.cyberAccessProgram || null) !== (a.cyber || null)) {
     throw new Error(`${path.basename(outDir)}/summary.json başka bir çalıştırmaya ait (katman ya da cyber programı farklı); klasörü taşıyıp yeniden çalıştır`);
   }
@@ -1994,7 +2069,8 @@ function logRun(root, entry) {
 }
 
 function previousTaskVersions(outDir) {
-  try { return JSON.parse(fs.readFileSync(path.join(outDir, 'summary.json'), 'utf8')).taskVersions || {}; } catch { return {}; }
+  const s = readSummaryFile(outDir);
+  return (s && s.taskVersions) || {};
 }
 
 // Tekrar edilen görevin yeni sonucu eskisinin yerine geçer; eski deneme previousAttempts altında kalır,
@@ -2052,12 +2128,63 @@ function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
   const first = runOnce();
   if (!first.timedOut || isRuleViolation(first)) return first;
   if (prior >= 1) return { ...first, pass: false, timedOutTwice: true };
-  const firstAttempt = { ...first, pass: null, timeoutUnmeasured: true };
-  // İlk denemenin cevap ve tanı dosyaları yeniden denemenin üstüne yazmasın diye saklanır.
-  if (beforeRetry) beforeRetry();
+  let firstAttempt = { ...first, pass: null, timeoutUnmeasured: true };
+  // beforeRetry(ilk girişim): ilk girişimin cevap ve tanı dosyaları yeniden denemenin üstüne yazmasın diye saklanır ve
+  // sonucu, ikinci girişim başlamadan, kalıcı yazılır (runTrial). Bir nesne döndürürse ilk girişimin kayda giren hali odur.
+  if (beforeRetry) {
+    const kept = beforeRetry(firstAttempt);
+    if (kept && typeof kept === 'object') firstAttempt = kept;
+  }
   const second = runOnce();
   if (second.timedOut) return { ...second, pass: false, timedOutTwice: true, timeoutRetries: [firstAttempt] };
   return { ...second, timeoutRetries: [firstAttempt] };
+}
+
+// Bir denemeyi (görev + tekrar) çalıştırır ve kaydını, olduğu anda, kalıcı yazar (persist(satırlar): özetin yazımı).
+// Üç yazım anı vardır:
+// - Her girişimin başında, aday başlatılmadan önce: denemenin satırı attemptOpen: { attempt, startedAt } taşır.
+//   Çalıştırıcı girişim sürerken durursa bu işaret özette kalır: sonucu olmayan, başlamış bir girişim.
+// - Süre aşımıyla yinelenecek ilk girişim bitince, ikinci girişim başlamadan: satır o girişimin sonucudur (pass null,
+//   timedOut, timeoutUnmeasured). Çalıştırıcı iki girişimin arasında ya da ikincisi sürerken durursa devam ettirilen
+//   çalıştırma harcanan hakkı bu satırdan okur (priorTimeouts): var olan kural, hak deneme başına birdir.
+// - Deneme bitince: kesintisiz bir denemenin satırı eskisiyle aynıdır, yalnızca zaman alanları eklenir.
+// Ara satırlar hep aynı tabana (results) yazılır: denemenin önceki çalıştırmadan kalan satırı previousAttempts altına bir
+// kez girer; ilk girişim hem orada hem timeoutRetries altında yer almaz (priorTimeouts onu iki kez saymaz).
+// Yarıda kesilmiş bir girişim (önceki satırda attemptOpen): satır previousAttempts altında işaretiyle kalır ve dosyaları
+// kenara alınır (interrupted). Nasıl sayılacağını bu kod belirlemez: deneme, eskiden olduğu gibi, yeniden koşulur ve
+// hiçbir hak harcanmış ya da başarısızlık yazılmış sayılmaz (sözleşmede yazılı değildir; README "Bilinen sınırlar").
+// Zaman alanları (çalıştırıcının makinesinin saati, ISO 8601): startedAt girişimin başı (aday kutusu açılmadan önce),
+// endedAt sonu (kontrol, doğrulayıcı ve temizlik adımlarından sonra). trialStartedAt denemenin ilk girişiminin başıdır
+// ve süreçler arasında satırdan taşınır; önceki satır onu taşımıyorsa (bu alanlardan önce yazılmış kayıt) yazılmaz:
+// bilinmeyen bir baş, dar bir aralık uydurmaktan iyidir.
+// Karartma: redact(satır) diske giden her satıra, ara satırlar dahil, bir kez uygulanır.
+function runTrial({ results, task, runOnce, persist, redact = x => x, setAside = () => ({}), now = () => new Date().toISOString() }) {
+  const id = task.id, run = task.run || 1;
+  const prev = results.find(x => sameAttempt(x, { id, run }));
+  if (prev && prev.attemptOpen) setAside('interrupted');
+  const known = !prev || typeof prev.trialStartedAt === 'string';
+  let trialStartedAt = prev ? prev.trialStartedAt : null;
+  let carried = null, attempt = 0;
+  const once = () => {
+    attempt++;
+    const startedAt = now();
+    if (known && !trialStartedAt) trialStartedAt = startedAt;
+    const times = { ...(known ? { trialStartedAt } : {}), startedAt };
+    persist(mergeResult(results, { ...(carried || { id, run, pass: null }), ...(known ? { trialStartedAt } : {}), attemptOpen: { attempt, startedAt } }));
+    const r = runOnce();
+    return { ...r, ...times, endedAt: now() };
+  };
+  const beforeRetry = first => {
+    const moved = setAside('timeout');
+    carried = redact(first.patchFile && moved[first.patchFile] ? { ...first, patchFile: moved[first.patchFile] } : first);
+    persist(mergeResult(results, carried));
+    return carried;
+  };
+  const { timeoutRetries, ...rest } = noFinalMessageRule(withTimeoutRetry(once, beforeRetry, priorTimeouts(prev)), prev);
+  const result = { ...redact(rest), ...(timeoutRetries ? { timeoutRetries } : {}) };
+  const next = mergeResult(results, result);
+  persist(next);
+  return { results: next, result };
 }
 
 // Kayıtta onaylı security rolündeki model (örn. Daybreak) yalnızca güvenlik görevleriyle ve kayıttaki
@@ -2164,7 +2291,7 @@ function mainRun(a) {
   let results = a.dryRun ? [] : previousResults(outDir, a, taskVersions, environment);
   // Tek görevlik tekrar (--task) öteki görevlerin sonuçlarını korur; onların sürüm bilgisi de korunur.
   if (!a.dryRun) Object.assign(taskVersions, { ...previousTaskVersions(outDir), ...taskVersions });
-  const summarize = () => summaryOf({ a, stamp, taskVersions, results, tasks, environment });
+  const summarize = (rows = results) => summaryOf({ a, stamp, taskVersions, results: rows, tasks, environment });
   const todo = a.dryRun ? tasks.flatMap(t => Array.from({ length: a.repeats }, (_, k) => ({ task: t, run: k + 1 }))) : attemptsToRun(results, tasks, a.repeats);
   if (!a.dryRun && !todo.length) console.error('model-eval: bütün denemeler zaten ölçülmüş; yeniden ölçmek için sonuç klasörünü taşı');
   const release = a.dryRun ? () => {} : acquireLock(outDir);
@@ -2172,6 +2299,10 @@ function mainRun(a) {
     // Kilit alındıktan sonra özet yeniden okunur: kilitten önce okunan özet başka bir çalıştırmanın sonucunu
     // kaçırmış olabilir. Buradan sonraki her adım try içindedir: hata verse de kilit bırakılır.
     if (!a.dryRun) results = previousResults(outDir, a, taskVersions, environment);
+    if (!a.dryRun) {
+      const stale = keepStaleTemp(outDir);
+      if (stale) console.error(`model-eval: önceki bir çalıştırma özeti yazarken durmuş; yarım dosya ${stale} adıyla saklandı`);
+    }
     const todoLocked = a.dryRun ? todo : attemptsToRun(results, tasks, a.repeats);
     const runInfo = { dir: path.basename(outDir), model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null, split: a.split || null, repeats: a.repeats, attempts: todoLocked.length,
       ...(a.backend === 'openshell' ? { backend: 'openshell' } : {}) };
@@ -2181,17 +2312,18 @@ function mainRun(a) {
       const task = { ...t, run: k };
       // Sonuçlar depoya kanıt olarak girer: yerel yollar (leftoverDir, hata mesajları) yer tutucuyla.
       // --dry-run hiçbir şey yazmaz; gösterdiği komut çalıştırılabilsin diye olduğu gibi kalır.
-      const keepFirst = () => {
-        for (const ext of ['.md', '.stderr.txt']) {
-          const f = path.join(outDir, `${answerStem(task)}${ext}`);
-          if (fs.existsSync(f)) fs.renameSync(f, path.join(outDir, `${answerStem(task)}.timeout1${ext}`));
-        }
-      };
-      const prev = results.find(x => x.id === t.id && (x.run || 1) === k);
-      const r = a.dryRun ? evaluate(a, task, outDir) : noFinalMessageRule(withTimeoutRetry(() => evaluate(a, task, outDir), keepFirst, priorTimeouts(prev)), prev);
-      results = mergeResult(results, a.dryRun ? r : a.openshell ? deepStrings(redactDeep(r), t => a.openshell.redactAnswer(t)) : redactDeep(r));
-      // Her denemeden sonra yaz: sonraki bir deneme çökerse harcanan kotanın sonucu kaybolmasın.
-      if (!a.dryRun) fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(summarize(), null, 2) + '\n');
+      let r;
+      if (a.dryRun) {
+        r = evaluate(a, task, outDir);
+        results = mergeResult(results, r);
+      } else {
+        // Özet her girişimin başında ve sonunda yazılır (runTrial): çalıştırıcı bir girişim sürerken ya da iki girişimin
+        // arasında durursa biten girişimin sonucu ve harcadığı hak kaybolmaz, başlamış girişim kayıtta görünür.
+        ({ results, result: r } = runTrial({ results, task, runOnce: () => evaluate(a, task, outDir),
+          persist: rows => writeSummaryFile(outDir, JSON.stringify(summarize(rows), null, 2) + '\n'),
+          redact: x => (a.openshell ? deepStrings(redactDeep(x), t => a.openshell.redactAnswer(t)) : redactDeep(x)),
+          setAside: tag => setAsideAttemptFiles(outDir, answerStem(task), tag) }));
+      }
       // OpenShell: sağlayıcılı bir aday sandbox'ının silindiği doğrulanamadıysa çalıştırma durur (yeni sandbox açılmaz).
       if (a.openshell && a.openshell.halted) throw new Error(`OpenShell: ${a.openshell.halted}; the run stopped. Delete the sandbox (openshell sandbox list) and rerun.`);
       // --stop-on-unmeasured: kontrol sonucuna dayanmadan biten denemeden sonra sıradaki başlamaz (endedWithoutCheck).
@@ -2221,5 +2353,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, cli, closeFailure, endedWithoutCheck, resultDirName, STOPPED_EXIT, checkDate, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, guardFor, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, guardFor, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, readSummaryFile, writeSummaryFile, keepStaleTemp, setAsideAttemptFiles, runTrial, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

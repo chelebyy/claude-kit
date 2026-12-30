@@ -11,6 +11,9 @@ const usage = { input_tokens: 3, cache_creation_input_tokens: 1000, cache_read_i
 
 // Testler için: aldığı argümanları kaydeder (araç kısıtlarının iletildiği doğrulanır).
 if (process.env.FAKE_CLAUDE_ARGS) fs.writeFileSync(process.env.FAKE_CLAUDE_ARGS, JSON.stringify(args));
+// Testler için: her başlatılışta süreç kimliğini ve çalışma klasörünü bir dosyaya ekler (kaç kez başlatıldığı sayılır;
+// çalıştırıcının dışarıdan öldürüldüğü testte geride kalan süreç ve klasör buradan bulunup temizlenir).
+if (process.env.FAKE_CLAUDE_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ pid: process.pid, cwd: process.cwd() }) + '\n');
 fs.readFileSync(0, 'utf8'); // stdin'deki isteği tüket
 
 if (mode === 'claude-fix') {
@@ -86,6 +89,10 @@ if (mode === 'claude-fix') {
   // Sonuçta model başına kullanım: istenen model, bir iç çağrı modeli ve biçimi bozuk bir anahtar.
   json({ type: 'result', is_error: false, result: 'checkout.js:5 negative percent raises the price. checkout.js:10 assigns role instead of comparison. checkout.js:16 floating point money, no rounding to cents.', usage, total_cost_usd: 0.05,
     modelUsage: { 'claude-haiku-5-5': { inputTokens: 3, outputTokens: 40, costUSD: 0.04 }, 'claude-other-9[1m]': { inputTokens: 1, outputTokens: 1, costUSD: 0.01 }, ['evil\n"id" ' + 'x'.repeat(200)]: {} } });
+} else if (mode === 'claude-hang') {
+  // Cevap vermeden bekler: çalıştırıcının süre sınırı keser. Çalıştırıcı öldürülüp sahipsiz kalırsa en çok
+  // FAKE_HANG_MS (varsayılan 120 sn) bekleyip çıkar.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_HANG_MS) || 120000);
 } else if (mode === 'claude-garbage') {
   process.stdout.write('not json at all');
 }

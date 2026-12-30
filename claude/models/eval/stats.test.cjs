@@ -340,3 +340,16 @@ test('kontrolü olan kör puanlı görevde kontrol başarısızsa puan 0 (iyi no
   assert.strictEqual(scoreOf({ id: 'q', run: 1, pass: false, checkPassed: false }, { 'q#1': { score: 4, max: 4 } }, new Set(['q'])), 0);
   assert.strictEqual(scoreOf({ id: 'q', run: 1, pass: true, checkPassed: true }, { 'q#1': { score: 3, max: 4 } }, new Set(['q'])), 0.75);
 });
+
+test('onay denetimi: yarıda kesilen girişimler (attemptOpen) sayılır, yalnızca bilgi içindir', () => {
+  const a = frozenSummary('gpt-cand', IDS, () => true);
+  a.tasks[0].previousAttempts = [{ pass: null, attemptOpen: { attempt: 1, startedAt: '2026-12-30T10:00:00.000Z' } }, { pass: null }];
+  a.tasks[1].previousAttempts = [{ pass: null, timedOut: true, attemptOpen: { attempt: 2, startedAt: '2026-12-30T10:00:05.000Z' } }];
+  const base = frozenSummary('gpt-base', IDS, () => true);
+  const plain = approvalCheck(frozenSummary('gpt-cand', IDS, () => true), base, EXP);
+  const r = approvalCheck(a, base, EXP);
+  assert.deepStrictEqual(r.interruptedAttempts, { A: 2, B: 0 });
+  assert.deepStrictEqual(plain.interruptedAttempts, { A: 0, B: 0 });
+  assert.deepStrictEqual(r.blockers, plain.blockers, 'bir sonuç yüklenmez: engeller değişmez');
+  assert.ok(r.attest.some(x => /interruptedAttempts/.test(x)));
+});

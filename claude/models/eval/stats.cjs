@@ -193,6 +193,7 @@ const ATTEST = Object.freeze([
   'kilitli görevler, rubrikler ve claims ilk ölçümden önce commit\'lendi',
   'puanlanmış cevaplardan bir örnek elle okundu',
   'timeoutRetries incelendi',
+  'interruptedAttempts (yarıda kesilen girişimler) incelendi',
   'runs.jsonl\'deki bu model ve eforla yapılmış bütün ölçümler sonuç yazısında listelendi (yalnızca seçilen değil)',
 ]);
 
@@ -299,7 +300,13 @@ function approvalCheck(a, b, expected, opts = {}) {
   if (!cmp.ci || !(cmp.ci[0] > -APPROVAL.margin)) reasons.push(`aralığın alt ucu ${cmp.ci ? cmp.ci[0] : 'yok'} (-${APPROVAL.margin}'in üstünde olmalı)`);
   const n = x => (Array.isArray(x.timeoutRetries) ? x.timeoutRetries.length : 0);
   const retries = s => s.tasks.reduce((sum, r) => sum + n(r) + (r.previousAttempts || []).reduce((t, p) => t + n(p), 0), 0);
-  return { blockers: [...new Set(reasons)], ci: cmp.ci, meanDiff: cmp.meanDiff, timeoutRetries: { A: retries(a), B: retries(b) }, attest: ATTEST };
+  // Yarıda kesilen girişimler: başlamış ama sonucu yazılmamış girişimlerin sayısı (run.cjs runTrial: attemptOpen işareti;
+  // çalıştırıcı girişim sürerken durmuştur). Yalnızca bilgi içindir: böyle bir girişimin nasıl sayılacağı yazılı
+  // değildir, bu araç ona bir sonuç yüklemez. Satırın kendisinde duran işaret zaten "ölçülmemiş deneme"dir (yukarıda).
+  const open = x => (x && x.attemptOpen ? 1 : 0);
+  const interrupted = s => s.tasks.reduce((sum, r) => sum + open(r) + (r.previousAttempts || []).reduce((t, p) => t + open(p), 0), 0);
+  return { blockers: [...new Set(reasons)], ci: cmp.ci, meanDiff: cmp.meanDiff, timeoutRetries: { A: retries(a), B: retries(b) },
+    interruptedAttempts: { A: interrupted(a), B: interrupted(b) }, attest: ATTEST };
 }
 
 function main(argv) {
