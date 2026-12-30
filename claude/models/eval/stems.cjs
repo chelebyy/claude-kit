@@ -20,7 +20,9 @@ const SET_ASIDE_TAGS = ['timeout', 'interrupted'];
 // denetim, çalıştırıcının üretebileceğinden geniş bir kümeyi reddeder, dar bir kümeyi değil.
 const SET_ASIDE_RE = new RegExp(`^(.+)\\.(?:${SET_ASIDE_TAGS.join('|')})[0-9]+$`);
 
-const shown = x => JSON.stringify(typeof x === 'string' ? x.slice(0, 80) : String(x).slice(0, 80));
+// İletiye giren kimlik kısaltılır ve yazdırılabilir ASCII dışındaki her karakteri kaçışlıdır (denetim karakteri, satır
+// sonu, yön değiştiren Unicode karakterleri iletiye ham girmez).
+const shown = x => JSON.stringify(String(x).slice(0, 80)).replace(/[^\x20-\x7e]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 
 // Bir sonuç klasörünü paylaşan görevlerin (kimlikleri ids) 1..repeats denemelerinin dosya kökleri tek anlamlı mı?
 // Değilse ilk sorunu anlatan metin, öyleyse null. Kilitli bölümün seti bu denetimden geçmelidir (ölçüm sözleşmesi,

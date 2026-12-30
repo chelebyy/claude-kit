@@ -380,6 +380,49 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDir
     .filter(t => !split || t.split === split);
 }
 
+// Bir bölümün görev kimlikleri, görevler yüklenmeden (kilitli setin dosya kökü denetimi için; tek görevlik koşu bölümün
+// öteki görevlerinin istemini ve dosya ağacını belleğe almaz, set ne kadar büyük olursa olsun). Görev kökündeki her
+// klasörün yalnızca task.json dosyası okunur; içerik saklanmaz, yalnızca split ve id alanlarına bakılır.
+// - task.json'ı olmayan klasör görev değildir (ör. kökteki .git): hiçbir koşu ondan deneme üretemez, atlanır.
+// - Okunamayan ya da JSON olmayan bir task.json koşuyu durdurur: o görevin bölümü bilinemez.
+// - Bölümdeki bir görevin id alanı klasör adıyla aynı değilse koşu durur (loadTasks ile aynı kural).
+// Yazarı güvenilmeyen sette dosya bağlantı izlenmeden bir kez açılır, normal ve tek bağlantılı olmalıdır, görev başına
+// dosya sınırını (UNTRUSTED_LIMITS.fileBytes) aşamaz; hata iletileri yazarın metnini (klasör adı dahil) taşımaz.
+function splitTaskIds(split, tasksRoot, resultsDirName = null, { untrusted = false } = {}) {
+  const isResults = n => resultsDirName !== null && (IS_WIN ? n.toLowerCase() === resultsDirName.toLowerCase() : n === resultsDirName);
+  const C = fs.constants;
+  const readNoFollow = f => {
+    const fd = fs.openSync(f, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0));
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.nlink > 1 || st.size > UNTRUSTED_LIMITS.fileBytes) throw Object.assign(new Error('not a plain file within the limit'), { code: 'EREJECTED' });
+      const buf = Buffer.alloc(st.size + 1);
+      let n = 0;
+      for (let r; n < buf.length && (r = fs.readSync(fd, buf, n, buf.length - n, n)) > 0;) n += r;
+      if (n > st.size) throw Object.assign(new Error('file grew while it was read'), { code: 'EREJECTED' });
+      return buf.subarray(0, n).toString('utf8');
+    } finally { fs.closeSync(fd); }
+  };
+  const ids = [];
+  for (const e of fs.readdirSync(tasksRoot, { withFileTypes: true })) {
+    if (!e.isDirectory() || isResults(e.name)) continue;
+    const f = path.join(tasksRoot, e.name, 'task.json');
+    let task;
+    try {
+      // O_NOFOLLOW her platformda yoktur (Windows): bağlantı önce lstat ile de reddedilir.
+      if (untrusted && fs.lstatSync(f).isSymbolicLink()) throw Object.assign(new Error('link'), { code: 'EREJECTED' });
+      task = JSON.parse(untrusted ? readNoFollow(f) : fs.readFileSync(f, 'utf8'));
+    } catch (x) {
+      if (x && x.code === 'ENOENT') continue;
+      throw new Error(untrusted ? 'yazarı güvenilmeyen sette bir task.json okunamadı' : `${e.name}: task.json okunamadı (${(x && x.code) || 'JSON'})`);
+    }
+    if (!task || typeof task !== 'object' || Array.isArray(task) || task.split !== split) continue;
+    if (task.id !== e.name) throw new Error(untrusted ? 'yazarı güvenilmeyen sette bir görevin id alanı klasör adıyla aynı değil' : `${e.name}: task.json id klasör adıyla aynı olmalı`);
+    ids.push(e.name);
+  }
+  return ids;
+}
+
 // Claude Code CLI (claude -p). Claude Code'un Windows'ta işletim sistemi sandbox'ı yoktur; bu yüzden
 // modele kabuk verilmez (yazdığı kodu makinede çalıştıramasın): düzeltme görevlerinde yalnızca okuma ve
 // düzenleme araçları, inceleme görevlerinde yalnızca okuma araçları. İzin isteyen her şey reddedilir
@@ -2272,11 +2315,13 @@ function mainRun(a) {
   if (!tasks.length) throw new Error('görev bulunamadı');
   // Kilitli bölüm: deneme dosya kökleri tek anlamlı olmalı (stems.cjs stemProblem); çakışan setle hiçbir deneme başlamaz,
   // plan da çıkmaz. Sonuç klasörünü bölümün bütün görevleri paylaşır: --task ile tek görev koşulurken de bölümün tamamına
-  // bakılır. Tekrar sayısı bu klasörün tekrar sayısıdır (previousResults başka bir sayıyla devam etmez).
+  // bakılır; öteki görevler yüklenmez, yalnızca kimlikleri okunur (splitTaskIds). Tekrar sayısı bu klasörün tekrar
+  // sayısıdır (previousResults başka bir sayıyla devam etmez). Yazarı güvenilmeyen sette ileti kimlik taşımaz: tek
+  // görevlik koşuda öteki klasörlerin adı biçim denetiminden geçmemiştir.
   if (a.split === 'frozen') {
-    const set = a.task === undefined ? tasks : loadTasks(undefined, a.split, tasksRoot, resultsDirName, { untrusted });
-    const sp = stemProblem(set.map(t => t.id), a.repeats);
-    if (sp) throw new Error(`kilitli görev seti reddedildi: deneme dosya kökleri tek anlamlı değil: ${sp}`);
+    const ids = a.task === undefined ? tasks.map(t => t.id) : splitTaskIds(a.split, tasksRoot, resultsDirName, { untrusted });
+    const sp = stemProblem(ids, a.repeats);
+    if (sp) throw new Error(`kilitli görev seti reddedildi: deneme dosya kökleri tek anlamlı değil${untrusted ? '' : `: ${sp}`}`);
   }
   if (a.provider === 'codex' && a.backend !== 'openshell') codexIsolation(a); // ayar seçenekleri eksikse hiçbir deneme başlamadan dur
   if (a.backend === 'openshell') {
@@ -2362,5 +2407,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, cli, closeFailure, endedWithoutCheck, resultDirName, STOPPED_EXIT, checkDate, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, guardFor, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, readSummaryFile, writeSummaryFile, keepStaleTemp, setAsideAttemptFiles, runTrial, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, resultsLayout, guardFor, splitTaskIds, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, readSummaryFile, writeSummaryFile, keepStaleTemp, setAsideAttemptFiles, runTrial, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }

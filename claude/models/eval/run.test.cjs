@@ -4419,11 +4419,137 @@ test('validate-tasks: kilitli bölümün dosya kökleri çakışıyorsa set geç
   assert.match(stemLine([t('foo', 'frozen'), t('foo.run10', 'frozen')]), /foo#10 ile foo\.run10#1/);
   // Yalnızca kilitli bölüm: deneme bölümündeki ya da bölümsüz görev kilitli bir görevle aynı klasöre yazmaz.
   assert.strictEqual(stemLine([t('foo', 'frozen'), t('foo.run2', 'dev'), t('foo.interrupted1')]), null);
-  // Komut satırı: çakışan kilitli set çıkış kodu 1 ve "FAIL set" satırı verir.
-  const s = stemSet(['foo', 'foo.run2']);
+  // Komut satırı: görevlerin kendisi geçerlidir (çakışmayan ikiz set 0 ile çıkar); çıkış kodunu 1 yapan yalnızca kök
+  // çakışmasıdır.
+  const validate = set => require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'validate-tasks.cjs'), set.tasks], { encoding: 'utf8', timeout: 120000 });
+  const clean = reviewSet(['foo', 'bar']);
+  const clash = reviewSet(['foo', 'foo.run2']);
   try {
-    const v = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'validate-tasks.cjs'), s.tasks], { encoding: 'utf8', timeout: 120000 });
+    const ok = validate(clean);
+    assert.strictEqual(ok.status, 0, ok.stdout + ok.stderr);
+    assert.doesNotMatch(ok.stdout, /FAIL/);
+    const v = validate(clash);
     assert.strictEqual(v.status, 1, v.stdout + v.stderr);
     assert.match(v.stdout, /^FAIL set: foo#2 ile foo\.run2#1/m);
+    assert.deepStrictEqual(v.stdout.split(/\r?\n/).filter(l => l.startsWith('FAIL')).length, 1, 'tek başarısızlık kök çakışması: ' + v.stdout);
+  } finally { for (const x of [clean, clash]) fs.rmSync(x.root, { recursive: true, force: true }); }
+});
+
+// ids: kilitli inceleme görevleri (review-readonly'nin kopyası; kontrolsüz, puanı claims ile): validate-tasks'tan ve
+// yazarı güvenilmeyen setin kurallarından geçer. extra(id): task.json'a eklenecek alanlar.
+function reviewSet(ids, extra = () => ({})) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-stemrev-')));
+  const tasks = path.join(root, 'tasks');
+  const results = path.join(root, 'results');
+  fs.mkdirSync(results);
+  for (const id of ids) {
+    fs.cpSync(path.join(tasksDir, 'review-readonly'), path.join(tasks, id), { recursive: true });
+    const f = path.join(tasks, id, 'task.json');
+    const { expect, ...t } = JSON.parse(fs.readFileSync(f, 'utf8'));
+    fs.writeFileSync(f, JSON.stringify({ ...t, id, split: 'frozen', claims: ['c1'], ...extra(id) }));
+    fs.writeFileSync(path.join(tasks, id, 'rubric.md'), '# Rubrik\n\nZorluk: test.\n\n- c1: test\n');
+  }
+  return { root, tasks, results, cli: (...extra2) => runCli('--tasks', tasks, '--results', results, '--split', 'frozen', ...extra2) };
+}
+
+test('kilitli bölüm, tek görevlik koşu: öteki görevler yüklenmez, yalnızca task.json dosyaları okunur', () => {
+  const s = reviewSet(['foo', 'bar', 'baz']);
+  try {
+    // baz'ın istemi yok: yüklenseydi koşu dururdu (bütün bölümü koşan çalıştırma durur). Kökte görev olmayan bir klasör
+    // (task.json'ı yok) tek görevlik koşuyu durdurmaz.
+    fs.rmSync(path.join(s.tasks, 'baz', 'prompt.md'));
+    fs.mkdirSync(path.join(s.tasks, '.git'));
+    const one = s.cli('--task', 'foo', '--repeats', '2');
+    assert.strictEqual(one.status, 0, one.stderr);
+    assert.deepStrictEqual(JSON.parse(one.stdout).tasks.map(t => t.id), ['foo', 'foo']);
+    assert.strictEqual(s.cli('--repeats', '2').status, 1, 'bütün bölüm: eksik istem durdurur');
+    assert.deepStrictEqual(runModule.splitTaskIds('frozen', s.tasks, null).sort(), ['bar', 'baz', 'foo']);
+    assert.deepStrictEqual(runModule.splitTaskIds('dev', s.tasks, null), []);
+    // Yüklenmeyen görevin kimliği yine de denetime girer: baz, foo'nun 2. denemesiyle aynı kökü üreten bir ad alırsa
+    // foo'nun tek görevlik koşusu durur.
+    fs.renameSync(path.join(s.tasks, 'baz'), path.join(s.tasks, 'foo.run2'));
+    const tj = path.join(s.tasks, 'foo.run2', 'task.json');
+    fs.writeFileSync(tj, JSON.stringify({ ...JSON.parse(fs.readFileSync(tj, 'utf8')), id: 'foo.run2' }));
+    const clash = s.cli('--task', 'foo', '--repeats', '2');
+    assert.strictEqual(clash.status, 1);
+    assert.match(clash.stderr, /tek anlamlı değil: foo#2 ile foo\.run2#1/);
+    assert.strictEqual(s.cli('--task', 'foo', '--repeats', '1').status, 0);
+    // Sonuç klasörü görev kökünün içindeyse görev sayılmaz.
+    fs.mkdirSync(path.join(s.tasks, 'results'));
+    assert.deepStrictEqual(runModule.splitTaskIds('frozen', s.tasks, 'results').sort(), ['bar', 'foo', 'foo.run2']);
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('kilitli bölüm, tek görevlik koşu: bölümü bilinemeyen görev ve kimliği klasörüyle uyuşmayan kilitli görev koşuyu durdurur', () => {
+  const s = reviewSet(['foo', 'bar']);
+  try {
+    const tj = path.join(s.tasks, 'bar', 'task.json');
+    const good = fs.readFileSync(tj, 'utf8');
+    fs.writeFileSync(tj, '{ bozuk');
+    const broken = s.cli('--task', 'foo');
+    assert.strictEqual(broken.status, 1);
+    assert.match(broken.stderr, /bar: task\.json okunamadı/);
+    assert.strictEqual(broken.stdout, '');
+    // Kilitli bir görevin kimliği klasör adı değilse kökü de klasör adından bilinemez.
+    fs.writeFileSync(tj, JSON.stringify({ ...JSON.parse(good), id: 'foo.run2' }));
+    const mismatch = s.cli('--task', 'foo', '--repeats', '2');
+    assert.strictEqual(mismatch.status, 1);
+    assert.match(mismatch.stderr, /bar: task\.json id klasör adıyla aynı olmalı/);
+    // Başka bölümdeki (ya da bölümsüz) görevin kimliği denetime girmez; JSON nesnesi olmayan tanım kilitli sayılmaz.
+    fs.writeFileSync(tj, JSON.stringify({ ...JSON.parse(good), id: 'foo.run2', split: 'dev' }));
+    assert.strictEqual(s.cli('--task', 'foo', '--repeats', '2').status, 0);
+    fs.writeFileSync(tj, '[]');
+    assert.deepStrictEqual(runModule.splitTaskIds('frozen', s.tasks, null), ['foo']);
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('kilitli bölüm, yazarı güvenilmeyen set: tek görevlik koşu öteki task.json dosyalarını bağlantı izlemeden okur; iletiler yazarın metnini taşımaz', { skip: process.platform === 'win32' && 'bağlantı oluşturma yetki ister' }, () => {
+  const s = reviewSet(['foo', 'bar']);
+  const outside = path.join(s.root, 'outside.json');
+  try {
+    const ids = () => runModule.splitTaskIds('frozen', s.tasks, null, { untrusted: true });
+    assert.deepStrictEqual(ids().sort(), ['bar', 'foo']);
+    const tj = path.join(s.tasks, 'bar', 'task.json');
+    const good = fs.readFileSync(tj, 'utf8');
+    const contentFree = e => { assert.ok(!/bar|outside|SECRET/.test(e.message), e.message); return /yazarı güvenilmeyen sette/.test(e.message); };
+    // Sembolik bağlantı: hedefi okunmaz (hedef geçerli bir kilitli görev tanımı olsa da).
+    fs.writeFileSync(outside, JSON.stringify({ ...JSON.parse(good), id: 'bar', note: 'SECRET' }));
+    fs.rmSync(tj);
+    fs.symlinkSync(outside, tj);
+    assert.throws(ids, contentFree);
+    // Sabit bağlantı.
+    fs.rmSync(tj);
+    fs.linkSync(outside, tj);
+    assert.throws(ids, contentFree);
+    // Bozuk JSON ve klasörüyle uyuşmayan kimlik: ileti klasör adını taşımaz.
+    fs.rmSync(tj);
+    fs.writeFileSync(tj, '{ SECRET');
+    assert.throws(ids, contentFree);
+    fs.writeFileSync(tj, JSON.stringify({ ...JSON.parse(good), id: 'SECRET' }));
+    assert.throws(ids, contentFree);
+    // Görev başına dosya sınırını aşan task.json okunmaz.
+    fs.writeFileSync(tj, good);
+    fs.truncateSync(tj, runModule.UNTRUSTED_LIMITS.fileBytes + 1);
+    assert.throws(ids, contentFree);
+    // Güvenilen sette aynı dosyalar olağan biçimde okunur (bağlantı izlenir): sınır yalnızca güvenilmeyen settedir.
+    fs.rmSync(tj);
+    fs.symlinkSync(outside, tj);
+    assert.deepStrictEqual(runModule.splitTaskIds('frozen', s.tasks, null).sort(), ['bar', 'foo']);
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kimliği taşımaz', () => {
+  const s = reviewSet(['foo', 'foo.run2']);
+  try {
+    const cli = (...extra) => s.cli('--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '2', ...extra);
+    for (const extra of [[], ['--task', 'foo']]) {
+      const r = cli(...extra);
+      assert.strictEqual(r.status, 1, extra.join(' ') + r.stdout);
+      assert.match(r.stderr, /kilitli görev seti reddedildi: deneme dosya kökleri tek anlamlı değil\n$/, extra.join(' '));
+      assert.ok(!/foo/.test(r.stderr), r.stderr);
+    }
+    // Aynı set tek tekrarla geçer: reddeden kök denetimidir, setin başka bir kusuru değil.
+    const one = s.cli('--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '1', '--task', 'foo');
+    assert.strictEqual(one.status, 0, one.stderr);
   } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
 });
