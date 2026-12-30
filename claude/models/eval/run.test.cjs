@@ -4532,7 +4532,7 @@ test('aday çalıştıktan sonraki çalıştırıcı hatası: sayılar yazılama
       assert.deepStrictEqual(fs.readdirSync(g.recordDir), [`${id}.jsonl`]);
       const out = recordAttribution.attribute({ tasks: writes.at(-1) }, g.recordDir, routes);
       assert.deepStrictEqual(out.runIds, [env.session.runId]);
-      assert.deepStrictEqual(out.finished.map(x => [x.id, x.sandbox, x.file, x.inSummary, x.facts.modelRequests]), [['fix-pagination', name, `${id}.jsonl`, false, { admitted: 1, unanswered: 1 }]]);
+      assert.deepStrictEqual(out.finished.map(x => [x.id, x.sandbox, x.file, x.inSummary, x.final, x.facts.modelRequests]), [['fix-pagination', name, `${id}.jsonl`, false, false, { admitted: 1, unanswered: 1 }]]);
       assert.deepStrictEqual([out.rowOnly, out.unattributed, out.interrupted], [[], [], []]);
     });
   } finally {

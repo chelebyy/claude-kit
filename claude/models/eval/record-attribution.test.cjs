@@ -294,6 +294,8 @@ test('biten girişimin bağı satırda kalır: kaydı özete yazılamamış giri
     ['late', `${late.id}.jsonl`, false, undefined, { admitted: 1, unanswered: 0 }],
     ['fine', `${fine.id}.jsonl`, true, undefined, undefined],
   ]);
+  // Burada okunan kayıt "son hali" diye işaretlenmez (bu araç kutunun silindiğini doğrulamaz); özetteki sayılar için alan yazılmaz.
+  assert.deepStrictEqual(out.finished.map(x => ['final' in x, x.final]), [[true, false], [true, false], [false, undefined]]);
   // Hiçbir kayıt "bağlanamayan" ya da girişimi bilinmeyen diye kalmaz.
   assert.deepStrictEqual([out.rowOnly, out.unattributed, out.interrupted], [[], [], []]);
   // Bağ yalnızca attemptBox'ta olsa da (kayıt alanı hiç yok) oturum bilinir: aynı oturumun başka kutuları satıra atfedilir.
@@ -303,7 +305,7 @@ test('biten girişimin bağı satırda kalır: kaydı özete yazılamamış giri
   const gone = box(RUN_C, 1), mixed = box(RUN_C, 2);
   r.forBox(mixed, 'ok', JSON.stringify({ t: 't', sandbox: `mev-${RUN_C}-9`, kind: 'request', request_id: 'r9', route: 'responses', decision: 'allow' }) + '\n');
   const bad = attribute({ tasks: [{ id: 'gone', pass: null, attemptBox: link(gone) }, { id: 'mixed', pass: null, attemptBox: link(mixed) }] }, r.dir, routes);
-  assert.deepStrictEqual(bad.finished.map(x => [x.id, x.file, x.inSummary, x.problem, 'facts' in x]), [['gone', null, false, 'not_found', false], ['mixed', null, false, 'conflict', false]]);
+  assert.deepStrictEqual(bad.finished.map(x => [x.id, x.file, x.inSummary, x.problem, 'facts' in x, 'final' in x]), [['gone', null, false, 'not_found', false, false], ['mixed', null, false, 'conflict', false, false]]);
   assert.deepStrictEqual(bad.rowOnly.map(x => x.file), [`${mixed.id}.jsonl`]);
   // Bağ ile kayıt alanı ayrı kutuları gösteriyorsa ya da bağın biçimi bozuksa dosya o girişime yazılmaz.
   const twoBoxes = attribute({ tasks: [{ id: 'x', pass: true, attemptBox: link(fine), requestRecord: rec(late) }, { id: 'y', pass: true, attemptBox: { name: 'kutu' }, requestRecord: rec(crashed) }] }, r.dir, routes);

@@ -2156,7 +2156,8 @@ function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
 // - Süre aşımıyla yinelenecek ilk girişim bitince, ikinci girişim başlamadan: satır o girişimin sonucudur (pass null,
 //   timedOut, timeoutUnmeasured). Çalıştırıcı iki girişimin arasında ya da ikincisi sürerken durursa devam ettirilen
 //   çalıştırma harcanan hakkı bu satırdan okur (priorTimeouts): var olan kural, hak deneme başına birdir.
-// - Deneme bitince: kesintisiz bir denemenin satırı eskisiyle aynıdır, yalnızca zaman alanları eklenir.
+// - Deneme bitince: kesintisiz bir denemenin satırı eskisiyle aynıdır, yalnızca zaman alanları (ve aday kutusu açıldıysa
+//   attemptBox) eklenir.
 // Ara satırlar hep aynı tabana (results) yazılır: denemenin önceki çalıştırmadan kalan satırı previousAttempts altına bir
 // kez girer; ilk girişim hem orada hem timeoutRetries altında yer almaz (priorTimeouts onu iki kez saymaz).
 // Yarıda kesilmiş bir girişim (önceki satırda attemptOpen): satır previousAttempts altında işaretiyle kalır ve dosyaları

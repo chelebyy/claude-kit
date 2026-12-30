@@ -139,6 +139,8 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
       const f = fileOf(i);
       let problem = a.mismatch ? 'conflict' : !f ? located[i].problem : contested(f) || foreign(f, a) ? 'conflict' : null;
       // Özet o girişimin sayılarını taşımıyorsa kayıt burada okunur: bağlanmış ama hiç okunmamış bir dosya kalmasın.
+      // Burada okunan kayıt, yarıda kesilen girişimde olduğu gibi final: false taşır: bu araç kutunun silindiğini doğrulamaz
+      // (ör. indirme hatasıyla biten girişimin kutusu silinememiş olabilir ve satırda bunun izi kalmaz).
       let facts = null;
       if (!problem && !a.recorded) {
         facts = guardAttach.readRecord(recordDir, { id: a.box.id || undefined, name: a.box.name, modelRoutes, dirState });
@@ -147,7 +149,7 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
       }
       if (!problem) consumed.add(f);
       finished.push({ id: a.id, run: a.run, at: a.at, sandbox: a.box.name, file: problem ? null : f, inSummary: a.recorded,
-        ...(problem ? { problem } : {}), ...(facts ? { facts } : {}) });
+        ...(problem ? { problem } : {}), ...(facts ? { final: false, facts } : {}) });
       return;
     }
     const base = strip(a);
