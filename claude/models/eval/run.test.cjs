@@ -4034,11 +4034,12 @@ test('denetim servisi: uçtan uca çalıştırma (main): seçenekler özete ve a
     assert.ok(typeof marker.box.id === 'string' && marker.box.id.length > 0);
     assert.ok(!('attemptOpen' in s.tasks[0]));
     assert.deepStrictEqual([s.tasks[0].requestRecord.sandbox, s.tasks[0].requestRecord.sandboxId], [boxName, marker.box.id]);
+    assert.deepStrictEqual(s.tasks[0].attemptBox, { runId: session.runId, name: boxName, id: marker.box.id });
     const cut = recordAttribution.attribute(atStart[0], g.recordDir, { modelRoutes: g.guard.rules.modelRoutes });
     assert.deepStrictEqual(cut.interrupted.map(x => [x.id, x.status, x.file, x.facts.modelRequests]), [['fix-pagination', 'read', `${marker.box.id}.jsonl`, { admitted: 1, unanswered: 0 }]]);
     const done = recordAttribution.attribute(s, g.recordDir, { modelRoutes: g.guard.rules.modelRoutes });
     assert.deepStrictEqual([done.interrupted, done.rowOnly, done.unattributed, done.runIds], [[], [], [], [session.runId]]);
-    assert.deepStrictEqual(done.finished, [{ id: 'fix-pagination', run: 1, at: 'row', sandbox: boxName, file: `${marker.box.id}.jsonl` }]);
+    assert.deepStrictEqual(done.finished, [{ id: 'fix-pagination', run: 1, at: 'row', sandbox: boxName, file: `${marker.box.id}.jsonl`, inSummary: true }]);
     // Aday komutunda sıkıştırmayı kapatan bayrak var.
     // (Kimlik okunurken başlatıcının özeti de alınır; aday komutu, modelin adını taşıyan çağrıdır.)
     const start = sub(env.calls(), 'exec').find(c => c.includes(osb.IMAGE_START) && c.includes('gpt-fake-model'));
@@ -4355,12 +4356,15 @@ test('runTrial: işaret oturumun kimliğini taşır; aday kutusu açılınca kut
   assert.deepStrictEqual(order, ['write', 'box', 'write', 'start', 'write']);
   assert.deepStrictEqual(writes[0], [{ id: 't', run: 1, pass: null, trialStartedAt: T0, attemptOpen: { attempt: 1, startedAt: T0, runId: RUN_X } }]);
   assert.deepStrictEqual(writes[1], [{ id: 't', run: 1, pass: null, trialStartedAt: T0, attemptOpen: { attempt: 1, startedAt: T0, runId: RUN_X, box: { name: `mev-${RUN_X}-1`, id: 'box-1' } } }]);
-  // Biten denemenin satırı işaret taşımaz.
+  // Biten denemenin satırı işaret taşımaz; kutu bağı satırda kalır.
   assert.ok(!('attemptOpen' in result) && !('attemptOpen' in results[0]));
+  assert.deepStrictEqual(result.attemptBox, { runId: RUN_X, name: `mev-${RUN_X}-1`, id: 'box-1' });
+  assert.deepStrictEqual(writes[2][0].attemptBox, result.attemptBox);
   // Oturum kimliği olmayan arka uçta (yerel) işaret eskisi gibidir.
   const plain = [];
   runModule.runTrial({ results: [], task: { id: 't', run: 1 }, now: tick(), runOnce: () => ({ id: 't', run: 1, pass: true }), persist: rows => plain.push(JSON.parse(JSON.stringify(rows))) });
   assert.deepStrictEqual(plain[0][0].attemptOpen, { attempt: 1, startedAt: T0 });
+  assert.ok(!('attemptBox' in plain[1][0]), 'kutu açılmadıysa bağ yazılmaz');
   // Biçimi beklenmeyen oturum kimliğiyle hiçbir şey yazılmaz ve aday başlatılmaz.
   for (const bad of ['', 'x', '012345678', '01234567890', '012345678G', 7, {}, `${RUN_X}\n`]) {
     let touched = 0;
@@ -4388,6 +4392,9 @@ test('runTrial: ikinci girişimin işareti kendi kutusunu taşır; ilk girişimi
   assert.deepStrictEqual(writes[4][0].attemptOpen, { attempt: 2, startedAt: '2026-12-30T10:00:02.000Z', runId: RUN_X, box: { name: `mev-${RUN_X}-3`, id: 'box-3' } });
   // İkinci girişim sürerken özet: satır ilk girişimin kaydını, işaret ikinci girişimin kutusunu taşır; okuyucu ikisini ayırır.
   assert.deepStrictEqual(writes[4][0].requestRecord, first);
+  // Her girişimin bağı kendi sonucunda kalır: ara satırda ilk girişiminki, son satırda ikincininki ve timeoutRetries altında ilkininki.
+  assert.deepStrictEqual(writes[4][0].attemptBox, { runId: RUN_X, name: `mev-${RUN_X}-1`, id: 'box-1' });
+  assert.deepStrictEqual([result.attemptBox.name, result.timeoutRetries[0].attemptBox.name], [`mev-${RUN_X}-3`, `mev-${RUN_X}-1`]);
   assert.deepStrictEqual(recordAttribution.attemptsOf({ tasks: writes[4] }).map(a => [a.at, a.interrupted, a.box.name]),
     [['row (first attempt)', false, `mev-${RUN_X}-1`], ['row', true, `mev-${RUN_X}-3`]]);
   assert.deepStrictEqual(recordAttribution.attemptsOf({ tasks: [result] }).map(a => [a.at, a.interrupted, a.box.name]),
@@ -4496,6 +4503,37 @@ test('yarıda kesilen girişim uçtan uca: çalıştırıcı adaydan sonra durur
       const gone = recordAttribution.attribute(summary, g.recordDir, routes);
       assert.deepStrictEqual(gone.interrupted.map(x => [x.status, x.read, 'facts' in x]), [['not_found', false, false]]);
       assert.strictEqual(gone.unreadInterrupted, 1);
+    });
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    env.cleanup();
+    g.cleanup();
+  }
+});
+
+test('aday çalıştıktan sonraki çalıştırıcı hatası: sayılar yazılamasa da kutu bağı satırda kalır ve kayıt o girişime okunur', () => {
+  const g = guardSetup();
+  const env = osEnv({ ...GUARD_LINUX, guard: g.guard });
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-out-'));
+  const routes = { modelRoutes: g.guard.rules.modelRoutes };
+  try {
+    withEnv({ FAKE_MODE: 'fix', FAKE_OS_RECORD_DIR: g.recordDir, FAKE_OS_RECORD: 'unanswered' }, () => {
+      const a = { ...osArgs(env.session), ...GUARD_ARGS };
+      const task = load('fix-pagination');
+      // Çalışma klasörü indirilirken hata: aday istek göndermiştir, çalıştırıcı kaydı okuyamadan girişim biter.
+      env.session.transfer = () => { throw new Error('ENOSPC: staging is full'); };
+      const writes = [];
+      const { result } = runModule.runTrial({ results: [], task, runId: env.session.runId, persist: rows => writes.push(JSON.parse(JSON.stringify(rows))),
+        runOnce: hooks => evaluate(a, task, outDir, hooks) });
+      assert.deepStrictEqual([result.pass, result.errorAfterModel, 'requestRecord' in result, 'attemptOpen' in result], [null, true, false, false]);
+      const name = `mev-${env.session.runId}-1`;
+      assert.deepStrictEqual([result.attemptBox.runId, result.attemptBox.name], [env.session.runId, name]);
+      const id = result.attemptBox.id;
+      assert.deepStrictEqual(fs.readdirSync(g.recordDir), [`${id}.jsonl`]);
+      const out = recordAttribution.attribute({ tasks: writes.at(-1) }, g.recordDir, routes);
+      assert.deepStrictEqual(out.runIds, [env.session.runId]);
+      assert.deepStrictEqual(out.finished.map(x => [x.id, x.sandbox, x.file, x.inSummary, x.facts.modelRequests]), [['fix-pagination', name, `${id}.jsonl`, false, { admitted: 1, unanswered: 1 }]]);
+      assert.deepStrictEqual([out.rowOnly, out.unattributed, out.interrupted], [[], [], []]);
     });
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });

@@ -2151,7 +2151,8 @@ function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
 //   kutusu açılınca, aday başlatılmadan önce, bir kez daha yazılır: box: { name, id }. İstek kaydının dosyası kutunun
 //   kimliğinden adlanır ve satırları kutunun adını taşır: yarıda kesilen girişimin kaydı bu bağla o girişime atfedilir
 //   (record-attribution.cjs). Kutu yazılamazsa aday başlatılmaz. Çalıştırıcı işaret ile kutunun yazımı arasında durursa
-//   işaret kutu taşımaz: o girişimin kaydı girişime bağlanamaz (aday o anda başlamamıştır).
+//   işaret kutu taşımaz: o girişimin kaydı girişime bağlanamaz (aday o anda başlamamıştır). Girişim bitince bağ satırda
+//   attemptBox: { runId, name, id } olarak kalır (işaret kalkar, bağ kalkmaz).
 // - Süre aşımıyla yinelenecek ilk girişim bitince, ikinci girişim başlamadan: satır o girişimin sonucudur (pass null,
 //   timedOut, timeoutUnmeasured). Çalıştırıcı iki girişimin arasında ya da ikincisi sürerken durursa devam ettirilen
 //   çalıştırma harcanan hakkı bu satırdan okur (priorTimeouts): var olan kural, hak deneme başına birdir.
@@ -2182,8 +2183,11 @@ function runTrial({ results, task, runOnce, persist, redact = x => x, setAside =
     const open = { attempt, startedAt, ...(runId ? { runId } : {}) };
     const openRow = more => mergeResult(results, { ...(carried || { id, run, pass: null }), ...(known ? { trialStartedAt } : {}), attemptOpen: { ...open, ...more } });
     persist(openRow({}));
-    const r = runOnce({ onBox: box => persist(openRow({ box: boxLink(box, runId) })) });
-    return { ...r, ...times, endedAt: now() };
+    // Kutu bağı işaretle birlikte kalkmaz: girişim bitince satırında attemptBox olarak kalır (istek kaydı okunamadan,
+    // ör. aday çalıştıktan sonraki bir çalıştırıcı hatasıyla biten girişimin kaydı da girişimine bağlanabilsin).
+    let linked = null;
+    const r = runOnce({ onBox: box => { const link = boxLink(box, runId); persist(openRow({ box: link })); linked = link; } });
+    return { ...r, ...times, endedAt: now(), ...(linked ? { attemptBox: { ...(runId ? { runId } : {}), ...linked } } : {}) };
   };
   const beforeRetry = first => {
     const moved = setAside('timeout');

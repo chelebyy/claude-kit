@@ -82,6 +82,8 @@ test('yarıda kesilen girişim: kutusu işarette yazılıysa kaydı o girişime 
   assert.deepStrictEqual([out.problem, out.runIds, out.unreadInterrupted, out.rowOnly, out.unattributed, out.finished], [null, [RUN_A], 0, [], [], []]);
   const a = pick(out.interrupted, 't1'), b = pick(out.interrupted, 't2');
   assert.deepStrictEqual([a.status, a.read, a.file, a.at, a.attempt, a.runId, a.box], ['read', true, `${byId.id}.jsonl`, 'row', 1, RUN_A, byId]);
+  // Bu araç kutunun silindiğini doğrulamaz: okunan kayıt "son hali" diye işaretlenmez.
+  assert.deepStrictEqual([a.final, b.final], [false, false]);
   // Sayılar kaydın kendisinden gelir: yanıtı görülmeyen model isteği sayılır (nasıl okunacağına bu modül karar vermez).
   assert.deepStrictEqual([a.facts.locatedBy, a.facts.modelRequests, a.facts.requests.total], ['id', { admitted: 1, unanswered: 1 }, 2]);
   assert.deepStrictEqual([b.status, b.read, b.file, b.facts.locatedBy, b.facts.modelRequests], ['read', true, 'baska-bir-ad.jsonl', 'name', { admitted: 1, unanswered: 0 }]);
@@ -176,7 +178,7 @@ test('aynı dosyaya iki ayrı kutuyla ulaşan girişimlerin ikisi de okunmamış
   assert.deepStrictEqual(out.rowOnly.map(x => [x.file, x.facts.found]), [['ortak.jsonl', true]]);
   // Biten bir girişimin bağı da aynı denetimden geçer: kimliği başka bir kutunun dosyasını gösteriyorsa dosya ona yazılmaz.
   const fin = attribute({ tasks: [{ id: 't', pass: true, requestRecord: rec({ name: `mev-${RUN_A}-2`, id: 'ortak' }) }] }, r.dir, routes);
-  assert.deepStrictEqual(fin.finished, [{ id: 't', run: 1, at: 'row', sandbox: `mev-${RUN_A}-2`, file: null, problem: 'conflict' }]);
+  assert.deepStrictEqual(fin.finished, [{ id: 't', run: 1, at: 'row', sandbox: `mev-${RUN_A}-2`, file: null, inSummary: true, problem: 'conflict' }]);
   assert.deepStrictEqual(fin.rowOnly.map(x => x.file), ['ortak.jsonl']);
 });
 
@@ -192,9 +194,9 @@ test('biten girişimlerin kayıtları onlara bağlanır ve satıra atfedilenler 
   ] };
   const out = attribute(summary, r.dir, routes);
   assert.deepStrictEqual(out.finished, [
-    { id: 't', run: 2, at: 'row', sandbox: again.name, file: `${again.id}.jsonl` },
-    { id: 't', run: 2, at: 'previousAttempts[0] (first attempt)', sandbox: first.name, file: `${first.id}.jsonl` },
-    { id: 'u', run: 1, at: 'row', sandbox: lost.name, file: null, problem: 'not_found' },
+    { id: 't', run: 2, at: 'row', sandbox: again.name, file: `${again.id}.jsonl`, inSummary: true },
+    { id: 't', run: 2, at: 'previousAttempts[0] (first attempt)', sandbox: first.name, file: `${first.id}.jsonl`, inSummary: true },
+    { id: 'u', run: 1, at: 'row', sandbox: lost.name, file: null, inSummary: false, problem: 'not_found' },
   ]);
   assert.deepStrictEqual(out.interrupted.map(x => [x.id, x.run, x.at, x.attempt, x.status, x.file]), [['t', 2, 'previousAttempts[0]', 2, 'read', `${cut.id}.jsonl`]]);
   assert.deepStrictEqual(out.rowOnly.map(x => x.file), [`${extra.id}.jsonl`]);
@@ -269,4 +271,55 @@ test('komut satırı: özet ve kayıt klasöründen JSON yazar; eksik seçenek v
   assert.throws(() => main([path.join(out, 'yok'), '--guard-record-dir', r.dir]), /summary\.json okunamadı \(ENOENT\)/);
   fs.writeFileSync(path.join(out, 'summary.json'), '[]');
   assert.throws(() => main([out, '--guard-record-dir', r.dir]), /summary\.json bir nesne değil/);
+});
+
+test('biten girişimin bağı satırda kalır: kaydı özete yazılamamış girişimin dosyası ona bağlanır ve burada okunur', () => {
+  const r = recordDir();
+  const crashed = box(RUN_A, 1), late = box(RUN_A, 3), fine = box(RUN_B, 1);
+  r.forBox(crashed, 'unanswered');
+  r.forBox(late);
+  r.forBox(fine);
+  const link = b => ({ runId: BOX_NAME_RE.exec(b.name)[1], name: b.name, id: b.id });
+  const summary = { tasks: [
+    // Aday çalıştıktan sonra çalıştırıcı hatasıyla biten girişim: sayılar yazılamadı, bağ kaldı.
+    { id: 'crashed', pass: null, error: 'ENOSPC', errorAfterModel: true, attemptBox: link(crashed) },
+    // Çalıştırıcı kaydı o sırada bulamadı (ör. yanlış klasör); dosya şimdi yerinde.
+    { id: 'late', pass: true, attemptBox: link(late), requestRecord: { found: false, problem: 'not_found', settled: true, final: true, sandbox: late.name, sandboxId: late.id } },
+    { id: 'fine', pass: true, attemptBox: link(fine), requestRecord: rec(fine) },
+  ] };
+  const out = attribute(summary, r.dir, routes);
+  assert.deepStrictEqual(out.runIds, [RUN_A, RUN_B]);
+  assert.deepStrictEqual(out.finished.map(x => [x.id, x.file, x.inSummary, x.problem, x.facts && x.facts.modelRequests]), [
+    ['crashed', `${crashed.id}.jsonl`, false, undefined, { admitted: 1, unanswered: 1 }],
+    ['late', `${late.id}.jsonl`, false, undefined, { admitted: 1, unanswered: 0 }],
+    ['fine', `${fine.id}.jsonl`, true, undefined, undefined],
+  ]);
+  // Hiçbir kayıt "bağlanamayan" ya da girişimi bilinmeyen diye kalmaz.
+  assert.deepStrictEqual([out.rowOnly, out.unattributed, out.interrupted], [[], [], []]);
+  // Bağ yalnızca attemptBox'ta olsa da (kayıt alanı hiç yok) oturum bilinir: aynı oturumun başka kutuları satıra atfedilir.
+  r.forBox(box(RUN_A, 5));
+  assert.deepStrictEqual(attribute({ tasks: [summary.tasks[0]] }, r.dir, routes).rowOnly.map(x => x.file), [`${late.id}.jsonl`, `id-${RUN_A}-5.jsonl`]);
+  // Dosyası olmayan ya da başka kutunun satırını taşıyan kayıt okunmuş gösterilmez.
+  const gone = box(RUN_C, 1), mixed = box(RUN_C, 2);
+  r.forBox(mixed, 'ok', JSON.stringify({ t: 't', sandbox: `mev-${RUN_C}-9`, kind: 'request', request_id: 'r9', route: 'responses', decision: 'allow' }) + '\n');
+  const bad = attribute({ tasks: [{ id: 'gone', pass: null, attemptBox: link(gone) }, { id: 'mixed', pass: null, attemptBox: link(mixed) }] }, r.dir, routes);
+  assert.deepStrictEqual(bad.finished.map(x => [x.id, x.file, x.inSummary, x.problem, 'facts' in x]), [['gone', null, false, 'not_found', false], ['mixed', null, false, 'conflict', false]]);
+  assert.deepStrictEqual(bad.rowOnly.map(x => x.file), [`${mixed.id}.jsonl`]);
+  // Bağ ile kayıt alanı ayrı kutuları gösteriyorsa ya da bağın biçimi bozuksa dosya o girişime yazılmaz.
+  const twoBoxes = attribute({ tasks: [{ id: 'x', pass: true, attemptBox: link(fine), requestRecord: rec(late) }, { id: 'y', pass: true, attemptBox: { name: 'kutu' }, requestRecord: rec(crashed) }] }, r.dir, routes);
+  assert.deepStrictEqual(twoBoxes.finished.map(x => [x.id, x.file, x.problem]), [['x', null, 'conflict'], ['y', null, 'conflict']]);
+});
+
+test('girişimler: kayıt alanı taşımayan ara satırda da süre aşımına düşen ilk girişim sayılır', () => {
+  // Denetim servisi bağlı olmayan çalıştırma: ilk girişim süre aşımına düştü, ikincisi sürerken çalıştırıcı durdu.
+  const mid = { id: 't', run: 1, pass: null, timedOut: true, timeoutUnmeasured: true, attemptOpen: { attempt: 2, startedAt: 's' } };
+  assert.deepStrictEqual(attemptsOf({ tasks: [mid] }).map(a => [a.at, a.interrupted, a.box]), [['row (first attempt)', false, null], ['row', true, null]]);
+  // Devam ettirilince: yeni satır, ve önceki satırın iki girişimi.
+  assert.deepStrictEqual(attemptsOf({ tasks: [{ id: 't', run: 1, pass: true, previousAttempts: [mid] }] }).map(a => [a.at, a.interrupted]),
+    [['row', false], ['previousAttempts[0] (first attempt)', false], ['previousAttempts[0]', true]]);
+  // İlk girişimi kesilen satır (başka sonucu yok) tek girişimdir.
+  assert.deepStrictEqual(attemptsOf({ tasks: [{ id: 't', pass: null, attemptOpen: { attempt: 1, startedAt: 's' } }] }).map(a => [a.at, a.interrupted]), [['row', true]]);
+  // Bağ satırda (attemptBox) duruyorsa ilk girişim kutusuyla çıkar.
+  const linked = { ...mid, attemptBox: { runId: RUN_A, name: `mev-${RUN_A}-1`, id: 'i1' }, attemptOpen: { attempt: 2, startedAt: 's', runId: RUN_A, box: { name: `mev-${RUN_A}-3`, id: 'i3' } } };
+  assert.deepStrictEqual(attemptsOf({ tasks: [linked] }).map(a => [a.at, a.interrupted, a.box.name]), [['row (first attempt)', false, `mev-${RUN_A}-1`], ['row', true, `mev-${RUN_A}-3`]]);
 });

@@ -7,8 +7,8 @@
 // Çıktı JSON'dur ve yerel yol taşımaz. Ağ ve alt süreç yoktur; hiçbir dosya yazılmaz.
 //
 // Bağ: çalıştırıcı (run.cjs runTrial) OpenShell arka ucunda her girişimin işaretine oturumun kimliğini (runId) ve, aday
-// kutusu açılınca, kutunun adını ve kimliğini yazar (attemptOpen.box); biten girişimin sayıları da kutusunu taşır
-// (requestRecord.sandbox, sandboxId). Kutu adları mev-<runId>-<sıra> biçimindedir; kayıt dosyası kutunun kimliğinden
+// kutusu açılınca, kutunun adını ve kimliğini yazar (attemptOpen.box); girişim bitince bağ satırda kalır (attemptBox) ve
+// biten girişimin sayıları da kutusunu taşır (requestRecord.sandbox, sandboxId). Kutu adları mev-<runId>-<sıra> biçimindedir; kayıt dosyası kutunun kimliğinden
 // adlanır ve satırları kutunun adını taşır (guard/record.cjs).
 //
 // Bu modül yalnızca atfeder ve sayar (guard-attach.cjs readRecord): bir kaydın eksik ya da kurala aykırı olup olmadığına,
@@ -37,18 +37,27 @@ const validName = name => (typeof name === 'string' && BOX_NAME_RE.test(name) ? 
 
 // Bir özetin girişimleri, kayıt bağlarıyla. Her satır ve previousAttempts altındaki her eski satır şunları verir:
 // - timeoutRetries altındaki her girişim: bitmiş (süre aşımına düşen ilk girişim).
-// - attemptOpen taşıyan satır: yarıda kesilen girişim (bağı işaretten). Böyle bir satırın requestRecord alanı, varsa,
-//   süre aşımına düşen ilk girişiminindir (runTrial ara satırı): ayrı, bitmiş bir girişim olarak sayılır.
-// - attemptOpen taşımayan satır: bitmiş girişim (bağı requestRecord'dan; kayıt yoksa bağ da yoktur).
-// Dönen her girişim: { id, run, at, interrupted, attempt?, startedAt?, runId, box: { name, id } | null }.
+// - attemptOpen taşıyan satır: yarıda kesilen girişim (bağı işaretten). Böyle bir satır süre aşımına düşen ilk girişimin
+//   sonucunu da taşıyorsa (runTrial ara satırı: timeoutUnmeasured, attemptBox ya da requestRecord) o, ayrı ve bitmiş bir
+//   girişim olarak sayılır.
+// - attemptOpen taşımayan satır: bitmiş girişim.
+// Bitmiş girişimin bağı attemptBox'tan, yoksa (bu alandan önce yazılmış satır) requestRecord'daki kutudan okunur; ikisi de
+// yoksa bağ yoktur. İkisi ayrı kutuları gösteriyorsa bağ çelişkilidir (mismatch).
+// Dönen her girişim: { id, run, at, interrupted, attempt?, startedAt?, runId, box: { name, id } | null }; bitmiş
+// girişimde ayrıca recorded: özetteki requestRecord bulunmuş bir kaydın sayılarını taşıyor mu.
 function attemptsOf(summary) {
   const out = [];
   const rows = isObj(summary) && Array.isArray(summary.tasks) ? summary.tasks : [];
   const finished = (trial, at, x) => {
     const rec = isObj(x.requestRecord) ? x.requestRecord : null;
-    const name = rec ? validName(rec.sandbox) : null;
+    const link = isObj(x.attemptBox) ? x.attemptBox : null;
+    const recName = rec ? validName(rec.sandbox) : null;
+    const linkName = link ? validName(link.name) : null;
+    const name = linkName || recName;
+    const id = linkName ? validId(link.id) : rec ? validId(rec.sandboxId) : null;
     out.push({ ...trial, at, interrupted: false, ...(typeof x.startedAt === 'string' ? { startedAt: x.startedAt } : {}),
-      runId: runIdOf(name), box: name ? { name, id: validId(rec.sandboxId) } : null });
+      runId: runIdOf(name), box: name ? { name, id } : null, recorded: Boolean(rec && rec.found === true),
+      ...((linkName && recName && linkName !== recName) || (link && !linkName) ? { mismatch: true } : {}) });
   };
   for (const row of rows) {
     if (!isObj(row)) continue;
@@ -59,7 +68,7 @@ function attemptsOf(summary) {
       const at = k === 0 ? 'row' : `previousAttempts[${k - 1}]`;
       (Array.isArray(x.timeoutRetries) ? x.timeoutRetries : []).forEach((t, j) => { if (isObj(t)) finished(trial, `${at}.timeoutRetries[${j}]`, t); });
       if (x.attemptOpen) {
-        if (isObj(x.requestRecord)) finished(trial, `${at} (first attempt)`, x);
+        if (isObj(x.requestRecord) || isObj(x.attemptBox) || x.timeoutUnmeasured === true) finished(trial, `${at} (first attempt)`, x);
         const m = isObj(x.attemptOpen) ? x.attemptOpen : {};
         const name = isObj(m.box) ? validName(m.box.name) : null;
         const marked = typeof m.runId === 'string' && RUN_ID_RE.test(m.runId) ? m.runId : null;
@@ -86,8 +95,12 @@ function attemptsOf(summary) {
 //   interrupted: yarıda kesilen her girişim: { id, run, at, attempt?, startedAt?, runId, box, status, read, file?, facts? }.
 //     status: read | no_link (reason: old_format, box_not_recorded, bad_box) | conflict (reason) | not_found | ambiguous |
 //     unreadable | too_large | too_many_files | folder_changed. read yalnızca status read iken true'dur.
-//   finished: biten girişimlerin bağlı olduğu kayıt dosyaları: { id, run, at, sandbox, file | null, problem? } (sayıları
-//     özetteki requestRecord'dadır; burada yeniden okunmaz). problem: not_found, ambiguous, conflict ...
+//     Okunan kayıt final: false taşır: bu araç kutunun silindiğini doğrulamaz; çalıştırıcı girişim sürerken durduysa kutu
+//     süre sınırı dolana kadar yaşayabilir ve kayıt okunduktan sonra büyüyebilir (sayılar okunduğu ana aittir).
+//   finished: biten girişimlerin bağlı olduğu kayıt dosyaları: { id, run, at, sandbox, file | null, inSummary, problem?,
+//     facts? }. inSummary true: sayıları özetteki requestRecord'dadır ve burada yeniden okunmaz. inSummary false: özet o
+//     girişim için bulunmuş bir kaydın sayılarını taşımıyor (kayıt okunamadan biten girişim, ya da çalıştırıcı kaydı o
+//     sırada bulamadı); dosya bulunduysa burada okunur (facts). problem: not_found, ambiguous, conflict ...
 //   rowOnly: bu özetin bir çalıştırmasına ait olduğu kutu adından anlaşılan, ama hiçbir girişime bağlanamayan (ya da bir
 //     girişime bağlanması çelişkili ya da okunamamış olan) kayıt dosyaları: { file, sandbox, runId, facts } (sözleşme (a):
 //     satıra atfedilir ve okunur; facts.found false olabilir).
@@ -98,7 +111,7 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
   const attempts = attemptsOf(summary);
   const runIds = [...new Set(attempts.map(a => a.runId).filter(Boolean))].sort();
   const listed = guardAttach.listRecords(recordDir);
-  const strip = a => { const { mismatch, badBox, interrupted, ...rest } = a; return rest; };
+  const strip = a => { const { mismatch, badBox, interrupted, recorded, ...rest } = a; return rest; };
   if (listed.problem) {
     const interrupted = attempts.filter(a => a.interrupted).map(a => ({ ...strip(a), status: listed.problem, read: false }));
     return { problem: listed.problem, runIds, interrupted, finished: [], rowOnly: [], unattributed: [], unreadInterrupted: interrupted.length };
@@ -124,9 +137,17 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
     if (!a.interrupted) {
       if (!a.box) return;
       const f = fileOf(i);
-      const problem = !f ? located[i].problem : contested(f) || foreign(f, a) ? 'conflict' : null;
+      let problem = a.mismatch ? 'conflict' : !f ? located[i].problem : contested(f) || foreign(f, a) ? 'conflict' : null;
+      // Özet o girişimin sayılarını taşımıyorsa kayıt burada okunur: bağlanmış ama hiç okunmamış bir dosya kalmasın.
+      let facts = null;
+      if (!problem && !a.recorded) {
+        facts = guardAttach.readRecord(recordDir, { id: a.box.id || undefined, name: a.box.name, modelRoutes, dirState });
+        if (!facts.found) { problem = facts.problem || 'unreadable'; facts = null; }
+        else if (facts.otherSandbox > 0) { problem = 'conflict'; facts = null; }
+      }
       if (!problem) consumed.add(f);
-      finished.push({ id: a.id, run: a.run, at: a.at, sandbox: a.box.name, file: problem ? null : f, ...(problem ? { problem } : {}) });
+      finished.push({ id: a.id, run: a.run, at: a.at, sandbox: a.box.name, file: problem ? null : f, inSummary: a.recorded,
+        ...(problem ? { problem } : {}), ...(facts ? { facts } : {}) });
       return;
     }
     const base = strip(a);
@@ -141,7 +162,7 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
     if (!facts.found) return unread(facts.problem || 'unreadable');
     if (facts.otherSandbox > 0) return unread('conflict', 'lines_from_another_box');
     consumed.add(f);
-    interrupted.push({ ...base, status: 'read', read: true, file: f, facts });
+    interrupted.push({ ...base, status: 'read', read: true, file: f, final: false, facts });
   });
 
   const rowOnly = [];
