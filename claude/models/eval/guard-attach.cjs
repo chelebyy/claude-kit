@@ -44,8 +44,9 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x
 // ya da başka bir alana sabitlenmiş, ya da hiç model yolu olmayan bir kuralla hiçbir sandbox açılmaz. Kural açıkken
 // gövdesi serbest bir yan yol da ('side' ve body 'any') hatadır: gövde taşıyan yan istek reddedilir (kullanıcı kararı,
 // 2026-12-28) ve böyle bir yol adaya servisin içine bakmadığı bir çıkış verirdi (ör. modele başka bir adresten
-// ulaşmak). Kayıt kipinde yüklenir: orada hiçbir istek reddedilmez. Bu denetim yalnızca bu okuyucudan geçen dosyaları
-// kapsar; servisin kendisi böyle bir yolu hâlâ tanır. Hata iletileri dosyanın içeriğini taşımaz.
+// ulaşmak). Kayıt kipinde yüklenir: orada hiçbir istek reddedilmez. Aynı şartı servisin kural doğrulaması da uygular
+// (guard/rules.cjs, specProblem): bu okuyucudan geçmeyen bir kuralı servis de yüklemez. Model sabiti denetimi yalnızca
+// bu okuyucudan geçen dosyaları kapsar. Hata iletileri dosyanın içeriğini taşımaz.
 // Dönüş: { spec (doldurulmuş), mode, digest (dosyanın özeti), modelRoutes (model yollarının kimlikleri), hosts }.
 function loadRules(file, { model, effort }) {
   // Yol bir dizgedir: bir URL nesnesi ya da Buffer, aşağıdaki ad denetiminin gördüğü addan başka bir dosyayı okutabilir.

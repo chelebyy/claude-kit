@@ -219,6 +219,22 @@ test('geçersiz kuralla gelen istek reddedilir', async t => {
   assert.strictEqual((await c.next()).data.deny.diagnostics.reason_code, 'config_invalid');
 });
 
+test('reddetme kipinde gövdesi serbest yan yol taşıyan kural geçersizdir: ValidateConfig reddeder ve o kuralla gelen istek reddedilir; kayıt kipinde geçerlidir', async t => {
+  const s = await start(t);
+  const withFree = mode => { const c = spec(mode); c.routes.push({ id: 'events', host: 'api.example.test', method: 'POST', path: '/events', kind: 'side', body: 'any' }); return c; };
+  const bad = (await unary(s.base, 'ValidateConfig', { config: struct(withFree('enforce')) })).data;
+  assert.strictEqual(bad.valid, false);
+  assert.match(bad.reason, /route events: an enforcing rule cannot have a side route with a free body/);
+  assert.strictEqual((await unary(s.base, 'ValidateConfig', { config: struct(withFree('record')) })).data.valid, true);
+  // Ağ geçidi doğrulamayı atlasa da kural akışın açılışında yeniden sınanır: serbest yola giden istek de, model isteği de reddedilir.
+  const side = session(s.hooks, 'EvaluateHttpRequestHook');
+  side.send(reqPreflight({ request: { target: { scheme: 'https', host: 'api.example.test', port: 443, method: 'POST', path: '/events', query: '' }, headers: [] } }, withFree('enforce')));
+  assert.strictEqual((await side.next()).data.deny.diagnostics.reason_code, 'config_invalid');
+  const model = session(s.hooks, 'EvaluateHttpRequestHook');
+  model.send(reqPreflight({}, withFree('enforce')));
+  assert.strictEqual((await model.next()).data.deny.diagnostics.reason_code, 'config_invalid');
+});
+
 test('karar verilmeden kapanan akış da istek sonu satırı bırakır: oturum sonu olayı gelmese de istek kayıttan kaybolmaz', () => {
   const headFail = { request: { target: { host: 'api.example.test', method: 'POST', path: '/v1/messages', query: 'probe=1' }, headers: [{ name: 'x-other', value: '1' }] } };
   // Akışın üç kapanma yolu; her birinde gövdesi beklenen istek (record kipi, baş şartına takılmış) tek bir satır bırakır.

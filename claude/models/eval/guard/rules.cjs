@@ -11,7 +11,7 @@
 //   ROUTE = { id, host, method, path, kind: 'model' | 'side',
 //             query: 'any' | [tam sorgu metni, ...]   (yoksa yalnızca boş sorgu),
 //             headers: { allow: [ad], pins: { ad: [değer] }, tokens: { ad: [parça] }, require: [ad], observe: [ad] }   (isteğe bağlı),
-//             body: 'none' | 'any'                      (side; yoksa 'none'),
+//             body: 'none' | 'any'                      (side; yoksa 'none'; 'any' yalnızca mode 'record' iken geçerlidir),
 //             body: { opaque: [yol], paths: [yol], pins: { yol: [değer] }, require: [yol], observe: [yol],
 //                     elements: { 'dizi[]': { by: anahtar, cases: { değer: { require: [öğe içi yol] } } } },
 //                     digests: { yol: [sha256] }, observe_digests: [yol], string_or: [yol] }               (model),
@@ -187,6 +187,10 @@ function specProblem(spec) {
     if (r.response_headers !== undefined && !(strList(r.response_headers, 64) && r.response_headers.every(n => /^[a-z0-9-]+$/.test(n)))) return at + ': response_headers must be a list of lowercase names';
     if (r.kind === 'side') {
       if (r.body !== undefined && r.body !== 'none' && r.body !== 'any') return at + ': a side route body must be "none" or "any"';
+      // Gövde taşıyan yan istek reddedilir (kullanıcı kararı, 2026-12-28). Reddeden bir kuralda gövdesi serbest yan yol,
+      // adaya servisin içine bakmadığı bir çıkış verirdi (ör. modele başka bir adresten ulaşmak). Kayıt kipinde tanınır:
+      // orada hiçbir istek reddedilmez ve gözlem taslağı gövdeli yan istekleri böyle görebilir.
+      if (spec.mode === 'enforce' && r.body === 'any') return at + ': an enforcing rule cannot have a side route with a free body (body "any"); side routes are body-less';
       if (r.response !== undefined) return at + ': a side route has no response reader';
       continue;
     }
