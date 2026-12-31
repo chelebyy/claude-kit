@@ -4583,7 +4583,9 @@ test('kilitli bölüm, yazarı güvenilmeyen set: kökteki girdi sayısı ve oku
   } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
 });
 
-test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kimliği taşımaz', () => {
+// Yazarı güvenilmeyen set yalnızca OpenShell arka ucuyla koşulur; o arka uç macOS'ta yoktur ve komut orada daha
+// argümanlarda reddedilir (kök denetimine varmadan).
+test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kimliği taşımaz', { skip: process.platform === 'darwin' && 'OpenShell arka ucu macOS\'ta yok' }, () => {
   const s = reviewSet(['foo', 'foo.run2']);
   try {
     const cli = (...extra) => s.cli('--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '2', ...extra);
