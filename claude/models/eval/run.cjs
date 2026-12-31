@@ -2029,13 +2029,13 @@ function untrustedTreeDigestRaw(base, skipNames, norm, limits, stop) {
     try { fd = fs.openSync(abs, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0)); } catch { throw stop('not readable in place'); }
     try {
       if (testHooks.digestAfterOpen) testHooks.digestAfterOpen(r);
-      const st = fs.fstatSync(fd, { bigint: true });
-      // Önce yer: doğrulanana kadar neden tektir (açılan dosyanın türü ya da boyutu iletiyi ayrıştırmaz).
-      let here = null;
+      // Önce yer: doğrulanana kadar neden tektir (açılan dosyanın türü ya da boyutu, fstat hatası da, iletiyi ayrıştırmaz).
+      let st = null, here = null;
       try {
+        st = fs.fstatSync(fd, { bigint: true });
         if (sameP(fs.realpathSync.native(abs), abs)) here = fs.lstatSync(abs, { bigint: true });
       } catch {}
-      if (!here || here.ino !== st.ino || here.dev !== st.dev) throw stop('not readable in place');
+      if (!st || !here || here.ino !== st.ino || here.dev !== st.dev) throw stop('not readable in place');
       if (!st.isFile() || st.nlink > 1n) throw stop('not a regular file or folder');
       if (st.size > BigInt(limits.fileBytes)) throw stop('file too large');
       const size = Number(st.size);

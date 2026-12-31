@@ -1782,6 +1782,18 @@ test('yazarı güvenilmeyen setin içerik özeti: beklenmeyen dosya sistemi hata
   }
 });
 
+test('yazarı güvenilmeyen setin içerik özeti: açılan dosyanın fstat hatası da yer nedeniyle bildirilir', () => {
+  const root = digestSet();
+  const real = fs.fstatSync;
+  try {
+    fs.fstatSync = () => { throw Object.assign(new Error('EIO: i/o error, fstat /gizli/yol'), { code: 'EIO' }); };
+    rejects(() => digestOf(root), 'not readable in place');
+  } finally {
+    fs.fstatSync = real;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('ortam kaydı: yazarı güvenilmeyen sette içerik özeti sınırlı yoldan hesaplanır', () => {
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-digest-out-'));
   const root = digestSet();
