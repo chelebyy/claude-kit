@@ -320,8 +320,10 @@ const UNTRUSTED_SET_LIMITS = Object.freeze({ entries: 1000, taskJsonBytes: 64 * 
 // yalnızca koşulan görevlere bakar) öteki klasörleri de. Bu yüzden özetin kendi set geneli sınırları vardır. Sayılar
 // ölçülmüş bir setten değil, görev başına sınırlardan türetildi: dosya ve klasör sayısı sınırında yirmi, bayt sınırında
 // on altı görevlik yer; tek dosya sınırı görev başına sınırla aynıdır; derinlik set kökünden sayıldığı için bir fazladır.
+// pathBytes: bellekte tutulan göreli yolların toplam uzunluğu (UTF-8 bayt); çok sayıda çok uzun adlı boş dosya öteki
+// sınırların hiçbirine takılmadan belleği ve sıralamayı tüketirdi.
 const UNTRUSTED_DIGEST_LIMITS = Object.freeze({ files: 20 * UNTRUSTED_LIMITS.files, dirs: 20 * UNTRUSTED_LIMITS.dirs, depth: UNTRUSTED_LIMITS.depth + 1,
-  bytes: 16 * UNTRUSTED_LIMITS.bytes, fileBytes: UNTRUSTED_LIMITS.fileBytes });
+  bytes: 16 * UNTRUSTED_LIMITS.bytes, fileBytes: UNTRUSTED_LIMITS.fileBytes, pathBytes: 16 * 1024 * 1024 });
 // Yazarı güvenilmeyen setin kök girdileri. Klasör akışla okunur: sınır aşılınca kalan girdiler belleğe alınmadan durulur.
 // İleti yazarın metnini taşımaz.
 function untrustedRootEntries(dir) {
@@ -1947,28 +1949,47 @@ function treeDigest(root, exclude = [], { untrusted = false, limits = UNTRUSTED_
 }
 
 // Yazarı güvenilmeyen setin içerik özeti. treeDigest ile aynı girdiyi aynı sırayla özetler; farkları:
-// - Klasörler akışla okunur ve dosya, klasör, derinlik, tek dosya ve toplam bayt sınırları vardır (limits); sınır
-//   aşılınca kalan girdiler okunmadan durulur.
+// - Klasörler akışla okunur ve dosya, klasör, derinlik, tek dosya, toplam bayt ve toplam yol uzunluğu sınırları vardır
+//   (limits); sınır aşılınca kalan girdiler okunmadan durulur. Bellekte yalnızca göreli yollar tutulur.
 // - Dosya bağlantı izlenmeden bir kez açılır; normal ve tek bağlantılı olmalıdır (sabit bağlantı ana makinedeki bir
 //   dosyanın içeriğini özete katardı) ve okunurken boyutu değişmemelidir. Belleğe bütünüyle alınmaz.
+// - Açılan dosyanın, set içindeki beklenen yerde duran dosya olduğuna içeriği okunmadan önce yeniden bakılır: yolun
+//   gerçek yolu beklenen yol olmalı ve o yoldaki dosya açılan dosyayla aynı olmalıdır (aygıt ve düğüm numarası).
+//   O_NOFOLLOW yalnızca son bileşeni korur (Windows'ta hiç yoktur): taramadan sonra bir üst klasörü bağlantıyla
+//   değiştiren biri, bu denetim olmasa ana makinedeki bir dosyayı okuturdu; klasörü geri koysa da açılan dosya o yerdeki
+//   dosya olmaz.
 // - Alt klasörün gerçek yolu üst klasörün gerçek yolu + ad olmalıdır (junction).
-// - İletiler yol ya da ad taşımaz: neden sabit bir sözdür.
+// - İletiler yol ya da ad taşımaz: neden sabit bir sözdür; beklenmeyen her dosya sistemi hatası da öyle bildirilir.
+// Kapatmadığı: özet setin bir anlık görüntüsü değildir. Özet hesaplanırken ya da hesaplandıktan sonra sete yazabilen
+// bir süreç (ör. yazardan geride kalmış bir süreç) özetlenen içerikle koşulan içeriği ayrıştırabilir; görevler sonradan
+// yine canlı klasörden okunur. Bu, olağan yolda da böyledir.
 function untrustedTreeDigest(base, skipNames, norm, limits) {
-  const stop = why => new Error(`görev seti kimliği hesaplanamadı: yazarı güvenilmeyen set reddedildi (${why})`);
+  const stop = why => Object.assign(new Error(`görev seti kimliği hesaplanamadı: yazarı güvenilmeyen set reddedildi (${why})`), { digestStop: true });
+  try {
+    return untrustedTreeDigestRaw(base, skipNames, norm, limits, stop);
+  } catch (e) {
+    if (e && e.digestStop) throw e;
+    throw stop('unreadable');
+  }
+}
+function untrustedTreeDigestRaw(base, skipNames, norm, limits, stop) {
   const sameP = (a, b) => (IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
   const entries = [];
-  let files = 0, dirs = 0;
+  let files = 0, dirs = 0, pathBytes = 0;
+  const add = (r, kind) => {
+    pathBytes += Buffer.byteLength(r);
+    if (pathBytes > limits.pathBytes) throw stop('names too long');
+    entries.push([r, kind]);
+  };
   const walk = (dir, rel, depth, realDir) => {
     if (depth > limits.depth) throw stop('too deep');
-    let d;
-    try { d = fs.opendirSync(dir); } catch { throw stop('unreadable'); }
+    const d = fs.opendirSync(dir);
     try {
       for (let e; (e = d.readSync()) !== null;) {
         const name = e.name;
         const abs = path.join(dir, name);
         const r = rel ? `${rel}/${name}` : name;
-        let st;
-        try { st = fs.lstatSync(abs); } catch { throw stop('unreadable'); }
+        const st = fs.lstatSync(abs);
         if (!rel && (norm(name) === '.git' || skipNames.has(norm(name)))) {
           if (norm(name) !== '.git' && !st.isDirectory()) throw stop('not a regular file or folder');
           continue;
@@ -1976,14 +1997,13 @@ function untrustedTreeDigest(base, skipNames, norm, limits) {
         if (st.isSymbolicLink()) throw stop('link');
         if (st.isDirectory()) {
           if (++dirs > limits.dirs) throw stop('too many folders');
-          let real;
-          try { real = fs.realpathSync.native(abs); } catch { throw stop('unresolvable folder'); }
+          const real = fs.realpathSync.native(abs);
           if (!sameP(real, path.join(realDir, name))) throw stop('junction');
-          entries.push([r, 'dir', abs]);
+          add(r, 'dir');
           walk(abs, r, depth + 1, real);
         } else if (st.isFile()) {
           if (++files > limits.files) throw stop('too many files');
-          entries.push([r, 'file', abs]);
+          add(r, 'file');
         } else {
           throw stop('not a regular file or folder');
         }
@@ -1992,28 +2012,41 @@ function untrustedTreeDigest(base, skipNames, norm, limits) {
   };
   walk(base, '', 0, base);
   entries.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+  if (testHooks.digestAfterWalk) testHooks.digestAfterWalk();
   const C = fs.constants;
   const h = crypto.createHash('sha256');
   const chunk = Buffer.alloc(1024 * 1024);
   let bytes = 0;
-  for (const [r, kind, abs] of entries) {
+  for (const [r, kind] of entries) {
     if (kind === 'dir') { h.update(`D ${r}\0`); continue; }
-    let fd;
-    try { fd = fs.openSync(abs, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0)); } catch { throw stop('unreadable'); }
+    // Tarama gerçek yolları doğruladı: beklenen yer, kökün gerçek yolu + göreli yoldur.
+    const abs = path.join(base, ...r.split('/'));
+    const fd = fs.openSync(abs, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0));
     try {
-      const st = fs.fstatSync(fd);
-      if (!st.isFile() || st.nlink > 1) throw stop('not a regular file or folder');
-      if (st.size > limits.fileBytes) throw stop('file too large');
-      bytes += st.size;
+      if (testHooks.digestAfterOpen) testHooks.digestAfterOpen(r);
+      const st = fs.fstatSync(fd, { bigint: true });
+      if (!st.isFile() || st.nlink > 1n) throw stop('not a regular file or folder');
+      if (st.size > BigInt(limits.fileBytes)) throw stop('file too large');
+      const size = Number(st.size);
+      bytes += size;
       if (bytes > limits.bytes) throw stop('set too large');
-      h.update(`F ${r}\0${st.size}\0`);
+      let here;
+      try {
+        if (!sameP(fs.realpathSync.native(abs), abs)) throw stop('file changed while it was read');
+        here = fs.lstatSync(abs, { bigint: true });
+      } catch (e) {
+        if (e && e.digestStop) throw e;
+        throw stop('file changed while it was read');
+      }
+      if (here.ino !== st.ino || here.dev !== st.dev) throw stop('file changed while it was read');
+      h.update(`F ${r}\0${size}\0`);
       let n = 0;
       for (let got; (got = fs.readSync(fd, chunk, 0, chunk.length, n)) > 0;) {
         n += got;
-        if (n > st.size) throw stop('file changed while it was read');
+        if (n > size) throw stop('file changed while it was read');
         h.update(chunk.subarray(0, got));
       }
-      if (n !== st.size) throw stop('file changed while it was read');
+      if (n !== size) throw stop('file changed while it was read');
     } finally { fs.closeSync(fd); }
   }
   return h.digest('hex');

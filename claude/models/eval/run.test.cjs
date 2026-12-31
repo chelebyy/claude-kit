@@ -1616,7 +1616,7 @@ function digestSet() {
   fs.writeFileSync(path.join(root, 'gizli-gorev', 'sir.txt'), 'abc');
   return root;
 }
-const D_LIMITS = { files: 100, dirs: 100, depth: 10, bytes: 1000, fileBytes: 500 };
+const D_LIMITS = { files: 100, dirs: 100, depth: 10, bytes: 1000, fileBytes: 500, pathBytes: 10000 };
 const digestOf = (root, limits = D_LIMITS, ex = []) => runModule.treeDigest(root, ex, { untrusted: true, limits });
 // Reddin iletisi sabit bir nedendir; setin hiçbir adını taşımaz.
 const rejects = (fn, why) => assert.throws(fn, e => {
@@ -1690,6 +1690,87 @@ test('yazarı güvenilmeyen setin içerik özeti: bağlantı ve sabit bağlantı
       rejects(() => digestOf(root), 'link');
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   } finally { fs.rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('yazarı güvenilmeyen setin içerik özeti: toplam yol uzunluğu sınırlıdır', () => {
+  const root = digestSet();
+  try {
+    // Göreli yolların toplamı: t1, t1/fixture, t1/fixture/x.js, t1/task.json, gizli-gorev, gizli-gorev/sir.txt.
+    const total = ['t1', 't1/fixture', 't1/fixture/x.js', 't1/task.json', 'gizli-gorev', 'gizli-gorev/sir.txt'].reduce((n, r) => n + Buffer.byteLength(r), 0);
+    assert.match(digestOf(root, { ...D_LIMITS, pathBytes: total }), /^[0-9a-f]{64}$/);
+    rejects(() => digestOf(root, { ...D_LIMITS, pathBytes: total - 1 }), 'names too long');
+    // İçeriği boş, adı uzun dosyalar öteki sınırların hiçbirine takılmaz.
+    for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(root, 'gizli-gorev', 'u'.repeat(200) + i), '');
+    rejects(() => digestOf(root, { ...D_LIMITS, pathBytes: 600 }), 'names too long');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('yazarı güvenilmeyen setin içerik özeti: taramadan sonra üst klasörü bağlantıyla değiştirmek ana makinedeki dosyayı okutmaz', () => {
+  const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-digest-out-')));
+  // Ana makinedeki dosya: set içindekiyle aynı adda, normal ve tek bağlantılı.
+  fs.writeFileSync(path.join(outside, 'sir.txt'), 'ana makinenin sirri');
+  const swapIn = root => {
+    fs.renameSync(path.join(root, 'gizli-gorev'), path.join(root, '..', path.basename(root) + '-yedek'));
+    fs.symlinkSync(outside, path.join(root, 'gizli-gorev'), 'junction');
+  };
+  const swapBack = root => {
+    fs.rmSync(path.join(root, 'gizli-gorev'));
+    fs.renameSync(path.join(root, '..', path.basename(root) + '-yedek'), path.join(root, 'gizli-gorev'));
+  };
+  try {
+    // 1) Klasör değiştirilmiş kalır: gerçek yol beklenen yer değildir.
+    let root = digestSet();
+    try {
+      testHooks.digestAfterWalk = () => swapIn(root);
+      rejects(() => digestOf(root), 'file changed while it was read');
+    } finally {
+      delete testHooks.digestAfterWalk;
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(root + '-yedek', { recursive: true, force: true });
+    }
+    // 2) Dosya açıldıktan hemen sonra klasör geri konur: yol yine doğru görünür, ama açılan dosya o yerdeki dosya değildir.
+    root = digestSet();
+    try {
+      testHooks.digestAfterWalk = () => swapIn(root);
+      let back = false;
+      testHooks.digestAfterOpen = r => { if (r === 'gizli-gorev/sir.txt' && !back) { back = true; swapBack(root); } };
+      rejects(() => digestOf(root), 'file changed while it was read');
+      assert.ok(back, 'ana makinedeki dosya gerçekten açıldı ve klasör geri kondu');
+    } finally {
+      delete testHooks.digestAfterWalk;
+      delete testHooks.digestAfterOpen;
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(root + '-yedek', { recursive: true, force: true });
+    }
+    // Kancalar hiçbir şey değiştirmezse özet olağan yolla aynıdır (kancaların kendisi sonucu etkilemez).
+    root = digestSet();
+    try {
+      let seen = 0;
+      testHooks.digestAfterWalk = () => { seen++; };
+      testHooks.digestAfterOpen = () => { seen++; };
+      assert.strictEqual(digestOf(root), runModule.treeDigest(root, []));
+      assert.strictEqual(seen, 4);
+    } finally {
+      delete testHooks.digestAfterWalk;
+      delete testHooks.digestAfterOpen;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  } finally { fs.rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('yazarı güvenilmeyen setin içerik özeti: beklenmeyen dosya sistemi hatası da ad taşımayan iletiyle bildirilir', { skip: (process.platform === 'win32' || process.getuid() === 0) && 'izin bitleriyle okunamayan klasör yalnızca POSIX\'te ve root olmayan hesapta kurulur' }, () => {
+  const root = digestSet();
+  try {
+    fs.chmodSync(path.join(root, 'gizli-gorev'), 0o000);
+    rejects(() => digestOf(root), 'unreadable');
+    fs.chmodSync(path.join(root, 'gizli-gorev'), 0o755);
+    // Okunamayan dosya (açılamaz).
+    fs.chmodSync(path.join(root, 'gizli-gorev', 'sir.txt'), 0o000);
+    rejects(() => digestOf(root), 'unreadable');
+  } finally {
+    try { fs.chmodSync(path.join(root, 'gizli-gorev'), 0o755); } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('ortam kaydı: yazarı güvenilmeyen sette içerik özeti sınırlı yoldan hesaplanır', () => {
