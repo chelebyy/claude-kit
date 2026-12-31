@@ -1705,7 +1705,8 @@ test('yazarı güvenilmeyen setin içerik özeti: toplam yol uzunluğu sınırl�
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('yazarı güvenilmeyen setin içerik özeti: taramadan sonra üst klasörü bağlantıyla değiştirmek ana makinedeki dosyayı okutmaz', () => {
+// Bu iki durum yakalanır; yeniden bakışın iki ad sorgusu arasında klasörü yeniden değiştiren bir süreç yakalanmaz (bilinen sınır).
+test('yazarı güvenilmeyen setin içerik özeti: taramadan sonra üst klasörü bağlantıyla değiştirip öyle bırakmak ya da bir kez geri koymak yakalanır', () => {
   const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-digest-out-')));
   // Ana makinedeki dosya: set içindekiyle aynı adda, normal ve tek bağlantılı.
   fs.writeFileSync(path.join(outside, 'sir.txt'), 'ana makinenin sirri');
@@ -1722,7 +1723,15 @@ test('yazarı güvenilmeyen setin içerik özeti: taramadan sonra üst klasörü
     let root = digestSet();
     try {
       testHooks.digestAfterWalk = () => swapIn(root);
-      rejects(() => digestOf(root), 'file changed while it was read');
+      rejects(() => digestOf(root), 'not readable in place');
+      // Neden, dışarıdaki dosyanın boyutuna ya da var olup olmadığına göre ayrışmaz.
+      swapBack(root);
+      fs.writeFileSync(path.join(outside, 'sir.txt'), Buffer.alloc(D_LIMITS.fileBytes + 1));
+      rejects(() => digestOf(root), 'not readable in place');
+      swapBack(root);
+      fs.rmSync(path.join(outside, 'sir.txt'));
+      rejects(() => digestOf(root), 'not readable in place');
+      fs.writeFileSync(path.join(outside, 'sir.txt'), 'ana makinenin sirri');
     } finally {
       delete testHooks.digestAfterWalk;
       fs.rmSync(root, { recursive: true, force: true });
@@ -1734,7 +1743,7 @@ test('yazarı güvenilmeyen setin içerik özeti: taramadan sonra üst klasörü
       testHooks.digestAfterWalk = () => swapIn(root);
       let back = false;
       testHooks.digestAfterOpen = r => { if (r === 'gizli-gorev/sir.txt' && !back) { back = true; swapBack(root); } };
-      rejects(() => digestOf(root), 'file changed while it was read');
+      rejects(() => digestOf(root), 'not readable in place');
       assert.ok(back, 'ana makinedeki dosya gerçekten açıldı ve klasör geri kondu');
     } finally {
       delete testHooks.digestAfterWalk;
@@ -1766,7 +1775,7 @@ test('yazarı güvenilmeyen setin içerik özeti: beklenmeyen dosya sistemi hata
     fs.chmodSync(path.join(root, 'gizli-gorev'), 0o755);
     // Okunamayan dosya (açılamaz).
     fs.chmodSync(path.join(root, 'gizli-gorev', 'sir.txt'), 0o000);
-    rejects(() => digestOf(root), 'unreadable');
+    rejects(() => digestOf(root), 'not readable in place');
   } finally {
     try { fs.chmodSync(path.join(root, 'gizli-gorev'), 0o755); } catch {}
     fs.rmSync(root, { recursive: true, force: true });

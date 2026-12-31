@@ -1953,16 +1953,20 @@ function treeDigest(root, exclude = [], { untrusted = false, limits = UNTRUSTED_
 //   (limits); sınır aşılınca kalan girdiler okunmadan durulur. Bellekte yalnızca göreli yollar tutulur.
 // - Dosya bağlantı izlenmeden bir kez açılır; normal ve tek bağlantılı olmalıdır (sabit bağlantı ana makinedeki bir
 //   dosyanın içeriğini özete katardı) ve okunurken boyutu değişmemelidir. Belleğe bütünüyle alınmaz.
-// - Açılan dosyanın, set içindeki beklenen yerde duran dosya olduğuna içeriği okunmadan önce yeniden bakılır: yolun
-//   gerçek yolu beklenen yol olmalı ve o yoldaki dosya açılan dosyayla aynı olmalıdır (aygıt ve düğüm numarası).
-//   O_NOFOLLOW yalnızca son bileşeni korur (Windows'ta hiç yoktur): taramadan sonra bir üst klasörü bağlantıyla
-//   değiştiren biri, bu denetim olmasa ana makinedeki bir dosyayı okuturdu; klasörü geri koysa da açılan dosya o yerdeki
-//   dosya olmaz.
+// - Açılan dosyanın, set içindeki beklenen yerde duran dosya olduğuna, türüne ve boyutuna bakılmadan ve içeriği
+//   okunmadan önce yeniden bakılır: yolun gerçek yolu beklenen yol olmalı ve o yoldaki dosya açılan dosyayla aynı
+//   olmalıdır (aygıt ve düğüm numarası). Bu, yarışı DARALTIR, KAPATMAZ: O_NOFOLLOW yalnızca son bileşeni korur
+//   (Windows'ta hiç yoktur) ve yeniden bakış iki ayrı ad sorgusudur; taramadan sonra bir üst klasörü bağlantıyla
+//   değiştirip sorguların arasında geri koyan ve yeniden değiştiren bir süreç, ana makinedeki normal ve tek bağlantılı
+//   bir dosyayı okutup içeriğini özete katabilir. Dosya da yeri doğrulanmadan önce açılmıştır. Node tanıtıcıya göre
+//   açış sunmaz; kapatması setin çalıştırıcıya ait, değiştirilemez bir kopyasından koşmayı gerektirir.
 // - Alt klasörün gerçek yolu üst klasörün gerçek yolu + ad olmalıdır (junction).
 // - İletiler yol ya da ad taşımaz: neden sabit bir sözdür; beklenmeyen her dosya sistemi hatası da öyle bildirilir.
 // Kapatmadığı: özet setin bir anlık görüntüsü değildir. Özet hesaplanırken ya da hesaplandıktan sonra sete yazabilen
 // bir süreç (ör. yazardan geride kalmış bir süreç) özetlenen içerikle koşulan içeriği ayrıştırabilir; görevler sonradan
-// yine canlı klasörden okunur. Bu, olağan yolda da böyledir.
+// yine canlı klasörden okunur. Bu, olağan yolda da böyledir. Yazarı güvenilmeyen setin öteki denetimleri de (görev
+// klasörünün taranması, sonra prompt.md'nin ve görev dosyalarının adla okunması) ada göredir: hepsi yalnızca koşu
+// sırasında sete yazan bir süreç yokken geçerlidir.
 function untrustedTreeDigest(base, skipNames, norm, limits) {
   const stop = why => Object.assign(new Error(`görev seti kimliği hesaplanamadı: yazarı güvenilmeyen set reddedildi (${why})`), { digestStop: true });
   try {
@@ -2021,24 +2025,22 @@ function untrustedTreeDigestRaw(base, skipNames, norm, limits, stop) {
     if (kind === 'dir') { h.update(`D ${r}\0`); continue; }
     // Tarama gerçek yolları doğruladı: beklenen yer, kökün gerçek yolu + göreli yoldur.
     const abs = path.join(base, ...r.split('/'));
-    const fd = fs.openSync(abs, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0));
+    let fd;
+    try { fd = fs.openSync(abs, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0)); } catch { throw stop('not readable in place'); }
     try {
       if (testHooks.digestAfterOpen) testHooks.digestAfterOpen(r);
       const st = fs.fstatSync(fd, { bigint: true });
+      // Önce yer: doğrulanana kadar neden tektir (açılan dosyanın türü ya da boyutu iletiyi ayrıştırmaz).
+      let here = null;
+      try {
+        if (sameP(fs.realpathSync.native(abs), abs)) here = fs.lstatSync(abs, { bigint: true });
+      } catch {}
+      if (!here || here.ino !== st.ino || here.dev !== st.dev) throw stop('not readable in place');
       if (!st.isFile() || st.nlink > 1n) throw stop('not a regular file or folder');
       if (st.size > BigInt(limits.fileBytes)) throw stop('file too large');
       const size = Number(st.size);
       bytes += size;
       if (bytes > limits.bytes) throw stop('set too large');
-      let here;
-      try {
-        if (!sameP(fs.realpathSync.native(abs), abs)) throw stop('file changed while it was read');
-        here = fs.lstatSync(abs, { bigint: true });
-      } catch (e) {
-        if (e && e.digestStop) throw e;
-        throw stop('file changed while it was read');
-      }
-      if (here.ino !== st.ino || here.dev !== st.dev) throw stop('file changed while it was read');
       h.update(`F ${r}\0${size}\0`);
       let n = 0;
       for (let got; (got = fs.readSync(fd, chunk, 0, chunk.length, n)) > 0;) {
