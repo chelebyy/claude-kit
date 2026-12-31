@@ -16,12 +16,23 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const runModule = require('./run.cjs');
 const { OpenShellSession, readTree } = require('./openshell.cjs');
+const { stemProblem } = require('./stems.cjs');
 
 // Bir görevin çıktı satırı. Yazarı güvenilmeyen sette içeriksizdir: yalnızca kimlik, sonuç ve düşülen aşamanın adı (bu
 // dosyadaki sabit adlardan biri); doğrulayıcı notları, kontrol çıktısı ya da hata metni (yazarın metnini taşıyabilir) yazılmaz.
 function reportLine(id, { details = [], session = false, error = null, stage = 'definition', untrusted = false } = {}) {
   if (error) return untrusted ? `FAIL ${id}: ${stage}` : `FAIL ${id}: ${String(error.message).split('\n')[0]}`;
   return `ok   ${id}${!untrusted && session && details.length ? `  [${details.join('; ')}]` : ''}`;
+}
+
+// Kilitli bölümün (split frozen) deneme dosya kökleri tek anlamlı mı (stems.cjs stemProblem; ölçüm sözleşmesi, 11. bölüm,
+// 3. alt bölüm, 10. madde, "Dosyadan")? Set dondurulmadan önce burada, her koşuda da çalıştırıcıda denetlenir. Tekrar
+// sayısı burada bilinmez: çalıştırıcının en yüksek tekrar sayısıyla bakılır (daha az tekrarlı her koşunun kökleri bu
+// kümenin alt kümesidir; yalnızca yüksek tekrar sayısında çakışan bir set burada reddedilir, çalıştırıcıda o sayıya kadar
+// geçer). Sorun yoksa null. Yazarı güvenilmeyen sette satır içeriksizdir.
+function stemLine(tasks, untrusted = false) {
+  const p = stemProblem(tasks.filter(t => t.split === 'frozen').map(t => t.id));
+  return p ? (untrusted ? 'FAIL set: trial file stems' : `FAIL set: ${p}`) : null;
 }
 
 // Kısa sonuç: geçti, zaman aşımı, düşen adım ya da doğrulayıcının ilk notu.
@@ -185,11 +196,13 @@ if (require.main === module) {
         console.log(reportLine(t.id, { details: d, session: Boolean(session), untrusted }));
       } catch (e) { failed++; console.log(reportLine(t.id, { error: e, stage: stage.name, untrusted })); }
     }
+    const stems = stemLine(tasks, untrusted);
+    if (stems) { failed++; console.log(stems); }
   } finally {
     // Silindiği doğrulanamayan bir sandbox doğrulamayı başarısız kılar.
     if (session) try { session.close(); } catch (e) { failed++; console.log(`FAIL cleanup: ${e.message}`); }
   }
   process.exit(failed ? 1 : 0);
 } else {
-  module.exports = { validateTask, reportLine };
+  module.exports = { validateTask, reportLine, stemLine };
 }
