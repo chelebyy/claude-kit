@@ -98,7 +98,7 @@ function attemptsOf(summary) {
 //     Okunan kayıt final: false taşır: bu araç kutunun silindiğini doğrulamaz; çalıştırıcı girişim sürerken durduysa kutu
 //     süre sınırı dolana kadar yaşayabilir ve kayıt okunduktan sonra büyüyebilir (sayılar okunduğu ana aittir).
 //   finished: biten girişimlerin bağlı olduğu kayıt dosyaları: { id, run, at, sandbox, file | null, inSummary, problem?,
-//     facts? }. inSummary true: sayıları özetteki requestRecord'dadır ve burada yeniden okunmaz. inSummary false: özet o
+//     final?, facts? } (final: false yalnızca facts ile birlikte). inSummary true: sayıları özetteki requestRecord'dadır ve burada yeniden okunmaz. inSummary false: özet o
 //     girişim için bulunmuş bir kaydın sayılarını taşımıyor (kayıt okunamadan biten girişim, ya da çalıştırıcı kaydı o
 //     sırada bulamadı); dosya bulunduysa burada okunur (facts). problem: not_found, ambiguous, conflict ...
 //   rowOnly: bu özetin bir çalıştırmasına ait olduğu kutu adından anlaşılan, ama hiçbir girişime bağlanamayan (ya da bir
