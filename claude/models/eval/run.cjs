@@ -1545,10 +1545,12 @@ function runCheck(command, work, timeout = 60000, script) {
   return { passed: !r.error && r.status === 0 };
 }
 
-function evaluate(a, task, outDir) {
+// hooks.onBox({ name, id }): OpenShell arka ucunda aday kutusu açılınca, aday başlatılmadan önce çağrılır (runTrial kutuyu
+// girişimin işaretine yazar).
+function evaluate(a, task, outDir, hooks = {}) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-'));
   const lastMsgFile = work + '.last.md';
-  const ctx = {};
+  const ctx = { onBox: hooks.onBox };
   let result;
   try {
     result = evaluateIn(a, task, outDir, work, lastMsgFile, ctx);
@@ -1596,7 +1598,8 @@ function evaluateIn(a, task, outDir, work, lastMsgFile, ctx) {
       // onStart: model başlatılmadan hemen önce çağrılır. Sonraki her beklenmeyen hata (indirme, temizlik dahil)
       // "model çalıştıktan sonra" sayılır (evaluate'teki errorAfterModel).
       osRun = a.openshell.runCandidate({ fixture, prompt: task.prompt, agentArgs: args, readOnly: openshellReadOnly(task),
-        timeoutSec: task.timeoutSec || 600, work, maxBuffer: CAPTURE_MAX[isClaude ? 'claude' : 'codex'], onStart: () => { ctx.modelRan = true; } });
+        timeoutSec: task.timeoutSec || 600, work, maxBuffer: CAPTURE_MAX[isClaude ? 'claude' : 'codex'], onStart: () => { ctx.modelRan = true; },
+        onBox: ctx.onBox });
       // Model çalışmadan önceki bir arıza (sandbox, yükleme ya da davranış denemesi): ölçülmedi.
       if (osRun.cleanupError) ctx.osCleanup = [osRun.cleanupError];
       if (osRun.requestRecord) ctx.requestRecord = osRun.requestRecord;
@@ -2212,10 +2215,17 @@ function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
 // Üç yazım anı vardır:
 // - Her girişimin başında, aday başlatılmadan önce: denemenin satırı attemptOpen: { attempt, startedAt } taşır.
 //   Çalıştırıcı girişim sürerken durursa bu işaret özette kalır: sonucu olmayan, başlamış bir girişim.
+//   OpenShell arka ucunda işaret oturumun kimliğini de taşır (runId; kutu adları mev-<runId>-<sıra> biçimindedir) ve aday
+//   kutusu açılınca, aday başlatılmadan önce, bir kez daha yazılır: box: { name, id }. İstek kaydının dosyası kutunun
+//   kimliğinden adlanır ve satırları kutunun adını taşır: yarıda kesilen girişimin kaydı bu bağla o girişime atfedilir
+//   (record-attribution.cjs). Kutu yazılamazsa aday başlatılmaz. Çalıştırıcı işaret ile kutunun yazımı arasında durursa
+//   işaret kutu taşımaz: o girişimin kaydı girişime bağlanamaz (aday o anda başlamamıştır). Girişim bitince bağ satırda
+//   attemptBox: { runId, name, id } olarak kalır (işaret kalkar, bağ kalkmaz).
 // - Süre aşımıyla yinelenecek ilk girişim bitince, ikinci girişim başlamadan: satır o girişimin sonucudur (pass null,
 //   timedOut, timeoutUnmeasured). Çalıştırıcı iki girişimin arasında ya da ikincisi sürerken durursa devam ettirilen
 //   çalıştırma harcanan hakkı bu satırdan okur (priorTimeouts): var olan kural, hak deneme başına birdir.
-// - Deneme bitince: kesintisiz bir denemenin satırı eskisiyle aynıdır, yalnızca zaman alanları eklenir.
+// - Deneme bitince: kesintisiz bir denemenin satırı eskisiyle aynıdır, yalnızca zaman alanları (ve aday kutusu açıldıysa
+//   attemptBox) eklenir.
 // Ara satırlar hep aynı tabana (results) yazılır: denemenin önceki çalıştırmadan kalan satırı previousAttempts altına bir
 // kez girer; ilk girişim hem orada hem timeoutRetries altında yer almaz (priorTimeouts onu iki kez saymaz).
 // Yarıda kesilmiş bir girişim (önceki satırda attemptOpen): satır previousAttempts altında işaretiyle kalır ve dosyaları
@@ -2226,7 +2236,8 @@ function withTimeoutRetry(runOnce, beforeRetry, prior = 0) {
 // ve süreçler arasında satırdan taşınır; önceki satır onu taşımıyorsa (bu alanlardan önce yazılmış kayıt) yazılmaz:
 // bilinmeyen bir baş, dar bir aralık uydurmaktan iyidir.
 // Karartma: redact(satır) diske giden her satıra, ara satırlar dahil, bir kez uygulanır.
-function runTrial({ results, task, runOnce, persist, redact = x => x, setAside = () => ({}), now = () => new Date().toISOString() }) {
+function runTrial({ results, task, runOnce, persist, redact = x => x, setAside = () => ({}), now = () => new Date().toISOString(), runId = null }) {
+  if (runId !== null && (typeof runId !== 'string' || !RUN_ID_RE.test(runId))) throw new Error('runTrial: runId beklenmeyen biçimde');
   const id = task.id, run = task.run || 1;
   const prev = results.find(x => sameAttempt(x, { id, run }));
   if (prev && prev.attemptOpen) setAside('interrupted');
@@ -2238,9 +2249,14 @@ function runTrial({ results, task, runOnce, persist, redact = x => x, setAside =
     const startedAt = now();
     if (known && !trialStartedAt) trialStartedAt = startedAt;
     const times = { ...(known ? { trialStartedAt } : {}), startedAt };
-    persist(mergeResult(results, { ...(carried || { id, run, pass: null }), ...(known ? { trialStartedAt } : {}), attemptOpen: { attempt, startedAt } }));
-    const r = runOnce();
-    return { ...r, ...times, endedAt: now() };
+    const open = { attempt, startedAt, ...(runId ? { runId } : {}) };
+    const openRow = more => mergeResult(results, { ...(carried || { id, run, pass: null }), ...(known ? { trialStartedAt } : {}), attemptOpen: { ...open, ...more } });
+    persist(openRow({}));
+    // Kutu bağı işaretle birlikte kalkmaz: girişim bitince satırında attemptBox olarak kalır (istek kaydı okunamadan,
+    // ör. aday çalıştıktan sonraki bir çalıştırıcı hatasıyla biten girişimin kaydı da girişimine bağlanabilsin).
+    let linked = null;
+    const r = runOnce({ onBox: box => { const link = boxLink(box, runId); persist(openRow({ box: link })); linked = link; } });
+    return { ...r, ...times, endedAt: now(), ...(linked ? { attemptBox: { ...(runId ? { runId } : {}), ...linked } } : {}) };
   };
   const beforeRetry = first => {
     const moved = setAside('timeout');
@@ -2253,6 +2269,18 @@ function runTrial({ results, task, runOnce, persist, redact = x => x, setAside =
   const next = mergeResult(results, result);
   persist(next);
   return { results: next, result };
+}
+
+// İşarete yazılan kutu bağı. Ad oturumun verdiği addır (mev-<runId>-<sıra>); başka biçimde bir ad yazılmaz ve girişim
+// durur (yanlış bir bağ, kaydı başka bir girişime bağlardı). Kimlik gateway'in verdiği metindir: kısa ve boşluksuz,
+// yazdırılabilir ASCII değilse yazılmaz (null) ve bağ yalnızca adla kurulur (kayıt satırları adı taşır).
+const BOX_NAME_RE = /^mev-[0-9a-f]{10}-[1-9][0-9]{0,8}$/;
+const BOX_ID_RE = /^[\x21-\x7e]{1,200}$/;
+const RUN_ID_RE = /^[0-9a-f]{10}$/;
+function boxLink(box, runId) {
+  const name = box && box.name, id = box && box.id;
+  if (typeof name !== 'string' || !BOX_NAME_RE.test(name) || (runId && !name.startsWith(`mev-${runId}-`))) throw new Error('aday kutusunun adı girişimin kaydına yazılamadı (beklenmeyen biçim)');
+  return { name, id: typeof id === 'string' && BOX_ID_RE.test(id) ? id : null };
 }
 
 // Kayıtta onaylı security rolündeki model (örn. Daybreak) yalnızca güvenlik görevleriyle ve kayıttaki
@@ -2397,7 +2425,8 @@ function mainRun(a) {
       } else {
         // Özet her girişimin başında ve sonunda yazılır (runTrial): çalıştırıcı bir girişim sürerken ya da iki girişimin
         // arasında durursa biten girişimin sonucu ve harcadığı hak kaybolmaz, başlamış girişim kayıtta görünür.
-        ({ results, result: r } = runTrial({ results, task, runOnce: () => evaluate(a, task, outDir),
+        ({ results, result: r } = runTrial({ results, task, runOnce: hooks => evaluate(a, task, outDir, hooks),
+          runId: a.openshell && typeof a.openshell.runId === 'string' ? a.openshell.runId : null,
           persist: rows => writeSummaryFile(outDir, JSON.stringify(summarize(rows), null, 2) + '\n'),
           redact: x => (a.openshell ? deepStrings(redactDeep(x), t => a.openshell.redactAnswer(t)) : redactDeep(x)),
           setAside: tag => setAsideAttemptFiles(outDir, answerStem(task), tag) }));
