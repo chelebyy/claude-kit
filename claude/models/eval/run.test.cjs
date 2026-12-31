@@ -4309,6 +4309,15 @@ test('yarım yazılmış özetle çalıştırma durur: ölçülmüş denemeler y
 
 // --- Kilitli setin deneme dosya kökleri (stems.cjs; ölçüm sözleşmesi 11. bölüm, 3. alt bölüm, 10. madde, "Dosyadan") ---
 
+// Bu testlerde komut kök denetiminden geçip model kaydını okuduğu yere kadar ilerler: kayıt bu makinenin ev
+// klasöründen değil, setin yanına yazılan bir dosyadan okunur (alt süreç yardımcısı; CI'da ev klasöründe kayıt yoktur).
+function stemCli(root, ...args) {
+  const registry = path.join(root, 'registry.json');
+  if (!fs.existsSync(registry)) fs.writeFileSync(registry, JSON.stringify({ codex: {} }));
+  return require('child_process').spawnSync(process.execPath, [RUN_CHILD, '--model', 'claude-haiku-5-5', '--effort', 'low', '--dry-run', ...args],
+    { encoding: 'utf8', env: { ...process.env, RUN_CHILD_REGISTRY: registry } });
+}
+
 // ids: görev kimlikleri; her biri fix-pagination'ın kopyasıdır. splitOf(id): görevin bölümü (yoksa bölümsüz).
 function stemSet(ids, splitOf = () => 'frozen') {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-stems-')));
@@ -4322,7 +4331,7 @@ function stemSet(ids, splitOf = () => 'frozen') {
   }
   const results = path.join(root, 'results');
   fs.mkdirSync(results);
-  return { root, tasks, results, cli: (...extra) => runCli('--tasks', tasks, '--results', results, ...extra) };
+  return { root, tasks, results, cli: (...extra) => stemCli(root, '--tasks', tasks, '--results', results, ...extra) };
 }
 
 test('kilitli bölüm: dosya kökleri çakışan setle hiçbir deneme başlamaz, plan da çıkmaz; bölümün tamamına bakılır', () => {
@@ -4449,7 +4458,7 @@ function reviewSet(ids, extra = () => ({})) {
     fs.writeFileSync(f, JSON.stringify({ ...t, id, split: 'frozen', claims: ['c1'], ...extra(id) }));
     fs.writeFileSync(path.join(tasks, id, 'rubric.md'), '# Rubrik\n\nZorluk: test.\n\n- c1: test\n');
   }
-  return { root, tasks, results, cli: (...extra2) => runCli('--tasks', tasks, '--results', results, '--split', 'frozen', ...extra2) };
+  return { root, tasks, results, cli: (...extra2) => stemCli(root, '--tasks', tasks, '--results', results, '--split', 'frozen', ...extra2) };
 }
 
 test('kilitli bölüm, tek görevlik koşu: öteki görevler yüklenmez, yalnızca task.json dosyaları okunur', () => {
