@@ -124,7 +124,8 @@ function trustedProgram(file, { stat = fs.statSync, realpath = fs.realpathSync.n
 // geçmiştir). Program bir kez çözülür: çalıştırıcıdaki kuralla PATH'in mutlak girdilerinde aranır (openshell.cjs
 // resolveOnPath: göreli ya da boş girdi, yani o anki klasör, atlanır), sonra yolunun başka bir hesapça değiştirilemediği
 // sınanır (trustedProgram) ve gerçek yolu, PATH'te bulunduğu adla (argv0; adına göre davranan başlatıcılar için)
-// çalıştırılır. Çözülemezse ya da sınavdan geçmezse her çağrı hata döndürür: kutunun yokluğu doğrulanmamış sayılır ve
+// çalıştırılır. argv0 yalnızca doğrudan çalışan ikililere ulaşır: çekirdek, yorumlayıcılı betiğe ($0) kendi yolunu verir;
+// bağlantıyla ulaşılan ve adına göre davranan bir betik başlatıcı çalışmayabilir (sonuç: doğrulanmadı). Çözülemezse ya da sınavdan geçmezse her çağrı hata döndürür: kutunun yokluğu doğrulanmamış sayılır ve
 // hiçbir program çalıştırılmaz.
 // Ortam olduğu gibi geçer (çalıştırıcının kendi silme doğrulaması gibi: openshell.cjs nativeSpawn): CLI'ın hangi ağ
 // geçidine gittiğini seçen değişkenler ve yapılandırma dosyaları burada süzülmez ve sınanmaz. Süzmek daha tehlikelidir:
