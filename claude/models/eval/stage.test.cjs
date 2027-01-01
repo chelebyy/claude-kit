@@ -7,7 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { stageUntrustedSet, STAGE_LIMITS, testHooks } = require('./stage.cjs');
+const { stageUntrustedSet, STAGE_LIMITS, testHooks, STAGE_DIR, stageParentPath, ensureStageParent, sweepStale, SWEEP_MAX } = require('./stage.cjs');
 const runModule = require('./run.cjs');
 
 const LINUX = process.platform === 'linux';
@@ -340,4 +340,97 @@ test('kopya: varsayılan sınırlar çalıştırıcının özet sınırlarıdır
   assert.strictEqual(runModule.UNTRUSTED_DIGEST_LIMITS, STAGE_LIMITS);
   assert.deepStrictEqual(STAGE_LIMITS, { files: 20 * runModule.UNTRUSTED_LIMITS.files, dirs: 20 * runModule.UNTRUSTED_LIMITS.dirs, depth: runModule.UNTRUSTED_LIMITS.depth + 1,
     bytes: 16 * runModule.UNTRUSTED_LIMITS.bytes, fileBytes: runModule.UNTRUSTED_LIMITS.fileBytes, pathBytes: 16 * 1024 * 1024 });
+});
+
+// Kopya kökü: ev klasörünün altında ~/model-eval-stage (0700, hesabın). Görev yazarının sandbox'ı /tmp'ye ve ~/.cache'e
+// yazabildi (2027-01-01 ölçümü); kopya artık oraya açılmaz. Yazarın ön kontrolü aynı kökü ölçer (author.cjs).
+test('kopya kökü: varsayılan yer ev klasöründeki model-eval-stage\'dir (0700); /tmp kullanılmaz ve oradaki eski kopyalar süpürülmez', { skip: onlyLinux }, () => {
+  const { tmp, parent } = place();
+  const home = path.join(tmp, 'ev');
+  fs.mkdirSync(home);
+  testHooks.home = home;
+  try {
+    const root = set(tmp);
+    // TMPDIR'deki (burada: place() klasörü) süreci çalışmayan bir kopyaya dokunulmaz: o yer artık çalıştırıcınınki değil.
+    const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
+    const old = path.join(parent, `model-eval-set-${Number(dead.stdout)}-abc123`);
+    fs.mkdirSync(old);
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = parent;
+    let s;
+    try { s = stageUntrustedSet(root, { limits: L }); } finally { if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved; }
+    try {
+      const stage = stageParentPath(home);
+      assert.strictEqual(path.dirname(s.dir), stage);
+      assert.strictEqual(fs.statSync(stage).mode & 0o777, 0o700);
+      assert.strictEqual(fs.statSync(s.dir).mode & 0o777, 0o700);
+      assert.ok(fs.existsSync(old), 'TMPDIR\'deki eski kopya süpürülmez');
+    } finally { s.cleanup(); }
+    assert.deepStrictEqual(fs.readdirSync(stageParentPath(home)), [], 'kopya silinir, kök kalır');
+  } finally { delete testHooks.home; fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('kopya kökü: bağlantı, klasör olmayan, başkalarına açık ya da başka hesabın kökü reddedilir ve içine yazılmaz', { skip: onlyLinux }, () => {
+  const { tmp } = place();
+  try {
+    const root = set(tmp);
+    const mkHome = n => { const h = path.join(tmp, n); fs.mkdirSync(h); return h; };
+    const stageOf = h => stageParentPath(h);
+    const refuse = (h, label) => {
+      testHooks.home = h;
+      try { assert.throws(() => stageUntrustedSet(root, { limits: L }), /\(copy folder unusable\)$/, label); } finally { delete testHooks.home; }
+    };
+    // Bağlantı: hedefi yazılabilir bir klasör olsa da kök reddedilir ve hedefte hiçbir şey açılmaz.
+    const h1 = mkHome('ev-lnk');
+    const target = path.join(tmp, 'hedef');
+    fs.mkdirSync(target, { mode: 0o700 });
+    fs.symlinkSync(target, stageOf(h1));
+    refuse(h1, 'bağlantı');
+    assert.deepStrictEqual(fs.readdirSync(target), []);
+    // Klasör değil.
+    const h2 = mkHome('ev-dosya');
+    fs.writeFileSync(stageOf(h2), 'x');
+    refuse(h2, 'dosya');
+    // Grup ya da başkaları için izinli (önceden açılmış) kök.
+    for (const mode of [0o750, 0o707, 0o770]) {
+      const h = mkHome('ev-' + mode.toString(8));
+      fs.mkdirSync(stageOf(h));
+      fs.chmodSync(stageOf(h), mode);
+      refuse(h, mode.toString(8));
+      assert.deepStrictEqual(fs.readdirSync(stageOf(h)), [], mode.toString(8));
+    }
+    // Başka hesabın kökü (sahiplik karşılaştırması: uid parametresiyle).
+    const h3 = mkHome('ev-sahip');
+    assert.throws(() => ensureStageParent(h3, process.getuid() + 1), /\(copy folder unusable\)$/);
+    assert.strictEqual(ensureStageParent(h3), stageOf(fs.realpathSync.native(h3)));
+    // Ev klasörünün kendisi bir bağlantıysa kök gerçek yolun altında açılır.
+    const real = mkHome('ev-gercek');
+    const viaLink = path.join(tmp, 'ev-bag');
+    fs.symlinkSync(real, viaLink);
+    assert.strictEqual(ensureStageParent(viaLink), stageOf(real));
+    // Ev klasörü yoksa reddedilir.
+    assert.throws(() => ensureStageParent(path.join(tmp, 'yok')), /\(copy folder unusable\)$/);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('kopya kökü: tanımı yazarın ön kontrolününkiyle aynıdır (author.cjs STAGE_DIR)', () => {
+  const author = require('./author.cjs');
+  assert.deepStrictEqual(author.STAGE_DIR, STAGE_DIR);
+  assert.strictEqual(author.stageParentPath('/ev'), stageParentPath('/ev'));
+  assert.deepStrictEqual(STAGE_DIR, ['model-eval-stage']);
+});
+
+test('kopya: bir koşu en fazla SWEEP_MAX eski kopya siler; kalanlar sonraki koşulara kalır', { skip: onlyLinux }, () => {
+  const { tmp, parent } = place();
+  try {
+    const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
+    const pid = Number(dead.stdout);
+    const n = SWEEP_MAX + 5;
+    for (let i = 0; i < n; i++) fs.mkdirSync(path.join(parent, `model-eval-set-${pid}-a${String(i).padStart(5, '0')}`));
+    sweepStale(parent);
+    assert.strictEqual(fs.readdirSync(parent).length, n - SWEEP_MAX);
+    sweepStale(parent);
+    assert.strictEqual(fs.readdirSync(parent).length, 0);
+    assert.strictEqual(SWEEP_MAX, 16);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

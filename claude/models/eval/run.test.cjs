@@ -4247,6 +4247,12 @@ test('özet yerinde yazılmaz: geçici dosyadan yerine konur; okunamayan ya da y
 
 // Ayrı süreçte çalışan çalıştırıcı (run-child.test-helper.cjs): süreç gerçekten öldürülür.
 const RUN_CHILD = path.join(__dirname, 'run-child.test-helper.cjs');
+// Yazarı güvenilmeyen setin kopya kökü (stage.cjs, ~/model-eval-stage) testlerde geçici bir ev klasöründe açılır: bu
+// süreçte testHooks ile, alt süreçlerde (run-child) ortamla.
+const STAGE_HOME = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-stage-home-')));
+require('./stage.cjs').testHooks.home = STAGE_HOME;
+process.env.RUN_CHILD_STAGE_HOME = STAGE_HOME;
+process.on('exit', () => { try { fs.rmSync(STAGE_HOME, { recursive: true, force: true }); } catch {} });
 function childSet(timeoutSec) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-kill-')));
   const tasks = path.join(root, 'tasks'), results = path.join(root, 'results'), registry = path.join(root, 'registry.json'), log = path.join(root, 'claude.log');
