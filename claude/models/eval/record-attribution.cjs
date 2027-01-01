@@ -3,8 +3,14 @@
 // 3. alt bölüm, 10. madde, "İstek kaydıyla"; 15. bölüm, 10. açık madde).
 //
 // Kullanım: node claude/models/eval/record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü>
-//           [--guard-rules <kural-dosyası>]
-// Çıktı JSON'dur ve yerel yol taşımaz. Ağ ve alt süreç yoktur; hiçbir dosya yazılmaz.
+//           [--guard-rules <kural-dosyası>] [--confirm-boxes]
+// Çıktı JSON'dur ve yerel yol taşımaz. Hiçbir dosya yazılmaz. --confirm-boxes verilmezse ağ ve alt süreç yoktur.
+//
+// --confirm-boxes (yalnızca Linux; OpenShell CLI PATH'te olmalı): burada okunan her kaydın kutusu için ağ geçidine o
+// kutunun artık olmadığı sorulur (yalnızca `openshell sandbox get` ve `openshell sandbox list`; hiçbir kutu silinmez,
+// hiçbir şey değiştirilmez). Kutunun yokluğu doğrulanırsa kayıt, iki okuma aynı kalana kadar yeniden okunur ve ancak o
+// zaman final: true taşır ("İstek kaydıyla" (b): yalnızca böyle bir okuma "atfedilip okunmuş" sayılır; sayan
+// interruptions.cjs unreadRecords'tur). Kutu duruyorsa ya da yokluğu doğrulanamıyorsa okuma final: false kalır.
 //
 // Bağ: çalıştırıcı (run.cjs runTrial) OpenShell arka ucunda her girişimin işaretine oturumun kimliğini (runId) ve, aday
 // kutusu açılınca, kutunun adını ve kimliğini yazar (attemptOpen.box); girişim bitince bağ satırda kalır (attemptBox) ve
@@ -22,6 +28,7 @@
 // kaydı da bağlanamaz (aday o anda başlamamıştır; kutu açıldıysa kaydı varsa satıra atfedilmiş olarak listelenir).
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const guardAttach = require('./guard-attach.cjs');
 
 // openshell.cjs create: 'mev-' + runId (10 onaltılık basamak) + '-' + sıra.
@@ -85,6 +92,73 @@ function attemptsOf(summary) {
   return out;
 }
 
+const SETTLE_READS = 10, SETTLE_WAIT_MS = 500;
+const GATEWAY_TIMEOUT_MS = 60000;
+
+// Çalıştırılacak programın ve yolunun başka bir hesapça değiştirilemediği: programın gerçek yolu normal bir dosya
+// olmalı; o dosya, gerçek yolunun bütün üst klasörleri ve PATH'te bulunduğu klasörün (bağlantıysa gerçek yolunun) bütün üst
+// klasörleri bu kullanıcıya ya da root'a ait olmalı ve grup ya da başkaları yazamamalı (yapışkan bitli ortak klasörler de
+// reddedilir). Dönüş: çalıştırılacak gerçek yol; şart sağlanmıyorsa hata.
+// Sınır: bağlantı zincirinin ara halkalarının klasörleri ayrıca sınanmaz (ilk ve son halkanınkiler sınanır); ACL'lere ve
+// dosya sistemi bağlama seçeneklerine bakılmaz; denetimle çalıştırma arasında dosyayı bu kullanıcı ya da root değiştirebilir.
+function trustedProgram(file, { stat = fs.statSync, realpath = fs.realpathSync.native, uid = process.getuid() } = {}) {
+  const ok = st => (st.uid === 0 || st.uid === uid) && (st.mode & 0o022) === 0;
+  const real = realpath(file);
+  const st = stat(real);
+  if (!st.isFile() || !ok(st)) throw new Error('the program is not a file only this user or root can change');
+  const seen = new Set();
+  for (const start of [path.dirname(real), realpath(path.dirname(file))]) {
+    for (let d = start; ; d = path.dirname(d)) {
+      if (!seen.has(d)) {
+        seen.add(d);
+        const ds = stat(d);
+        if (!ds.isDirectory() || !ok(ds)) throw new Error('a folder on the way to the program can be changed by another account');
+      }
+      if (path.dirname(d) === d) break;
+    }
+  }
+  return real;
+}
+
+// OpenShell CLI'ı kabuksuz çağıran işlevi verir (argümanlar dizi olarak geçer; kutu adı çağrılmadan önce BOX_NAME_RE'den
+// geçmiştir). Program bir kez çözülür: çalıştırıcıdaki kuralla PATH'in mutlak girdilerinde aranır (openshell.cjs
+// resolveOnPath: göreli ya da boş girdi, yani o anki klasör, atlanır), sonra yolunun başka bir hesapça değiştirilemediği
+// sınanır (trustedProgram) ve gerçek yolu, PATH'te bulunduğu adla (argv0; adına göre davranan başlatıcılar için)
+// çalıştırılır. argv0 yalnızca doğrudan çalışan ikililere ulaşır: çekirdek, yorumlayıcılı betiğe ($0) kendi yolunu verir;
+// bağlantıyla ulaşılan ve adına göre davranan bir betik başlatıcı çalışmayabilir (sonuç: doğrulanmadı). Çözülemezse ya da sınavdan geçmezse her çağrı hata döndürür: kutunun yokluğu doğrulanmamış sayılır ve
+// hiçbir program çalıştırılmaz.
+// Ortam olduğu gibi geçer (çalıştırıcının kendi silme doğrulaması gibi: openshell.cjs nativeSpawn): CLI'ın hangi ağ
+// geçidine gittiğini seçen değişkenler ve yapılandırma dosyaları burada süzülmez ve sınanmaz. Süzmek daha tehlikelidir:
+// koşunun kullandığı ağ geçidini seçen bir değişken düşerse CLI varsayılan ağ geçidine sorar ve orada her kutu "yok" görünür.
+function gatewayCli(envPath = process.env.PATH, { trusted = trustedProgram, spawn = spawnSync } = {}) {
+  let exe = null, argv0 = null, failed = null;
+  return args => {
+    if (!exe && !failed) {
+      try { argv0 = require('./openshell.cjs').resolveOnPath('openshell', envPath); exe = trusted(argv0); } catch (e) { failed = e; }
+    }
+    if (failed) return { error: failed, status: null, stdout: '', stderr: '' };
+    const r = spawn(exe, args, { argv0, encoding: 'utf8', timeout: GATEWAY_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, shell: false, windowsHide: true });
+    return { error: r.error || null, status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
+  };
+}
+
+// Kutunun artık olmadığı ağ geçidinden doğrulandı mı. Çalıştırıcının silme doğrulamasıyla aynı iki şart (openshell.cjs
+// destroy): o adın sorgusu ağ geçidinin "sandbox not found" hatasıyla düşmeli ve sandbox listesi başarıyla okunup o adı
+// tam olarak içermemeli. Öteki her sonuç (CLI yok, süre aşımı, başka bir hata, okunamayan liste, sorgunun başarılı
+// olması) doğrulanmamıştır. Yalnızca sorar: hiçbir kutuyu silmez.
+// Sınır: yanıt, CLI'ın o anda ulaştığı ağ geçidinindir; kutuyu açan ağ geçidi olduğu buradan doğrulanamaz (başka bir ağ
+// geçidine bakan bir ortamda her kutu "yok" görünür).
+function gatewayBoxGone(name, run) {
+  if (typeof run !== 'function') return false;
+  if (typeof name !== 'string' || !BOX_NAME_RE.test(name)) return false;
+  const g = run(['sandbox', 'get', name, '-o', 'json']);
+  if (!g || g.error || g.status === 0 || !Number.isInteger(g.status)) return false;
+  if (!/message: "sandbox not found"/.test(String(g.stderr) + String(g.stdout))) return false;
+  const l = run(['sandbox', 'list', '--names']);
+  if (!l || l.error || l.status !== 0) return false;
+  return !String(l.stdout).split(/\r?\n/).map(n => n.trim()).includes(name);
+}
+
 // summary: summary.json'ın içeriği. recordDir: denetim servisinin kayıt klasörü (guard-attach.cjs recordDirState'ten
 // geçmiş yol). modelRoutes: kuraldaki model yollarının kimlikleri (verilmezse model isteği sayıları sıfır kalır).
 // dirState: recordDirState'in döndürdüğü klasör kimliği; verilirse her kayıt okunurken klasörün aynı klasör olduğu
@@ -95,10 +169,13 @@ function attemptsOf(summary) {
 //   interrupted: yarıda kesilen her girişim: { id, run, at, attempt?, startedAt?, runId, box, status, read, file?, facts? }.
 //     status: read | no_link (reason: old_format, box_not_recorded, bad_box) | conflict (reason) | not_found | ambiguous |
 //     unreadable | too_large | too_many_files | folder_changed. read yalnızca status read iken true'dur.
-//     Okunan kayıt final: false taşır: bu araç kutunun silindiğini doğrulamaz; çalıştırıcı girişim sürerken durduysa kutu
-//     süre sınırı dolana kadar yaşayabilir ve kayıt okunduktan sonra büyüyebilir (sayılar okunduğu ana aittir).
+//     Okunan kayıt final taşır. boxGone verilmediyse hep false'tur: kutunun silindiği doğrulanmamıştır; çalıştırıcı
+//     girişim sürerken durduysa kutu süre sınırı dolana kadar yaşayabilir ve kayıt okunduktan sonra büyüyebilir (sayılar
+//     okunduğu ana aittir; canlıda görüldü: kutu silinince kayda bir satır daha düştü). boxGone verildiyse girdi ayrıca
+//     boxGone (kutunun yokluğu doğrulandı mı) ve, doğrulandıysa, settled (son iki okuma aynı mıydı) taşır; final yalnızca
+//     ikisi de true ise true'dur.
 //   finished: biten girişimlerin bağlı olduğu kayıt dosyaları: { id, run, at, sandbox, file | null, inSummary, problem?,
-//     final?, facts? } (final: false yalnızca facts ile birlikte). inSummary true: sayıları özetteki requestRecord'dadır ve burada yeniden okunmaz. inSummary false: özet o
+//     final?, boxGone?, settled?, facts? } (final yalnızca facts ile birlikte; yarıda kesilen girişimdeki anlamıyla). inSummary true: sayıları özetteki requestRecord'dadır ve burada yeniden okunmaz. inSummary false: özet o
 //     girişim için bulunmuş bir kaydın sayılarını taşımıyor (kayıt okunamadan biten girişim, ya da çalıştırıcı kaydı o
 //     sırada bulamadı); dosya bulunduysa burada okunur (facts). problem: not_found, ambiguous, conflict ...
 //   rowOnly: bu özetin bir çalıştırmasına ait olduğu kutu adından anlaşılan, ama hiçbir girişime bağlanamayan (ya da bir
@@ -107,14 +184,42 @@ function attemptsOf(summary) {
 //   unattributed: bu özetin hiçbir çalıştırmasına bağlanamayan kayıt dosyaları: { file, sandbox | null } (başka bir satırın
 //     ya da bağ taşımayan eski bir çalıştırmanın olabilir).
 //   unreadInterrupted: read olmayan yarıda kesilmiş girişimlerin sayısı.
-function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
+//   notFinalInterrupted: okunmuş ama final olmayan yarıda kesilmiş girişimlerin sayısı.
+// boxGone(name): kutunun artık olmadığı doğrulandıysa true döndüren işlev (gatewayBoxGone); verilmezse hiçbir okuma final
+// olmaz. Hata verirse ya da true dışında bir şey döndürürse doğrulanmamış sayılır. Önce kutunun yokluğuna bakılır, sonra
+// kayıt okunur: tersi, okumadan sonra ve kutu silinmeden önce düşen bir satırı kaçırırdı.
+// settle: { reads, waitMs }: yokluğu doğrulanan kutunun kaydı, iki okuma aynı kalana kadar en çok reads kez yeniden okunur
+// (openshell.cjs recordFacts ile aynı kural: servis yanıt satırını akış kapanırken yazar).
+function attribute(summary, recordDir, { modelRoutes = [], dirState, boxGone, settle = {} } = {}) {
+  const reads = Number.isInteger(settle.reads) && settle.reads >= 1 ? settle.reads : SETTLE_READS;
+  const waitMs = Number.isInteger(settle.waitMs) && settle.waitMs >= 0 ? settle.waitMs : SETTLE_WAIT_MS;
+  const readOnce = b => {
+    try { return guardAttach.readRecord(recordDir, { id: b.id || undefined, name: b.name, modelRoutes, dirState }); }
+    catch { return { found: false, problem: 'unreadable' }; }
+  };
+  // Dönüş: { facts, extra }; extra çıktıya eklenen alanlardır (final ve, denetim istendiyse, boxGone ve settled).
+  const readBox = b => {
+    if (typeof boxGone !== 'function') return { facts: readOnce(b), extra: { final: false } };
+    let gone = false;
+    try { gone = boxGone(b.name) === true; } catch { gone = false; }
+    let facts = readOnce(b);
+    if (!gone) return { facts, extra: { final: false, boxGone: false } };
+    let settled = false;
+    for (let i = 0; i < reads && !settled; i++) {
+      if (waitMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+      const again = readOnce(b);
+      settled = again.found === facts.found && again.digest === facts.digest && again.problem === facts.problem;
+      facts = again;
+    }
+    return { facts, extra: { final: settled, boxGone: true, settled } };
+  };
   const attempts = attemptsOf(summary);
   const runIds = [...new Set(attempts.map(a => a.runId).filter(Boolean))].sort();
   const listed = guardAttach.listRecords(recordDir);
   const strip = a => { const { mismatch, badBox, interrupted, recorded, ...rest } = a; return rest; };
   if (listed.problem) {
     const interrupted = attempts.filter(a => a.interrupted).map(a => ({ ...strip(a), status: listed.problem, read: false }));
-    return { problem: listed.problem, runIds, interrupted, finished: [], rowOnly: [], unattributed: [], unreadInterrupted: interrupted.length };
+    return { problem: listed.problem, runIds, interrupted, finished: [], rowOnly: [], unattributed: [], unreadInterrupted: interrupted.length, notFinalInterrupted: 0 };
   }
   const owner = new Map(listed.files.map(f => [f.file, f.sandbox]));
   // Her bağlı girişimin dosyası (locate: önce kimlikten türeyen ad, yoksa sahibi o kutu olan tek dosya).
@@ -141,15 +246,15 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
       // Özet o girişimin sayılarını taşımıyorsa kayıt burada okunur: bağlanmış ama hiç okunmamış bir dosya kalmasın.
       // Burada okunan kayıt, yarıda kesilen girişimde olduğu gibi final: false taşır: bu araç kutunun silindiğini doğrulamaz
       // (ör. indirme hatasıyla biten girişimin kutusu silinememiş olabilir ve satırda bunun izi kalmaz).
-      let facts = null;
+      let facts = null, extra = null;
       if (!problem && !a.recorded) {
-        facts = guardAttach.readRecord(recordDir, { id: a.box.id || undefined, name: a.box.name, modelRoutes, dirState });
+        ({ facts, extra } = readBox(a.box));
         if (!facts.found) { problem = facts.problem || 'unreadable'; facts = null; }
         else if (facts.otherSandbox > 0) { problem = 'conflict'; facts = null; }
       }
       if (!problem) consumed.add(f);
       finished.push({ id: a.id, run: a.run, at: a.at, sandbox: a.box.name, file: problem ? null : f, inSummary: a.recorded,
-        ...(problem ? { problem } : {}), ...(facts ? { final: false, facts } : {}) });
+        ...(problem ? { problem } : {}), ...(facts ? { ...extra, facts } : {}) });
       return;
     }
     const base = strip(a);
@@ -160,11 +265,11 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
     if (!f) return unread(located[i].problem);
     if (contested(f)) return unread('conflict', 'file_claimed_by_another_box');
     if (foreign(f, a)) return unread('conflict', 'file_belongs_to_another_box');
-    const facts = guardAttach.readRecord(recordDir, { id: a.box.id || undefined, name: a.box.name, modelRoutes, dirState });
+    const { facts, extra } = readBox(a.box);
     if (!facts.found) return unread(facts.problem || 'unreadable');
     if (facts.otherSandbox > 0) return unread('conflict', 'lines_from_another_box');
     consumed.add(f);
-    interrupted.push({ ...base, status: 'read', read: true, file: f, final: false, facts });
+    interrupted.push({ ...base, status: 'read', read: true, file: f, ...extra, facts });
   });
 
   const rowOnly = [];
@@ -177,30 +282,35 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState } = {}) {
         facts: guardAttach.readRecord(recordDir, { id: f.file.slice(0, -'.jsonl'.length), name: f.sandbox, modelRoutes, dirState }) });
     } else unattributed.push({ file: f.file, sandbox: typeof f.sandbox === 'string' ? f.sandbox.slice(0, 80) : null });
   }
-  return { problem: null, runIds, interrupted, finished, rowOnly, unattributed, unreadInterrupted: interrupted.filter(x => !x.read).length };
+  return { problem: null, runIds, interrupted, finished, rowOnly, unattributed, unreadInterrupted: interrupted.filter(x => !x.read).length,
+    notFinalInterrupted: interrupted.filter(x => x.read && x.final !== true).length };
 }
 
-function main(argv) {
-  let dir, recordDir, rulesFile;
+// run, settle: testler için (varsayılan: gerçek OpenShell CLI ve SETTLE_* değerleri).
+function main(argv, { run, settle } = {}) {
+  const usage = 'kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>] [--confirm-boxes]';
+  let dir, recordDir, rulesFile, confirm = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--guard-record-dir') recordDir = argv[++i];
     else if (argv[i] === '--guard-rules') rulesFile = argv[++i];
-    else if (argv[i].startsWith('--') || dir !== undefined) throw new Error('kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>]');
+    else if (argv[i] === '--confirm-boxes') confirm = true;
+    else if (argv[i].startsWith('--') || dir !== undefined) throw new Error(usage);
     else dir = argv[i];
   }
-  if (dir === undefined || typeof recordDir !== 'string') throw new Error('kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>]');
+  if (dir === undefined || typeof recordDir !== 'string') throw new Error(usage);
+  if (confirm && process.platform !== 'linux') throw new Error('--confirm-boxes yalnızca Linux\'ta kullanılır');
   const state = guardAttach.recordDirState(recordDir);
   if (state.problem) throw new Error('--guard-record-dir: ' + state.problem);
   let summary;
   try { summary = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8')); } catch (e) { throw new Error('summary.json okunamadı (' + (e.code || 'JSON') + ')'); }
   if (!isObj(summary)) throw new Error('summary.json bir nesne değil');
   const modelRoutes = rulesFile === undefined ? [] : guardAttach.loadRules(rulesFile, { model: summary.model, effort: summary.effort }).modelRoutes;
-  const out = attribute(summary, state.path, { modelRoutes, dirState: state });
-  console.log(JSON.stringify({ model: summary.model, effort: summary.effort, rules: rulesFile !== undefined, ...out }, null, 2));
+  const out = attribute(summary, state.path, { modelRoutes, dirState: state, ...(confirm ? { boxGone: (cli => name => gatewayBoxGone(name, cli))(run || gatewayCli()), settle } : {}) });
+  console.log(JSON.stringify({ model: summary.model, effort: summary.effort, rules: rulesFile !== undefined, confirmBoxes: confirm, ...out }, null, 2));
 }
 
 if (require.main === module) {
   try { main(process.argv.slice(2)); } catch (e) { console.error(`record-attribution: ${e.message}`); process.exit(1); }
 }
 
-module.exports = { BOX_NAME_RE, attemptsOf, attribute, main };
+module.exports = { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, main };
