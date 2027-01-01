@@ -131,6 +131,9 @@ test('kopya: set kökündeki girdi sınırı kopyadan önce uygulanır; atlanan 
     testHooks.afterOpen = () => { opened++; };
     try { rejects(parent, () => stageUntrustedSet(root, { skipRootNames: ['results'], rootEntries: 2, limits: L, tmpParent: parent }), 'too many entries in the set root'); } finally { delete testHooks.afterOpen; }
     assert.strictEqual(opened, 0, 'hiçbir girdi kopyalanmak için açılmadı');
+    // Sayımdan sonra köke eklenen girdi de kopya taramasında sınıra takılır.
+    testHooks.afterRootCount = () => fs.mkdirSync(path.join(root, 'sonradan'));
+    try { rejects(parent, () => stageUntrustedSet(root, { skipRootNames: ['results'], rootEntries: 3, limits: L, tmpParent: parent }), 'too many entries in the set root'); } finally { delete testHooks.afterRootCount; }
     assert.strictEqual(runModule.UNTRUSTED_SET_LIMITS.entries, 1000);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
@@ -275,6 +278,16 @@ test('kopya: kopya klasörü setin ya da görev yazarının özel kökünün iç
     rejects(parent, () => stageUntrustedSet(root, { limits: L, tmpParent: parent, privateRoot: parent }), 'copy folder inside the set or the author root');
     const inner = path.join(root, 'gizli-gorev');
     assert.throws(() => stageUntrustedSet(root, { limits: L, tmpParent: inner }), /copy folder inside the set/);
+    assert.deepStrictEqual(fs.readdirSync(inner), ['sir.txt']);
+    // Geçici klasör setin ya da özel kökün kendisi ya da içiyse, kalıba uyan ve süreci çalışmayan bir klasör de silinmez.
+    const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
+    const look = `model-eval-set-${Number(dead.stdout)}-abc123`;
+    fs.mkdirSync(path.join(root, look));
+    fs.writeFileSync(path.join(root, look, 'veri.txt'), 'kalmali');
+    for (const [tmpParent, privateRoot] of [[root, null], [inner, null], [root, root], [tmp, tmp]]) {
+      assert.throws(() => stageUntrustedSet(root, { limits: L, tmpParent, privateRoot }), /copy folder inside the set or the author root/, tmpParent);
+      assert.strictEqual(fs.readFileSync(path.join(root, look, 'veri.txt'), 'utf8'), 'kalmali', tmpParent);
+    }
     assert.deepStrictEqual(fs.readdirSync(inner), ['sir.txt']);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

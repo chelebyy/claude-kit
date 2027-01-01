@@ -115,14 +115,20 @@ function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS,
   }
   if (!probe()) throw stop('handle-relative open unavailable');
   const rootPath = path.resolve(srcRoot);
+  const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const priv = privateRoot ? real(privateRoot) : null;
+  // Kopyanın yeri, eski kopyalar silinmeden ve yeni kopya açılmadan önce denetlenir: geçici klasör (TMPDIR) setin ya da
+  // yazarın özel kökünün içini gösteriyorsa orada hiçbir şey silinmez ve yazılmaz.
+  const within = (root, p) => inside(root, p) || path.relative(root, p) === '';
+  const realTmp = real(tmpParent);
+  if ((priv && within(priv, realTmp)) || within(rootPath, realTmp) || within(real(rootPath), realTmp)) throw stop('copy folder inside the set or the author root');
   sweepStale(tmpParent);
   const dest = fs.mkdtempSync(path.join(tmpParent, `model-eval-set-${process.pid}-`));
   const cleanup = () => { try { fs.rmSync(dest, { recursive: true, force: true }); } catch { /* kalan klasör yalnızca çalıştırıcının geçici klasöründedir */ } };
   try {
     fs.chmodSync(dest, 0o700);
     const realDest = fs.realpathSync.native(dest);
-    const priv = privateRoot ? (() => { try { return fs.realpathSync.native(privateRoot); } catch { return path.resolve(privateRoot); } })() : null;
-    if ((priv && (inside(priv, realDest) || path.relative(priv, realDest) === '')) || inside(rootPath, realDest)) throw stop('copy folder inside the set or the author root');
+    if ((priv && within(priv, realDest)) || inside(rootPath, realDest)) throw stop('copy folder inside the set or the author root');
     copyTree(rootPath, dest, new Set(['.git', ...skipRootNames]), limits, rootEntries);
     return { dir: dest, cleanup };
   } catch (e) {
@@ -140,16 +146,20 @@ function copyTree(rootPath, dest, skipRootNames, limits, rootEntries) {
   try {
     const rootDev = fs.fstatSync(rootFd, { bigint: true }).dev;
     if (rootEntries !== null) {
-      // Akışla sayılır: sınır aşılınca kalan girdiler okunmadan durulur.
+      // Akışla sayılır: sınır aşılınca kalan girdiler okunmadan durulur. Kopya taraması da kök girdilerini sayar: sayımdan
+      // sonra köke eklenen girdiler de sınıra takılır.
       const d = fs.opendirSync(`/proc/self/fd/${rootFd}`);
       try { for (let n = 0; d.readSync() !== null;) if (++n > rootEntries) throw stop('too many entries in the set root'); } finally { d.closeSync(); }
+      if (testHooks.afterRootCount) testHooks.afterRootCount();
     }
+    let rootSeen = 0;
     const walk = (dirFd, destDir, rel, depth) => {
       if (depth > limits.depth) throw stop('too deep');
       const d = fs.opendirSync(`/proc/self/fd/${dirFd}`);
       try {
         for (let e; (e = d.readSync()) !== null;) {
           const name = e.name;
+          if (!rel && rootEntries !== null && ++rootSeen > rootEntries) throw stop('too many entries in the set root');
           const r = rel ? `${rel}/${name}` : name;
           const pfd = fs.openSync(`/proc/self/fd/${dirFd}/${name}`, O_PATH | C.O_NOFOLLOW);
           try {
