@@ -1,0 +1,181 @@
+'use strict';
+// Yazarı güvenilmeyen görev setinin çalıştırıcıya ait kopyası (yalnızca Linux).
+//
+// Çalıştırıcı ve doğrulayıcı böyle bir seti canlı klasörden değil, bu kopyadan okur: görevlerin yüklenmesi, setin içerik
+// özeti (run.cjs treeDigest) ve sandbox'lara giden fixture, gizli ve doğrulayıcı dosyaları aynı baytlardır. Kopya bittikten
+// sonra canlı klasöre yazan bir süreç koşulan içeriği değiştiremez.
+//
+// Kopya adla değil tanıtıcıyla yürür: kök, verilen yolun her bileşeni bağlantı izlenmeden (O_NOFOLLOW) açılarak alınır;
+// sonra her girdi, üst klasörün açık tanıtıcısına göre (/proc/self/fd/<n>/<ad>) tek bir bileşenle ve bağlantı
+// izlenmeden O_PATH ile açılır, türüne fstat ile bakılır ve ancak normal dosya ya da klasörse okumak için aynı nesne
+// yeniden açılır (/proc/self/fd/<O_PATH tanıtıcısı>). /proc/self/fd/<n> yolu yeniden çözmez, açılmış nesneye gider: bir
+// üst klasörün adını kopya sürerken bağlantıyla değiştirmek açık tanıtıcıyı başka bir yere yöneltmez. Böylece setin
+// dışındaki bir dosya, ad değiştirme ya da bağlantı yarışıyla kopyaya giremez.
+//
+// Kapatmadıkları (README "Yazarı güvenilmeyen set"):
+// - Kopya setin bir anlık görüntüsü değildir: kopya sürerken sete yazan bir süreç karışık bir içerik bırakabilir; özet
+//   yine tam olarak koşulan baytları tanımlar.
+// - Kopya, yalnızca kendi çalışma klasörüne yazabilen bir sürece (görev yazarının sandbox'ı) karşı değişmez. Aynı
+//   kullanıcıyla çalışan ve çalıştırıcının geçici klasörüne yazabilen bir süreç (yöneten oturum) onu değiştirebilir.
+// - Kökün verilen yolunda bağlantı olamaz; yolun kendisini çağıran seçer.
+// - Bağlı dosya sistemleri: her klasörün aygıtı kökünkiyle aynı olmalıdır ve kökün altında bir bağlama noktası
+//   olmamalıdır (kopyadan önce ve sonra /proc/self/mountinfo). Aynı dosya sistemindeki bir bağlamayı kopya sürerken
+//   kurup kaldıran bir süreç bunlardan kaçabilir; bağlama kurmak yazarın sandbox'ında mümkün değildir (varsayım).
+// - Yalnızca Linux: Windows'ta ve macOS'ta tanıtıcıya göre açış yoktur; yazarı güvenilmeyen set orada reddedilir.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// Linux'taki O_PATH (x86_64, arm64, arm, riscv64, ppc64, s390x, loongarch64'te aynı değer). Node sabitlerde vermiyor;
+// anlamı her kopyanın başında sınanır (probe).
+const O_PATH = 0o10000000;
+const C = fs.constants;
+
+// Kopyanın set geneli sınırları: görev başına sınırlardan türetildi (run.cjs UNTRUSTED_LIMITS: 5000 dosya, 2000 klasör,
+// derinlik 30, görev başına 64 MiB, dosya başına 16 MiB): dosya ve klasör sayısında yirmi, bayt sınırında on altı görevlik
+// yer; tek dosya sınırı görev başına sınırla aynıdır; derinlik set kökünden sayıldığı için bir fazladır. pathBytes:
+// bellekte ve kopyada tutulan göreli yolların toplam uzunluğu (UTF-8 bayt). Ölçülmüş bir setten değil.
+const STAGE_LIMITS = Object.freeze({ files: 100000, dirs: 40000, depth: 31, bytes: 1024 * 1024 * 1024, fileBytes: 16 * 1024 * 1024,
+  pathBytes: 16 * 1024 * 1024 });
+
+const testHooks = {};
+
+// İleti yol, ad ya da içerik taşımaz: neden sabit bir sözdür.
+const stop = why => Object.assign(new Error(`görev seti kopyalanamadı: yazarı güvenilmeyen set reddedildi (${why})`), { stageStop: true });
+
+const inside = (parent, child) => { const r = path.relative(parent, child); return r !== '' && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r); };
+
+// mountinfo'daki bağlama noktası alanının kaçışları (\040 boşluk, \011 sekme, \012 satır sonu, \134 ters bölü).
+const unescapeMount = s => s.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+function mountPointsUnder(rootPath) {
+  let text;
+  try { text = testHooks.mountinfoText !== undefined ? testHooks.mountinfoText() : fs.readFileSync('/proc/self/mountinfo', 'utf8'); } catch { throw stop('mounts unreadable'); }
+  return text.split('\n').filter(Boolean).map(l => unescapeMount(l.split(' ')[4] || '')).filter(p => p && inside(rootPath, p));
+}
+
+// O_PATH'in beklenen anlamı: açılır, fstat çalışır, okuma EBADF ile düşer, /proc/self/fd üzerinden yeniden açılır.
+function probe() {
+  let fd = null, r = null;
+  try {
+    fd = fs.openSync('/', O_PATH | C.O_DIRECTORY);
+    if (!fs.fstatSync(fd).isDirectory()) return false;
+    try { fs.readdirSync('/proc/self/fd/' + fd); } catch { return false; }
+    r = fs.openSync('/proc/self/fd/' + fd, C.O_RDONLY | C.O_DIRECTORY);
+    return fs.fstatSync(r).ino === fs.fstatSync(fd).ino;
+  } catch { return false; } finally {
+    if (r !== null) fs.closeSync(r);
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+// Verilen yolun her bileşeni bağlantı izlenmeden, bir öncekinin tanıtıcısına göre açılır. Bir bileşen bağlantıysa
+// (ya da klasör değilse) durur: yolun bir atası kopya sırasında bağlantıyla değiştirilse de kök başka yere kaymaz.
+function openRootNoLinks(abs) {
+  let fd = fs.openSync('/', C.O_RDONLY | C.O_DIRECTORY);
+  try {
+    for (const part of abs.split('/').filter(Boolean)) {
+      let next;
+      try { next = fs.openSync(`/proc/self/fd/${fd}/${part}`, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW); } catch { throw stop('link or non-folder in the set path'); }
+      fs.closeSync(fd);
+      fd = next;
+    }
+    return fd;
+  } catch (e) { fs.closeSync(fd); throw e; }
+}
+
+// srcRoot: setin yolu (göreli olabilir; bağlantısız olmalı). skipRootNames: kökün doğrudan altında kopyalanmayan klasör
+// adları (sonuç kökü; kökteki .git her zaman). Dönüş: { dir, cleanup }. dir, çalıştırıcıya ait (0700) yeni bir klasördür;
+// görev yazarının özel kökünün (privateRoot) ve setin dışında olmalıdır.
+function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS, tmpParent = testHooks.tmpParent || os.tmpdir(), privateRoot = null, platform = testHooks.platform || process.platform } = {}) {
+  if (platform !== 'linux') {
+    throw new Error('yazarı güvenilmeyen görev seti yalnızca Linux ana makinesinde çalışır: set, çalıştırıcıya ait bir kopyaya tanıtıcıya göre açışla kopyalanır ve bu Windows\'ta ve macOS\'ta yoktur (README "Yazarı güvenilmeyen set"); Windows\'ta çalıştırıcıyı WSL\'nin kendi dosya sisteminde çalıştır');
+  }
+  if (!probe()) throw stop('handle-relative open unavailable');
+  const rootPath = path.resolve(srcRoot);
+  const dest = fs.mkdtempSync(path.join(tmpParent, 'model-eval-set-'));
+  const cleanup = () => { try { fs.rmSync(dest, { recursive: true, force: true }); } catch { /* kalan klasör yalnızca çalıştırıcının geçici klasöründedir */ } };
+  try {
+    fs.chmodSync(dest, 0o700);
+    const realDest = fs.realpathSync.native(dest);
+    const priv = privateRoot ? (() => { try { return fs.realpathSync.native(privateRoot); } catch { return path.resolve(privateRoot); } })() : null;
+    if ((priv && (inside(priv, realDest) || path.relative(priv, realDest) === '')) || inside(rootPath, realDest)) throw stop('copy folder inside the set or the author root');
+    copyTree(rootPath, dest, new Set(['.git', ...skipRootNames]), limits);
+    return { dir: dest, cleanup };
+  } catch (e) {
+    cleanup();
+    if (e && e.stageStop) throw e;
+    throw stop('unreadable');
+  }
+}
+
+function copyTree(rootPath, dest, skipRootNames, limits) {
+  if (mountPointsUnder(rootPath).length) throw stop('mount under the set');
+  const rootFd = openRootNoLinks(rootPath);
+  let files = 0, dirs = 0, bytes = 0, pathBytes = 0;
+  const chunk = Buffer.alloc(1024 * 1024);
+  try {
+    const rootDev = fs.fstatSync(rootFd, { bigint: true }).dev;
+    const walk = (dirFd, destDir, rel, depth) => {
+      if (depth > limits.depth) throw stop('too deep');
+      const d = fs.opendirSync(`/proc/self/fd/${dirFd}`);
+      try {
+        for (let e; (e = d.readSync()) !== null;) {
+          const name = e.name;
+          const r = rel ? `${rel}/${name}` : name;
+          const pfd = fs.openSync(`/proc/self/fd/${dirFd}/${name}`, O_PATH | C.O_NOFOLLOW);
+          try {
+            if (testHooks.afterOpen) testHooks.afterOpen(r);
+            const st = fs.fstatSync(pfd, { bigint: true });
+            if (!rel && skipRootNames.has(name)) {
+              // Sonuç kökü de normal bir klasör olmalı; içeriği kopyalanmaz. Kökteki .git'e bakılmaz.
+              if (name !== '.git' && !st.isDirectory()) throw stop('not a regular file or folder');
+              continue;
+            }
+            if (st.isSymbolicLink()) throw stop('link');
+            pathBytes += Buffer.byteLength(r);
+            if (pathBytes > limits.pathBytes) throw stop('names too long');
+            if (st.isDirectory()) {
+              if (++dirs > limits.dirs) throw stop('too many folders');
+              if (st.dev !== rootDev) throw stop('mount under the set');
+              const sub = fs.openSync(`/proc/self/fd/${pfd}`, C.O_RDONLY | C.O_DIRECTORY);
+              try {
+                const s2 = fs.fstatSync(sub, { bigint: true });
+                if (s2.ino !== st.ino || s2.dev !== st.dev) throw stop('changed while it was read');
+                const out = path.join(destDir, name);
+                fs.mkdirSync(out, { mode: 0o700 });
+                walk(sub, out, r, depth + 1);
+              } finally { fs.closeSync(sub); }
+            } else if (st.isFile()) {
+              if (++files > limits.files) throw stop('too many files');
+              if (st.nlink > 1n) throw stop('not a regular file or folder');
+              if (st.size > BigInt(limits.fileBytes)) throw stop('file too large');
+              const rfd = fs.openSync(`/proc/self/fd/${pfd}`, C.O_RDONLY | C.O_NONBLOCK);
+              try {
+                const s2 = fs.fstatSync(rfd, { bigint: true });
+                if (s2.ino !== st.ino || s2.dev !== st.dev || !s2.isFile()) throw stop('changed while it was read');
+                const wfd = fs.openSync(path.join(destDir, name), 'wx', 0o600);
+                try {
+                  // Sınır okunan baytlara uygulanır (başta bakılan boyuta değil): okunurken büyüyen dosya da durur.
+                  let n = 0;
+                  for (let got; (got = fs.readSync(rfd, chunk, 0, chunk.length, n)) > 0;) {
+                    n += got;
+                    bytes += got;
+                    if (n > limits.fileBytes) throw stop('file too large');
+                    if (bytes > limits.bytes) throw stop('set too large');
+                    for (let w = 0; w < got;) w += fs.writeSync(wfd, chunk, w, got - w);
+                  }
+                } finally { fs.closeSync(wfd); }
+              } finally { fs.closeSync(rfd); }
+            } else {
+              throw stop('not a regular file or folder');
+            }
+          } finally { fs.closeSync(pfd); }
+        }
+      } finally { d.closeSync(); }
+    };
+    walk(rootFd, dest, '', 0);
+  } finally { fs.closeSync(rootFd); }
+  if (mountPointsUnder(rootPath).length) throw stop('mount under the set');
+}
+
+module.exports = { stageUntrustedSet, STAGE_LIMITS, testHooks, openRootNoLinks };

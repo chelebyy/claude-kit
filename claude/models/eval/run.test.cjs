@@ -1606,210 +1606,25 @@ test('görev seti kimliği: Node\'da hesaplanan içerik özeti; sonuç kökü ve
   }
 });
 
-// Yazarı güvenilmeyen setin içerik özeti setin tamamını okur (tek görevlik koşuda taranmamış klasörleri de): sınırlıdır.
-function digestSet() {
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-digest-')));
-  fs.mkdirSync(path.join(root, 't1', 'fixture'), { recursive: true });
-  fs.writeFileSync(path.join(root, 't1', 'task.json'), '{"id":"t1"}');
-  fs.writeFileSync(path.join(root, 't1', 'fixture', 'x.js'), '1;');
-  fs.mkdirSync(path.join(root, 'gizli-gorev'));
-  fs.writeFileSync(path.join(root, 'gizli-gorev', 'sir.txt'), 'abc');
-  return root;
-}
-const D_LIMITS = { files: 100, dirs: 100, depth: 10, bytes: 1000, fileBytes: 500, pathBytes: 10000 };
-const digestOf = (root, limits = D_LIMITS, ex = []) => runModule.treeDigest(root, ex, { untrusted: true, limits });
-// Reddin iletisi sabit bir nedendir; setin hiçbir adını taşımaz.
-const rejects = (fn, why) => assert.throws(fn, e => {
-  assert.strictEqual(e.message, `görev seti kimliği hesaplanamadı: yazarı güvenilmeyen set reddedildi (${why})`);
-  return true;
-});
-
-test('yazarı güvenilmeyen setin içerik özeti: değişmemiş sette olağan özetle aynıdır; sonuç kökü ve .git girmez', () => {
-  const root = digestSet();
-  try {
-    const d = runModule.treeDigest(root, []);
-    assert.strictEqual(digestOf(root), d);
-    assert.strictEqual(runModule.treeDigest(root, [], { untrusted: true }), d, 'varsayılan sınırlarla');
-    // Boş dosya ve sınırın tam üstündeki boyutlar da aynı özeti verir.
-    fs.writeFileSync(path.join(root, 't1', 'bos.txt'), '');
-    fs.writeFileSync(path.join(root, 't1', 'tam.bin'), Buffer.alloc(500, 7));
-    assert.strictEqual(digestOf(root), runModule.treeDigest(root, []));
-    fs.writeFileSync(path.join(root, 't1', 'fixture', 'x.js'), '2;');
-    assert.notStrictEqual(digestOf(root), d);
-    const now = digestOf(root);
-    fs.mkdirSync(path.join(root, 'results', 'r1'), { recursive: true });
-    fs.writeFileSync(path.join(root, 'results', 'r1', 'summary.json'), 'x'.repeat(5000));
-    fs.mkdirSync(path.join(root, '.git'));
-    fs.writeFileSync(path.join(root, '.git', 'index'), 'y'.repeat(5000));
-    assert.strictEqual(digestOf(root, D_LIMITS, [path.join(root, 'results')]), now, 'sonuç kökü sınıra da sayılmaz');
-    rejects(() => digestOf(root), 'file too large');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('yazarı güvenilmeyen setin içerik özeti: sınırı aşan set reddedilir, ileti ad taşımaz', () => {
-  const cases = [
-    ['too many files', r => { for (let i = 0; i < 3; i++) fs.writeFileSync(path.join(r, 'gizli-gorev', `f${i}`), ''); }, { files: 5 }],
-    ['too many folders', r => { for (let i = 0; i < 3; i++) fs.mkdirSync(path.join(r, 'gizli-gorev', `d${i}`)); }, { dirs: 5 }],
-    ['too deep', r => fs.mkdirSync(path.join(r, 'gizli-gorev', 'a', 'b', 'c'), { recursive: true }), { depth: 3 }],
-    ['file too large', r => fs.writeFileSync(path.join(r, 'gizli-gorev', 'buyuk.bin'), Buffer.alloc(501)), {}],
-    ['set too large', r => { for (let i = 0; i < 3; i++) fs.writeFileSync(path.join(r, 'gizli-gorev', `p${i}`), Buffer.alloc(400)); }, {}],
-  ];
-  for (const [why, build, lim] of cases) {
-    const root = digestSet();
-    try {
-      const limits = { ...D_LIMITS, ...lim };
-      assert.match(digestOf(root, limits), /^[0-9a-f]{64}$/, why + ': sınırın altında geçer');
-      build(root);
-      rejects(() => digestOf(root, limits), why);
-      // Aynı set olağan yolda sınırsız okunur: sınır yalnızca yazarı güvenilmeyen setindir.
-      assert.match(runModule.treeDigest(root, []), /^[0-9a-f]{64}$/);
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
-  }
-  // Sınırlar tam değerinde geçer (bir fazlası reddedilir).
-  const root = digestSet();
-  try {
-    assert.match(digestOf(root, { ...D_LIMITS, files: 3, dirs: 3, depth: 2, bytes: 16 }), /^[0-9a-f]{64}$/);
-    for (const lim of [{ files: 2 }, { dirs: 2 }, { depth: 1 }, { bytes: 15 }]) assert.throws(() => digestOf(root, { ...D_LIMITS, ...lim }), /reddedildi/, JSON.stringify(lim));
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('yazarı güvenilmeyen setin içerik özeti: bağlantı ve sabit bağlantı reddedilir, ileti ad taşımaz', () => {
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-digest-out-'));
-  fs.writeFileSync(path.join(outside, 'ana-makine.txt'), 'gizli');
-  try {
-    let root = digestSet();
-    try {
-      fs.linkSync(path.join(outside, 'ana-makine.txt'), path.join(root, 'gizli-gorev', 'kopya.txt'));
-      rejects(() => digestOf(root), 'not a regular file or folder');
-      // Olağan yol sabit bağlantıyı okur: bu denetim yalnızca yazarı güvenilmeyen setindir.
-      assert.match(runModule.treeDigest(root, []), /^[0-9a-f]{64}$/);
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
-    root = digestSet();
-    try {
-      fs.symlinkSync(outside, path.join(root, 'gizli-gorev', 'lnk'), 'junction');
-      rejects(() => digestOf(root), 'link');
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
-  } finally { fs.rmSync(outside, { recursive: true, force: true }); }
-});
-
-test('yazarı güvenilmeyen setin içerik özeti: toplam yol uzunluğu sınırlıdır', () => {
-  const root = digestSet();
-  try {
-    // Göreli yolların toplamı: t1, t1/fixture, t1/fixture/x.js, t1/task.json, gizli-gorev, gizli-gorev/sir.txt.
-    const total = ['t1', 't1/fixture', 't1/fixture/x.js', 't1/task.json', 'gizli-gorev', 'gizli-gorev/sir.txt'].reduce((n, r) => n + Buffer.byteLength(r), 0);
-    assert.match(digestOf(root, { ...D_LIMITS, pathBytes: total }), /^[0-9a-f]{64}$/);
-    rejects(() => digestOf(root, { ...D_LIMITS, pathBytes: total - 1 }), 'names too long');
-    // İçeriği boş, adı uzun dosyalar öteki sınırların hiçbirine takılmaz.
-    for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(root, 'gizli-gorev', 'u'.repeat(200) + i), '');
-    rejects(() => digestOf(root, { ...D_LIMITS, pathBytes: 600 }), 'names too long');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-// Bu iki durum yakalanır; yeniden bakışın iki ad sorgusu arasında klasörü yeniden değiştiren bir süreç yakalanmaz (bilinen sınır).
-test('yazarı güvenilmeyen setin içerik özeti: taramadan sonra üst klasörü bağlantıyla değiştirip öyle bırakmak ya da bir kez geri koymak yakalanır', () => {
-  const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-digest-out-')));
-  // Ana makinedeki dosya: set içindekiyle aynı adda, normal ve tek bağlantılı.
-  fs.writeFileSync(path.join(outside, 'sir.txt'), 'ana makinenin sirri');
-  const swapIn = root => {
-    fs.renameSync(path.join(root, 'gizli-gorev'), path.join(root, '..', path.basename(root) + '-yedek'));
-    fs.symlinkSync(outside, path.join(root, 'gizli-gorev'), 'junction');
-  };
-  const swapBack = root => {
-    fs.rmSync(path.join(root, 'gizli-gorev'));
-    fs.renameSync(path.join(root, '..', path.basename(root) + '-yedek'), path.join(root, 'gizli-gorev'));
-  };
-  try {
-    // 1) Klasör değiştirilmiş kalır: gerçek yol beklenen yer değildir.
-    let root = digestSet();
-    try {
-      testHooks.digestAfterWalk = () => swapIn(root);
-      rejects(() => digestOf(root), 'not readable in place');
-      // Neden, dışarıdaki dosyanın boyutuna ya da var olup olmadığına göre ayrışmaz.
-      swapBack(root);
-      fs.writeFileSync(path.join(outside, 'sir.txt'), Buffer.alloc(D_LIMITS.fileBytes + 1));
-      rejects(() => digestOf(root), 'not readable in place');
-      swapBack(root);
-      fs.rmSync(path.join(outside, 'sir.txt'));
-      rejects(() => digestOf(root), 'not readable in place');
-      fs.writeFileSync(path.join(outside, 'sir.txt'), 'ana makinenin sirri');
-    } finally {
-      delete testHooks.digestAfterWalk;
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(root + '-yedek', { recursive: true, force: true });
-    }
-    // 2) Dosya açıldıktan hemen sonra klasör geri konur: yol yine doğru görünür, ama açılan dosya o yerdeki dosya değildir.
-    root = digestSet();
-    try {
-      testHooks.digestAfterWalk = () => swapIn(root);
-      let back = false;
-      testHooks.digestAfterOpen = r => { if (r === 'gizli-gorev/sir.txt' && !back) { back = true; swapBack(root); } };
-      rejects(() => digestOf(root), 'not readable in place');
-      assert.ok(back, 'ana makinedeki dosya gerçekten açıldı ve klasör geri kondu');
-    } finally {
-      delete testHooks.digestAfterWalk;
-      delete testHooks.digestAfterOpen;
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(root + '-yedek', { recursive: true, force: true });
-    }
-    // Kancalar hiçbir şey değiştirmezse özet olağan yolla aynıdır (kancaların kendisi sonucu etkilemez).
-    root = digestSet();
-    try {
-      let seen = 0;
-      testHooks.digestAfterWalk = () => { seen++; };
-      testHooks.digestAfterOpen = () => { seen++; };
-      assert.strictEqual(digestOf(root), runModule.treeDigest(root, []));
-      assert.strictEqual(seen, 4);
-    } finally {
-      delete testHooks.digestAfterWalk;
-      delete testHooks.digestAfterOpen;
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  } finally { fs.rmSync(outside, { recursive: true, force: true }); }
-});
-
-test('yazarı güvenilmeyen setin içerik özeti: beklenmeyen dosya sistemi hatası da ad taşımayan iletiyle bildirilir', { skip: (process.platform === 'win32' || process.getuid() === 0) && 'izin bitleriyle okunamayan klasör yalnızca POSIX\'te ve root olmayan hesapta kurulur' }, () => {
-  const root = digestSet();
-  try {
-    fs.chmodSync(path.join(root, 'gizli-gorev'), 0o000);
-    rejects(() => digestOf(root), 'unreadable');
-    fs.chmodSync(path.join(root, 'gizli-gorev'), 0o755);
-    // Okunamayan dosya (açılamaz).
-    fs.chmodSync(path.join(root, 'gizli-gorev', 'sir.txt'), 0o000);
-    rejects(() => digestOf(root), 'not readable in place');
-  } finally {
-    try { fs.chmodSync(path.join(root, 'gizli-gorev'), 0o755); } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('yazarı güvenilmeyen setin içerik özeti: açılan dosyanın fstat hatası da yer nedeniyle bildirilir', () => {
-  const root = digestSet();
-  const real = fs.fstatSync;
-  try {
-    fs.fstatSync = () => { throw Object.assign(new Error('EIO: i/o error, fstat /gizli/yol'), { code: 'EIO' }); };
-    rejects(() => digestOf(root), 'not readable in place');
-  } finally {
-    fs.fstatSync = real;
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('ortam kaydı: yazarı güvenilmeyen sette içerik özeti sınırlı yoldan hesaplanır', () => {
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-digest-out-'));
-  const root = digestSet();
+// Yazarı güvenilmeyen setin özeti yalnızca çalıştırıcının kopyasından hesaplanır (stage.cjs; kopyanın kendi testleri
+// stage.test.cjs'te).
+test('ortam kaydı: yazarı güvenilmeyen canlı set özetlenmez; kopyanın özeti değişmemiş setin özetiyle aynıdır', { skip: process.platform !== 'linux' && 'kopya yalnızca Linux\'ta yapılır' }, () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-envstage-')));
+  const set = path.join(root, 'set');
+  fs.mkdirSync(path.join(set, 't1', 'fixture'), { recursive: true });
+  fs.writeFileSync(path.join(set, 't1', 'task.json'), '{"id":"t1"}');
+  fs.writeFileSync(path.join(set, 't1', 'fixture', 'x.js'), '1;');
   testHooks.gitRun = () => ({ status: 0, stdout: 'f'.repeat(40) + '\n', stderr: '' });
+  const { stageUntrustedSet } = require('./stage.cjs');
+  const s = stageUntrustedSet(set, { tmpParent: root });
   try {
-    const plain = runModule.runEnvironment(args, root, root + '-results').taskSet.digest;
-    assert.strictEqual(runModule.runEnvironment({ ...args, untrusted: true }, root, root + '-results').taskSet.digest, plain);
-    // Koşulan görevin dışındaki bir klasörde ana makinedeki bir dosyaya sabit bağlantı: olağan yol okur, sınırlı yol reddeder.
-    fs.writeFileSync(path.join(outside, 'ana-makine.txt'), 'gizli');
-    fs.linkSync(path.join(outside, 'ana-makine.txt'), path.join(root, 'gizli-gorev', 'kopya.txt'));
-    assert.match(runModule.runEnvironment(args, root, root + '-results').taskSet.digest, /^[0-9a-f]{64}$/);
-    rejects(() => runModule.runEnvironment({ ...args, untrusted: true }, root, root + '-results'), 'not a regular file or folder');
+    const plain = runModule.runEnvironment(args, set, root + '-results').taskSet.digest;
+    assert.throws(() => runModule.runEnvironment({ ...args, untrusted: true }, set, root + '-results'), /yalnızca çalıştırıcının kopyasından/);
+    assert.strictEqual(runModule.runEnvironment({ ...args, untrusted: true }, s.dir, root + '-results', { staged: true }).taskSet.digest, plain);
   } finally {
+    s.cleanup();
     delete testHooks.gitRun;
     fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(outside, { recursive: true, force: true });
   }
 });
 
@@ -5025,9 +4840,9 @@ test('kilitli bölüm, yazarı güvenilmeyen set: kökteki girdi sayısı ve oku
   } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
 });
 
-// Yazarı güvenilmeyen set yalnızca OpenShell arka ucuyla koşulur; o arka uç macOS'ta yoktur ve komut orada daha
-// argümanlarda reddedilir (kök denetimine varmadan).
-test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kimliği taşımaz', { skip: process.platform === 'darwin' && 'OpenShell arka ucu macOS\'ta yok' }, () => {
+// Yazarı güvenilmeyen set yalnızca OpenShell arka ucuyla ve yalnızca Linux'ta koşulur (çalıştırıcının kopyası, stage.cjs);
+// macOS'ta komut daha argümanlarda, Windows'ta kopyadan önce reddedilir.
+test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kimliği taşımaz', { skip: process.platform !== 'linux' && 'yazarı güvenilmeyen set yalnızca Linux\'ta koşulur (çalıştırıcının kopyası)' }, () => {
   const s = reviewSet(['foo', 'foo.run2']);
   try {
     const cli = (...extra) => s.cli('--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '2', ...extra);
@@ -5041,4 +4856,55 @@ test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kiml
     const one = s.cli('--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '1', '--task', 'foo');
     assert.strictEqual(one.status, 0, one.stderr);
   } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+// Yazarı güvenilmeyen set koşunun başında çalıştırıcının kopyasına alınır; görevler o kopyadan okunur. Kopyadan sonra canlı
+// klasörde yapılan değişiklik koşuya ulaşmaz ve kopya koşu bitince silinir.
+test('yazarı güvenilmeyen set: koşu çalıştırıcının kopyasından okur, canlı klasördeki sonraki değişiklik koşuya ulaşmaz, kopya silinir', { skip: process.platform !== 'linux' && 'kopya yalnızca Linux\'ta yapılır' }, () => {
+  const s = reviewSet(['foo', 'bar']);
+  const registry = path.join(s.root, 'registry.json');
+  fs.writeFileSync(registry, JSON.stringify({ codex: {} }));
+  let staged = null;
+  const out = [];
+  const log = console.log;
+  testHooks.registryPath = registry;
+  testHooks.afterStage = dir => {
+    staged = dir;
+    fs.rmSync(path.join(s.tasks, 'bar', 'prompt.md'));
+    fs.writeFileSync(path.join(s.tasks, 'foo', 'prompt.md'), 'CANLI KLASORDE SONRADAN YAZILDI');
+  };
+  try {
+    const a = runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'low', '--dry-run', '--tasks', s.tasks, '--results', s.results,
+      '--split', 'frozen', '--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '1']);
+    console.log = (...x) => out.push(x.join(' '));
+    runModule.mainRun(a);
+  } finally {
+    console.log = log;
+    delete testHooks.afterStage;
+    delete testHooks.registryPath;
+  }
+  try {
+    assert.ok(staged && !staged.startsWith(s.root + path.sep), 'kopya setin dışında');
+    assert.ok(!fs.existsSync(staged), 'kopya silindi');
+    const text = out.join('\n');
+    // bar'ın istemi canlı klasörde silindi: koşu canlı klasörden okusaydı bütün bölümü koşan çalıştırma dururdu.
+    assert.match(text, /"bar"/);
+    assert.ok(!text.includes('CANLI KLASORDE'), 'sonradan yazılan istem koşuya girmedi');
+    assert.ok(!text.includes(staged), 'çıktı kopyanın yolunu taşımaz ya da taşısa da kopya silinmiştir');
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('yazarı güvenilmeyen set: decoys anahtarları fixture/ dışına çıkamaz', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-decoys-')));
+  try {
+    fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(root, 'fix-pagination'), { recursive: true });
+    const f = path.join(root, 'fix-pagination', 'task.json');
+    const t = JSON.parse(fs.readFileSync(f, 'utf8'));
+    for (const bad of ['../../../etc/passwd', '/etc/passwd', 'a/../../x', 'a\\..\\x', './x', '']) {
+      fs.writeFileSync(f, JSON.stringify({ ...t, decoys: { [bad]: [[1, 1]] } }));
+      assert.throws(() => runModule.loadTasks(undefined, undefined, root), /decoys anahtarları/, JSON.stringify(bad));
+    }
+    fs.writeFileSync(f, JSON.stringify({ ...t, decoys: { 'src/x.js': [[1, 1]] } }));
+    assert.strictEqual(runModule.loadTasks(undefined, undefined, root).length, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

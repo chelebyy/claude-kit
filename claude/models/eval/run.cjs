@@ -35,6 +35,7 @@ const { taskStats } = require('./stats.cjs');
 const { OpenShellSession, SB_WORK, LAST_MESSAGE } = require('./openshell.cjs');
 const guardAttach = require('./guard-attach.cjs');
 const { SLUG_RE, answerStem, ATTEMPT_FILE_EXTS, SET_ASIDE_TAGS, stemProblem } = require('./stems.cjs');
+const { stageUntrustedSet, STAGE_LIMITS } = require('./stage.cjs');
 
 const ROOT = __dirname;
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
@@ -316,14 +317,9 @@ function untrustedTreeProblem(base) {
 // (UNTRUSTED_LIMITS) görev sayısını sınırlamaz: sınırsız sayıda klasör, tek bir görevin koşusunu bile başlamadan
 // takabilirdi.
 const UNTRUSTED_SET_LIMITS = Object.freeze({ entries: 1000, taskJsonBytes: 64 * 1024 * 1024 });
-// Yazarı güvenilmeyen setin içerik özeti (treeDigest) setin tamamını okur: tek görevlik koşuda taranmamış (untrustedTreeProblem
-// yalnızca koşulan görevlere bakar) öteki klasörleri de. Bu yüzden özetin kendi set geneli sınırları vardır. Sayılar
-// ölçülmüş bir setten değil, görev başına sınırlardan türetildi: dosya ve klasör sayısı sınırında yirmi, bayt sınırında
-// on altı görevlik yer; tek dosya sınırı görev başına sınırla aynıdır; derinlik set kökünden sayıldığı için bir fazladır.
-// pathBytes: bellekte tutulan göreli yolların toplam uzunluğu (UTF-8 bayt); çok sayıda çok uzun adlı boş dosya öteki
-// sınırların hiçbirine takılmadan belleği ve sıralamayı tüketirdi.
-const UNTRUSTED_DIGEST_LIMITS = Object.freeze({ files: 20 * UNTRUSTED_LIMITS.files, dirs: 20 * UNTRUSTED_LIMITS.dirs, depth: UNTRUSTED_LIMITS.depth + 1,
-  bytes: 16 * UNTRUSTED_LIMITS.bytes, fileBytes: UNTRUSTED_LIMITS.fileBytes, pathBytes: 16 * 1024 * 1024 });
+// Yazarı güvenilmeyen setin set geneli sınırları kopyanındır (stage.cjs STAGE_LIMITS): set, okunmadan önce bu sınırlarla
+// çalıştırıcıya ait bir kopyaya alınır ve içerik özeti (treeDigest) o kopyadan hesaplanır.
+const UNTRUSTED_DIGEST_LIMITS = STAGE_LIMITS;
 // Yazarı güvenilmeyen setin kök girdileri. Klasör akışla okunur: sınır aşılınca kalan girdiler belleğe alınmadan durulur.
 // İleti yazarın metnini taşımaz.
 function untrustedRootEntries(dir) {
@@ -368,6 +364,11 @@ function loadTasks(only, split, tasksRoot = path.join(ROOT, 'tasks'), resultsDir
         if (!ids.every(x => typeof x === 'string' && SLUG_RE.test(x))) throw new Error(`${e.name}: claims kimlikleri kısa ve sade olmalı (a-z0-9._-)`);
       }
       if (task.id !== e.name) throw new Error(`${e.name}: task.json id klasör adıyla aynı olmalı`);
+      // decoys anahtarları fixture/ altındaki dosyalardır (validate-tasks.cjs onları okur): klasörün dışına çıkamazlar.
+      if (task.decoys !== undefined && (!task.decoys || typeof task.decoys !== 'object' || Array.isArray(task.decoys) ||
+        !Object.keys(task.decoys).every(f => f && !path.isAbsolute(f) && !f.includes('\\') && f.split('/').every(p => p && p !== '.' && p !== '..')))) {
+        throw new Error(`${e.name}: decoys anahtarları fixture/ altındaki göreli dosya yolları olmalı`);
+      }
       if (!SANDBOXES.has(task.sandbox)) throw new Error(`${e.name}: sandbox read-only ya da workspace-write olmalı`);
       if (task.split !== undefined && !SPLITS.has(task.split)) throw new Error(`${e.name}: split dev ya da frozen olmalı`);
       if (task.version !== undefined && !(Number.isInteger(task.version) && task.version >= 1)) throw new Error(`${e.name}: version pozitif bir tam sayı olmalı`);
@@ -1839,7 +1840,7 @@ const ENV_FIELDS = ['runner', 'taskSet', 'codexWindowsSandbox', 'codexAuthStore'
 
 // Çalıştırıcının yüklediği kaynak dosyalar (bu klasörde; testler ve yardımcılar hariç). run.cjs'e yeni bir yerel
 // require eklenirse buraya da eklenir (run.test.cjs denetler).
-const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs', 'guard-attach.cjs', 'guard/rules.cjs', 'stems.cjs'];
+const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs', 'guard-attach.cjs', 'guard/rules.cjs', 'stems.cjs', 'stage.cjs'];
 function runnerDigest() {
   const h = crypto.createHash('sha256');
   for (const f of [...RUNNER_FILES].sort()) {
@@ -1899,9 +1900,9 @@ function resultsLayout(tasksRoot, resultsRoot) {
 // bırakılır (resultsLayout): bir görev klasörü ya da kökün kendisi hiçbir zaman atlanmaz, bağlantı denetiminden
 // de çıkmaz. Dosya ya da klasör olmayan bir girdi (sembolik bağlantı, junction vb.) kimliği belirsiz kılar:
 // çalıştırma durur.
-// Yazarı güvenilmeyen sette (untrusted) ayrı bir yol işler (untrustedTreeDigest): aynı baytları özetler (değişmemiş bir
-// setin özeti iki yolda aynıdır), ama sınırlıdır ve iletileri yazarın metnini taşımaz.
-function treeDigest(root, exclude = [], { untrusted = false, limits = UNTRUSTED_DIGEST_LIMITS } = {}) {
+// Yazarı güvenilmeyen set burada hiç okunmaz: çalıştırıcı onu önce kendi kopyasına alır (stage.cjs) ve özet o kopyadan
+// hesaplanır (runEnvironment); değişmemiş bir setin özeti iki yolda aynıdır.
+function treeDigest(root, exclude = []) {
   const base = fs.realpathSync.native(root);
   const norm = n => (IS_WIN ? n.toLowerCase() : n);
   const skipNames = new Set();
@@ -1915,7 +1916,6 @@ function treeDigest(root, exclude = [], { untrusted = false, limits = UNTRUSTED_
     if (parts.length > 1 || isTask) throw new Error(`bir görev klasörünün (${parts[0]}/) içindeki sonuç kökü özetten dışarıda bırakılamaz`);
     skipNames.add(norm(parts[0]));
   }
-  if (untrusted) return untrustedTreeDigest(base, skipNames, norm, limits);
   const entries = [];
   (function walk(dir, rel) {
     for (const name of fs.readdirSync(dir)) {
@@ -1948,112 +1948,6 @@ function treeDigest(root, exclude = [], { untrusted = false, limits = UNTRUSTED_
   return h.digest('hex');
 }
 
-// Yazarı güvenilmeyen setin içerik özeti. treeDigest ile aynı girdiyi aynı sırayla özetler; farkları:
-// - Klasörler akışla okunur ve dosya, klasör, derinlik, tek dosya, toplam bayt ve toplam yol uzunluğu sınırları vardır
-//   (limits); sınır aşılınca kalan girdiler okunmadan durulur. Bellekte yalnızca göreli yollar tutulur.
-// - Dosya bağlantı izlenmeden bir kez açılır; normal ve tek bağlantılı olmalıdır (sabit bağlantı ana makinedeki bir
-//   dosyanın içeriğini özete katardı) ve okunurken boyutu değişmemelidir. Belleğe bütünüyle alınmaz.
-// - Açılan dosyanın, set içindeki beklenen yerde duran dosya olduğuna, türüne ve boyutuna bakılmadan ve içeriği
-//   okunmadan önce yeniden bakılır: yolun gerçek yolu beklenen yol olmalı ve o yoldaki dosya açılan dosyayla aynı
-//   olmalıdır (aygıt ve düğüm numarası). Bu, yarışı DARALTIR, KAPATMAZ: O_NOFOLLOW yalnızca son bileşeni korur
-//   (Windows'ta hiç yoktur) ve yeniden bakış iki ayrı ad sorgusudur; taramadan sonra bir üst klasörü bağlantıyla
-//   değiştirip sorguların arasında geri koyan ve yeniden değiştiren bir süreç, ana makinedeki normal ve tek bağlantılı
-//   bir dosyayı okutup içeriğini özete katabilir. Dosya da yeri doğrulanmadan önce açılmıştır. Node tanıtıcıya göre
-//   açış sunmaz; kapatması setin çalıştırıcıya ait, değiştirilemez bir kopyasından koşmayı gerektirir.
-// - Alt klasörün gerçek yolu üst klasörün gerçek yolu + ad olmalıdır (junction).
-// - İletiler yol ya da ad taşımaz: neden sabit bir sözdür; beklenmeyen her dosya sistemi hatası da öyle bildirilir.
-// Kapatmadığı: özet setin bir anlık görüntüsü değildir. Özet hesaplanırken ya da hesaplandıktan sonra sete yazabilen
-// bir süreç (ör. yazardan geride kalmış bir süreç) özetlenen içerikle koşulan içeriği ayrıştırabilir; görevler sonradan
-// yine canlı klasörden okunur. Bu, olağan yolda da böyledir. Yazarı güvenilmeyen setin öteki denetimleri de (görev
-// klasörünün taranması, sonra prompt.md'nin ve görev dosyalarının adla okunması) ada göredir: hepsi yalnızca koşu
-// sırasında sete yazan bir süreç yokken geçerlidir.
-function untrustedTreeDigest(base, skipNames, norm, limits) {
-  const stop = why => Object.assign(new Error(`görev seti kimliği hesaplanamadı: yazarı güvenilmeyen set reddedildi (${why})`), { digestStop: true });
-  try {
-    return untrustedTreeDigestRaw(base, skipNames, norm, limits, stop);
-  } catch (e) {
-    if (e && e.digestStop) throw e;
-    throw stop('unreadable');
-  }
-}
-function untrustedTreeDigestRaw(base, skipNames, norm, limits, stop) {
-  const sameP = (a, b) => (IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
-  const entries = [];
-  let files = 0, dirs = 0, pathBytes = 0;
-  const add = (r, kind) => {
-    pathBytes += Buffer.byteLength(r);
-    if (pathBytes > limits.pathBytes) throw stop('names too long');
-    entries.push([r, kind]);
-  };
-  const walk = (dir, rel, depth, realDir) => {
-    if (depth > limits.depth) throw stop('too deep');
-    const d = fs.opendirSync(dir);
-    try {
-      for (let e; (e = d.readSync()) !== null;) {
-        const name = e.name;
-        const abs = path.join(dir, name);
-        const r = rel ? `${rel}/${name}` : name;
-        const st = fs.lstatSync(abs);
-        if (!rel && (norm(name) === '.git' || skipNames.has(norm(name)))) {
-          if (norm(name) !== '.git' && !st.isDirectory()) throw stop('not a regular file or folder');
-          continue;
-        }
-        if (st.isSymbolicLink()) throw stop('link');
-        if (st.isDirectory()) {
-          if (++dirs > limits.dirs) throw stop('too many folders');
-          const real = fs.realpathSync.native(abs);
-          if (!sameP(real, path.join(realDir, name))) throw stop('junction');
-          add(r, 'dir');
-          walk(abs, r, depth + 1, real);
-        } else if (st.isFile()) {
-          if (++files > limits.files) throw stop('too many files');
-          add(r, 'file');
-        } else {
-          throw stop('not a regular file or folder');
-        }
-      }
-    } finally { d.closeSync(); }
-  };
-  walk(base, '', 0, base);
-  entries.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
-  if (testHooks.digestAfterWalk) testHooks.digestAfterWalk();
-  const C = fs.constants;
-  const h = crypto.createHash('sha256');
-  const chunk = Buffer.alloc(1024 * 1024);
-  let bytes = 0;
-  for (const [r, kind] of entries) {
-    if (kind === 'dir') { h.update(`D ${r}\0`); continue; }
-    // Tarama gerçek yolları doğruladı: beklenen yer, kökün gerçek yolu + göreli yoldur.
-    const abs = path.join(base, ...r.split('/'));
-    let fd;
-    try { fd = fs.openSync(abs, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0)); } catch { throw stop('not readable in place'); }
-    try {
-      if (testHooks.digestAfterOpen) testHooks.digestAfterOpen(r);
-      // Önce yer: doğrulanana kadar neden tektir (açılan dosyanın türü ya da boyutu, fstat hatası da, iletiyi ayrıştırmaz).
-      let st = null, here = null;
-      try {
-        st = fs.fstatSync(fd, { bigint: true });
-        if (sameP(fs.realpathSync.native(abs), abs)) here = fs.lstatSync(abs, { bigint: true });
-      } catch {}
-      if (!st || !here || here.ino !== st.ino || here.dev !== st.dev) throw stop('not readable in place');
-      if (!st.isFile() || st.nlink > 1n) throw stop('not a regular file or folder');
-      if (st.size > BigInt(limits.fileBytes)) throw stop('file too large');
-      const size = Number(st.size);
-      bytes += size;
-      if (bytes > limits.bytes) throw stop('set too large');
-      h.update(`F ${r}\0${size}\0`);
-      let n = 0;
-      for (let got; (got = fs.readSync(fd, chunk, 0, chunk.length, n)) > 0;) {
-        n += got;
-        if (n > size) throw stop('file changed while it was read');
-        h.update(chunk.subarray(0, got));
-      }
-      if (n !== size) throw stop('file changed while it was read');
-    } finally { fs.closeSync(fd); }
-  }
-  return h.digest('hex');
-}
-
 // Adaya gerçekten verilen yalıtım seçenekleri (kullanıcı ayarları yok sayılıyor mu) veri olarak.
 function isolationRecord(a) {
   if (a.backend === 'openshell' && a.provider === 'claude') {
@@ -2076,12 +1970,14 @@ function isolationRecord(a) {
   return { codexIgnoreUserConfig: args.includes('--ignore-user-config'), codexIgnoreRules: args.includes('--ignore-rules'), args };
 }
 
-// Sonuç kökü hiçbir özete girmez (görev setinin içinde olsa bile); çalıştırıcı oraya yazar.
-function runEnvironment(a, tasksRoot, resultsRoot) {
+// Sonuç kökü hiçbir özete girmez (görev setinin içinde olsa bile); çalıştırıcı oraya yazar. Yazarı güvenilmeyen setin
+// özeti yalnızca çalıştırıcının kopyasından (staged: tasksRoot o kopyadır) hesaplanır: koşulan baytlar özetlenen
+// baytlardır. Canlı bir güvenilmeyen set verilirse (seçenek ya da görev yazarının özel kökü) durur.
+function runEnvironment(a, tasksRoot, resultsRoot, { staged = false } = {}) {
+  if (!staged && (Boolean(a.untrusted) || untrustedTaskSet(tasksRoot))) throw new Error('yazarı güvenilmeyen görev setinin özeti yalnızca çalıştırıcının kopyasından hesaplanır');
   return {
     runner: { commit: runnerCommit(), digest: runnerDigest() },
-    // Setin yazarı güvenilmeyen olup olmadığı mainRun'daki kuralla aynıdır (seçenek ya da görev yazarının özel kökü).
-    taskSet: { digest: treeDigest(tasksRoot, [resultsRoot], { untrusted: Boolean(a.untrusted) || untrustedTaskSet(tasksRoot) }) },
+    taskSet: { digest: treeDigest(tasksRoot, [resultsRoot]) },
     codexWindowsSandbox: a.codexWindowsSandbox || null,
     codexAuthStore: a.codexAuthStore || null,
     isolation: isolationRecord(a),
@@ -2481,6 +2377,18 @@ function mainRun(a) {
   // Yazarı güvenilmeyen set (özel kök ya da --untrusted): kontroller yalnızca OpenShell'de; görev dosyaları okunmadan denetlenir.
   const untrusted = Boolean(a.untrusted) || untrustedTaskSet(tasksRoot);
   if (untrusted && a.backend !== 'openshell') throw new Error('yazarı güvenilmeyen görev seti yalnızca --backend openshell ile çalışır (Windows sandbox\'ı okumayı ve ağı kısıtlamaz; doğrulayıcı ve sürücü yazarın kodudur)');
+  // Yazarı güvenilmeyen set canlı klasörden okunmaz: koşunun başında çalıştırıcıya ait bir kopyaya alınır (stage.cjs;
+  // yalnızca Linux) ve görevler, içerik özeti ve sandbox'lara giden bütün dosyalar o kopyadan gelir. Sonuç klasörü
+  // kopyalanmaz; kopya koşu bitince (hata verse de) silinir. --plan ve --dry-run da kopyadan okur.
+  const stage = untrusted ? stageUntrustedSet(tasksRoot, { skipRootNames: resultsDirName ? [resultsDirName] : [], privateRoot: path.join(os.homedir(), PRIVATE_AUTHOR_DIR) }) : null;
+  try {
+    if (stage && testHooks.afterStage) testHooks.afterStage(stage.dir);
+    return mainRunFrom(a, { tasksRoot: stage ? stage.dir : tasksRoot, resultsRoot, resultsDirName: stage ? null : resultsDirName, untrusted, staged: Boolean(stage) });
+  } finally { if (stage) stage.cleanup(); }
+}
+
+// tasksRoot: okunacak set (yazarı güvenilmeyen sette çalıştırıcının kopyası, staged).
+function mainRunFrom(a, { tasksRoot, resultsRoot, resultsDirName, untrusted, staged }) {
   const tasks = loadTasks(a.task, a.split, tasksRoot, resultsDirName, { untrusted });
   if (!tasks.length) throw new Error('görev bulunamadı');
   // Kilitli bölüm: deneme dosya kökleri tek anlamlı olmalı (stems.cjs stemProblem); çakışan setle hiçbir deneme başlamaz,
@@ -2506,12 +2414,12 @@ function mainRun(a) {
   // --plan: ortam kaydı ve planlanan denemeler; hiçbir şey çalışmaz, sonuç klasörü açılmaz, hiçbir dosya yazılmaz.
   if (a.plan) {
     console.log(JSON.stringify({ plan: true, dir: path.basename(outDir), model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: a.cyber || null,
-      repeats: a.repeats, split: a.split || null, environment: runEnvironment(a, tasksRoot, resultsRoot), taskVersions,
+      repeats: a.repeats, split: a.split || null, environment: runEnvironment(a, tasksRoot, resultsRoot, { staged }), taskVersions,
       attempts: tasks.flatMap(t => Array.from({ length: a.repeats }, (_, k) => `${t.id}#${k + 1}`)) }));
     return;
   }
   if (!a.dryRun) fs.mkdirSync(outDir, { recursive: true });
-  const environment = a.dryRun ? null : runEnvironment(a, tasksRoot, resultsRoot);
+  const environment = a.dryRun ? null : runEnvironment(a, tasksRoot, resultsRoot, { staged });
   let results = a.dryRun ? [] : previousResults(outDir, a, taskVersions, environment);
   // Tek görevlik tekrar (--task) öteki görevlerin sonuçlarını korur; onların sürüm bilgisi de korunur.
   if (!a.dryRun) Object.assign(taskVersions, { ...previousTaskVersions(outDir), ...taskVersions });
@@ -2578,5 +2486,5 @@ if (require.main === module) {
   // testHooks yalnızca run.test.cjs içindir: gerçek codex yerine sahte bir betik çalıştırır.
   module.exports = { main, cli, closeFailure, endedWithoutCheck, resultDirName, STOPPED_EXIT, checkDate, parseBackend, openshellCodexArgs, openshellClaudeArgs, OPENSHELL_CLAUDE_PERMISSIONS, openshellReadOnly, OPENSHELL_CODEX_ISOLATION, readAccountId, attachOpenShell,
     openshellRunChecks, openshellCheckTree, applyChecks, diffSnapshots, changedFiles, codexArgs, isolationRecord, ENV_FIELDS, environmentDiff,
-    RESULTS_MAX, cyberBlocked, resultsLayout, guardFor, splitTaskIds, UNTRUSTED_SET_LIMITS, UNTRUSTED_DIGEST_LIMITS, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, readSummaryFile, writeSummaryFile, keepStaleTemp, setAsideAttemptFiles, runTrial, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
+    RESULTS_MAX, cyberBlocked, mainRun, resultsLayout, guardFor, splitTaskIds, UNTRUSTED_SET_LIMITS, UNTRUSTED_DIGEST_LIMITS, RUNNER_FILES, runnerDigest, runnerCommit, treeDigest, runEnvironment, summaryOf, codexIsolation, securityRoleProblem, registryPath, loadRegistry, parseArgs, lastUsage, claudeArgs, CLAUDE_OUTPUT_MAX, CAPTURE_MAX, claudeModels, MODELS_REPORTED_MAX, eachLine, EVENT_LINE_MAX, claudeOutputProblem, parseClaudeOutput, claudeUsage, pickClaudeExe, decoyCitations, redactLocalPaths, redactDeep, maskSecrets, mergeResult, previousResults, previousTaskVersions, readSummaryFile, writeSummaryFile, keepStaleTemp, setAsideAttemptFiles, runTrial, attemptsToRun, acquireLock, logRun, priorTimeouts, priorNoFinalMessage, noFinalMessageRule, summaryTotal, withTimeoutRetry, answerStem, loadTasks, untrustedTreeProblem, UNTRUSTED_LIMITS, UNTRUSTED_VERIFY_NOTE, copyHidden, runChecks, localVerifyDir, verifyTree, verifierScript, readVerdict, verifyIsolated, untrustedTaskSet, PRIVATE_AUTHOR_DIR, readResultsFile, jsonShapeProblem, FRAME, DRIVER_PRELUDE, driverProcs, driverScript, readFrame, applyDriverFiles, DRIVER_NODE_FLAGS, treeWithFiles, unifiedDiff, changesPatch, HIDDEN_DIR, evaluate, testHooks, codexCommand, assertNoHostCodexOnLinux, sandboxed, runCheck, codexConfigAbove, lockDown };
 }
