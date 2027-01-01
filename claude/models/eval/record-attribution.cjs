@@ -120,24 +120,23 @@ function trustedProgram(file, { stat = fs.statSync, realpath = fs.realpathSync.n
   return real;
 }
 
-// Alt sürece geçen ortam: yalnızca CLI'ın ağ geçidini bulması için gerekenler (ev ve yapılandırma klasörleri, OpenShell'in
-// kendi değişkenleri, yerel ayar). Öteki değişkenler (kimlik bilgileri dahil) geçmez.
-const CLI_ENV = /^(HOME|USER|LOGNAME|PATH|LANG|LC_[A-Z_]+|TZ|XDG_(CONFIG_HOME|DATA_HOME|STATE_HOME|CACHE_HOME|RUNTIME_DIR)|OPENSHELL_[A-Z0-9_]+)$/;
-const cliEnv = (env = process.env) => Object.fromEntries(Object.entries(env).filter(([k]) => CLI_ENV.test(k)));
-
 // OpenShell CLI'ı kabuksuz çağıran işlevi verir (argümanlar dizi olarak geçer; kutu adı çağrılmadan önce BOX_NAME_RE'den
 // geçmiştir). Program bir kez çözülür: çalıştırıcıdaki kuralla PATH'in mutlak girdilerinde aranır (openshell.cjs
 // resolveOnPath: göreli ya da boş girdi, yani o anki klasör, atlanır), sonra yolunun başka bir hesapça değiştirilemediği
-// sınanır (trustedProgram) ve gerçek yolu çalıştırılır. Çözülemezse ya da sınavdan geçmezse her çağrı hata döndürür:
-// kutunun yokluğu doğrulanmamış sayılır ve hiçbir program çalıştırılmaz.
-function gatewayCli(envPath = process.env.PATH, { trusted = trustedProgram } = {}) {
-  let exe = null, failed = null;
+// sınanır (trustedProgram) ve gerçek yolu, PATH'te bulunduğu adla (argv0; adına göre davranan başlatıcılar için)
+// çalıştırılır. Çözülemezse ya da sınavdan geçmezse her çağrı hata döndürür: kutunun yokluğu doğrulanmamış sayılır ve
+// hiçbir program çalıştırılmaz.
+// Ortam olduğu gibi geçer (çalıştırıcının kendi silme doğrulaması gibi: openshell.cjs nativeSpawn): CLI'ın hangi ağ
+// geçidine gittiğini seçen değişkenler ve yapılandırma dosyaları burada süzülmez ve sınanmaz. Süzmek daha tehlikelidir:
+// koşunun kullandığı ağ geçidini seçen bir değişken düşerse CLI varsayılan ağ geçidine sorar ve orada her kutu "yok" görünür.
+function gatewayCli(envPath = process.env.PATH, { trusted = trustedProgram, spawn = spawnSync } = {}) {
+  let exe = null, argv0 = null, failed = null;
   return args => {
     if (!exe && !failed) {
-      try { exe = trusted(require('./openshell.cjs').resolveOnPath('openshell', envPath)); } catch (e) { failed = e; }
+      try { argv0 = require('./openshell.cjs').resolveOnPath('openshell', envPath); exe = trusted(argv0); } catch (e) { failed = e; }
     }
     if (failed) return { error: failed, status: null, stdout: '', stderr: '' };
-    const r = spawnSync(exe, args, { encoding: 'utf8', timeout: GATEWAY_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, shell: false, windowsHide: true, env: cliEnv() });
+    const r = spawn(exe, args, { argv0, encoding: 'utf8', timeout: GATEWAY_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, shell: false, windowsHide: true });
     return { error: r.error || null, status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
   };
 }
@@ -313,4 +312,4 @@ if (require.main === module) {
   try { main(process.argv.slice(2)); } catch (e) { console.error(`record-attribution: ${e.message}`); process.exit(1); }
 }
 
-module.exports = { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, cliEnv, main };
+module.exports = { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, main };

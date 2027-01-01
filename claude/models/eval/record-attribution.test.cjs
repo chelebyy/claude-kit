@@ -7,7 +7,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, cliEnv, main } = require('./record-attribution.cjs');
+const { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, main } = require('./record-attribution.cjs');
 const { listRecords, locate } = require('./guard-attach.cjs');
 
 const dirs = [];
@@ -525,8 +525,27 @@ test('ağ geçidi komutu: başka bir hesabın değiştirebildiği program ya da 
   assert.throws(() => trustedProgram(path.join(open, 'openshell')), /can be changed by another account/);
 });
 
-test('ağ geçidi komutu: alt sürece yalnızca gereken ortam değişkenleri geçer', () => {
-  const env = { HOME: '/h', PATH: '/p', LANG: 'tr_TR.UTF-8', LC_ALL: 'C', XDG_CONFIG_HOME: '/c', XDG_RUNTIME_DIR: '/r', OPENSHELL_GATEWAY: 'g', TZ: 'UTC', USER: 'u', LOGNAME: 'u',
-    OPENAI_API_KEY: 'gizli', CODEX_ACCOUNT_ID: 'gizli', ANTHROPIC_API_KEY: 'gizli', GH_TOKEN: 'gizli', NODE_OPTIONS: '--require x', LD_PRELOAD: '/x.so', XDG_SESSION_ID: '3', DBUS_SESSION_BUS_ADDRESS: 'x' };
-  assert.deepStrictEqual(Object.keys(cliEnv(env)).sort(), ['HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'OPENSHELL_GATEWAY', 'PATH', 'TZ', 'USER', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR']);
+test('ağ geçidi komutu: gerçek yol PATH\'teki adıyla çalıştırılır; ortam süzülmez', { skip: process.platform === 'win32' && 'PATH ayrıştırması POSIX\'e özgü' }, () => {
+  const bin = tmp();
+  fs.writeFileSync(path.join(bin, 'openshell'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const calls = [];
+  const spawn = (exe, args, opts) => { calls.push({ exe, args, opts }); return { status: 0, stdout: '', stderr: '' }; };
+  // Bağlantı: PATH'teki ad bir başlatıcıya gider; çalıştırılan gerçek yoldur, argv0 PATH'teki addır.
+  const cli = gatewayCli(bin, { trusted: () => '/usr/bin/launcher', spawn });
+  cli(['sandbox', 'list', '--names']);
+  cli(['sandbox', 'get', 'x', '-o', 'json']);
+  assert.strictEqual(calls.length, 2);
+  for (const c of calls) {
+    assert.strictEqual(c.exe, '/usr/bin/launcher');
+    assert.strictEqual(c.opts.argv0, path.join(bin, 'openshell'));
+    assert.strictEqual(c.opts.shell, false);
+    // Ortam verilmez: alt süreç bu sürecin ortamını olduğu gibi alır (ağ geçidini seçen değişken sessizce düşmez).
+    assert.ok(!('env' in c.opts));
+  }
+  assert.deepStrictEqual(calls[0].args, ['sandbox', 'list', '--names']);
+  // Gerçek süreçle: ağ geçidini seçen bir değişken alt sürece ulaşır.
+  const real = tmp();
+  fs.writeFileSync(path.join(real, 'openshell'), '#!/bin/sh\nprintf "%s" "$OPENSHELL_TEST_GATEWAY_MARK"\n', { mode: 0o755 });
+  process.env.OPENSHELL_TEST_GATEWAY_MARK = 'ulasti';
+  try { assert.strictEqual(gatewayCli(real, { trusted: f => f })(['x']).stdout, 'ulasti'); } finally { delete process.env.OPENSHELL_TEST_GATEWAY_MARK; }
 });
