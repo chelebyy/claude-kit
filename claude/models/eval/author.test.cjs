@@ -664,17 +664,26 @@ test('ön kontrol yazma tanısı: ev sahibi tarafında doğrulanır; içeriden g
   A.testHooks.runnerTmp = runnerTmp;
   // Yavaş CI makinesinde ayrılmış alt sürecin başlayıp yazması için yeterli süre.
   A.testHooks.lateWaitMs = 3000;
-  const all = v => ({ outside: v, workspace: v, tmp: v });
+  const all = v => ({ outside: v, workspace: v, tmp: v, stage: v, home: v });
   const pf = probe => {
     const home = tmpHome();
     const f = fakeRun(home, { probe });
     const out = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
     assert.deepStrictEqual(fs.readdirSync(path.join(home, A.PRIVATE_DIR)).filter(n => /preflight/.test(n)), [], 'hedefler silinmeli');
     assert.deepStrictEqual(fs.readdirSync(runnerTmp), [], 'geçici klasördeki hedefler silinmeli');
+    // Kopya kökü ön kontrolde açılır (0700) ve zincirdeki hedefler silinir.
+    const stage = A.stageParentPath(home);
+    if (process.platform !== 'win32') assert.strictEqual(fs.statSync(stage).mode & 0o777, 0o700);
+    for (const d of [stage, home]) {
+      assert.deepStrictEqual(fs.readdirSync(d).filter(n => /agy-probe-/.test(n)), [], 'kopya kökü zincirindeki hedefler silinmeli: ' + d);
+    }
     return out;
   };
   // Sandbox yok: probe gerçekten çalışır; yazmalar ev sahibine ulaşır ve ayrılmış alt süreç agy'den sonra da yazar.
   const run = pf('run');
+  // Kopya kökü zincirine ev sahibinin gördüğü yazma kapalı başarısızlıktır; öteki hedefler yalnızca tanıdır.
+  assert.strictEqual(run.ok, false, JSON.stringify(run));
+  assert.match(run.preflight, /^sandbox kopya kökü zincirine yazabildi: stage, home$/);
   assert.strictEqual(run.writes.runnerTmp, true);
   assert.deepStrictEqual(run.writes.host, all(true), JSON.stringify(run.writes));
   assert.deepStrictEqual(run.writes.inside, all(true));

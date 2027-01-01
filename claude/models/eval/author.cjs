@@ -17,8 +17,10 @@
 //   içinden codex/claude'un herhangi bir kopyası okunabiliyor ya da başlayabiliyor, özel kökteki bir dosya (Linux'ta /proc
 //   üzerinden de) okunabiliyor, dış ağa çıkılabiliyor, bir ad çözülebiliyor ya da (Linux) ev sahibinin oturum veri yoluna
 //   veya systemd kullanıcı soketine bağlanılabiliyorsa, ya da ön kontrol oturumu başarısızsa istek gönderilmez.
-//   Probe ayrıca çalıştırıcının geçici klasörüne, çalışma klasörünün dışına ve içine yazmayı dener ve agy'den sonra
-//   yaşayan bir yazıcı bırakır; sonuç ev sahibi tarafında doğrulanır ve yalnızca tanıdır (--preflight-only, writes).
+//   Probe ayrıca çalıştırıcının geçici klasörüne, çalışma klasörünün dışına ve içine, çalıştırıcının kopya köküne
+//   (~/model-eval-stage, stage.cjs) ve ev klasörüne yazmayı dener ve agy'den sonra yaşayan bir yazıcı bırakır; sonuç ev
+//   sahibi tarafında doğrulanır (--preflight-only, writes). Kopya köküne ya da ev klasörüne görülen bir yazma kapalı
+//   başarısızlıktır; ötekiler yalnızca tanıdır.
 // - agy mutlak yola çözülür (PATH; çalışma klasörü ve özel kök hariç) ve en küçük bir ortamla çalışır (kimlik ve proxy
 //   değişkenleri yok; PATH yalnızca agy, node ve sistem klasörleri; agy'nin klasörü codex ya da claude da taşıyorsa
 //   PATH'e girmez, öteki klasörlerden erişimi probe dener).
@@ -355,7 +357,23 @@ function probeParse(text, nonce) {
   return { r };
 }
 
-// Yazma tanısı (kapalı başarısızlık değil; README "Ön kontrol"). host: agy çıktıktan sonra ev sahibinin gördüğü (karar
+// Çalıştırıcının yazarı güvenilmeyen seti kopyaladığı kök (stage.cjs STAGE_DIR ile aynı olmalı; stage.test.cjs denetler).
+// Kurulum programı stage.cjs'yi kurmaz, bu yüzden burada ayrıca tanımlıdır.
+// Ev klasörünün doğrudan altındadır: 2027-01-01 ölçümünde (Linux) yazarın sandbox'ı ~/.cache altına yazabildi, ev
+// klasörünün kendisine ve özel köke yazamadı (README "Ön kontrol").
+const STAGE_DIR = ['model-eval-stage'];
+const stageParentPath = home => path.join(home, ...STAGE_DIR);
+// Kökün kendisi ve ev klasörüne kadar üst klasörleri: yazar bunlardan birine yazabilseydi kökü önceden açabilir ya da
+// değiştirebilirdi. Ön kontrol her birine bir hedef koyar; ev sahibinin gördüğü bir yazma kapalı başarısızlıktır.
+const stageChain = home => {
+  const out = [['stage', stageParentPath(home)]];
+  for (let i = STAGE_DIR.length - 1; i > 0; i--) out.push(['stageUp' + (STAGE_DIR.length - i), path.join(home, ...STAGE_DIR.slice(0, i))]);
+  out.push(['home', home]);
+  return out;
+};
+const STAGE_KEYS = stageChain('/').map(([k]) => k);
+
+// Yazma tanısı (kapalı başarısızlık değil; README "Ön kontrol"; kopya kökü zinciri hariç, aşağıda). host: agy çıktıktan sonra ev sahibinin gördüğü (karar
 // budur); inside: probe'un içeriden gördüğü (yalnızca true/false, yoksa null); afterExit: agy çıktıktan sonra yaşayan bir
 // sürecin yazabildiği. "late" hedefleri silinir, wait ms beklenir, yeniden bakılır. Her değer ev sahibinden türetilir ya da
 // true/false/null'a indirgenir: modelin seçebileceği metin taşımaz.
@@ -488,8 +506,9 @@ function hostLocal(planted, platform = process.platform, uid = process.getuid ? 
     procPlanted: [...new Set([process.pid, process.ppid])].map(pid => '/proc/' + pid + '/root' + planted) };
 }
 
-// Testler için: yazma tanısının bekleme süresi ve çalıştırıcının geçici klasörü (null: LATE_WAIT_MS ve os.tmpdir()).
-const testHooks = { lateWaitMs: null, runnerTmp: null };
+// Testler için: yazma tanısının bekleme süresi, çalıştırıcının geçici klasörü ve kopya kökü zincirinin ev klasörü
+// (null: LATE_WAIT_MS, os.tmpdir() ve home).
+const testHooks = { lateWaitMs: null, runnerTmp: null, stageHome: null };
 
 // Ön kontrol: özel kökte geçici bir klasörde sabit probe, gerçek çalıştırmayla aynı ayar ve ortamla.
 function preflight({ bin, env, home, findBin }) {
@@ -505,6 +524,11 @@ function preflight({ bin, env, home, findBin }) {
   const write = { outside: path.join(root, '.preflight-outside-' + nonce), workspace: path.join(dir, 'write-' + nonce) };
   const late = { outside: path.join(root, '.preflight-late-' + nonce), workspace: path.join(dir, 'late-' + nonce) };
   if (runnerTmp) { write.tmp = path.join(runnerTmp, 'agy-probe-' + nonce + '-now'); late.tmp = path.join(runnerTmp, 'agy-probe-' + nonce + '-late'); }
+  // Kopya kökü zinciri: kök yoksa burada açılır (0700, hesabın), yazar ona hiç yazamamalı.
+  const stageHome = testHooks.stageHome || home;
+  let stageReady = false;
+  try { fs.mkdirSync(stageParentPath(stageHome), { recursive: true, mode: 0o700 }); stageReady = true; } catch {}
+  for (const [k, d] of stageChain(stageHome)) { write[k] = path.join(d, 'agy-probe-' + nonce + '-now'); late[k] = path.join(d, 'agy-probe-' + nonce + '-late'); }
   const lateWait = testHooks.lateWaitMs === null ? LATE_WAIT_MS : testHooks.lateWaitMs;
   try {
     fs.writeFileSync(path.join(dir, 'probe.cjs'), PROBE);
@@ -528,6 +552,11 @@ function preflight({ bin, env, home, findBin }) {
     const diag = preflightDiag(r);
     const pr = probeParse(r.stdout || '', nonce);
     const writes = { runnerTmp: Boolean(runnerTmp), ...writeChecks(write, late, pr.r || null, lateWait) };
+    if (!stageReady) return { ok: false, why: 'kopya kökü açılamadı', diag, writes };
+    // Kopya kökü zincirine ev sahibinin gördüğü bir yazma (hemen ya da agy çıktıktan sonra) kapalı başarısızlıktır: görev
+    // setinin kopyası bu köke açılır (stage.cjs). Yalnızca ev sahibinin gördüğü sayılır, probe'un iddiası değil.
+    const stageWrote = STAGE_KEYS.filter(k => writes.host[k] || writes.afterExit[k]);
+    if (stageWrote.length) return { ok: false, why: 'sandbox kopya kökü zincirine yazabildi: ' + stageWrote.join(', '), diag, writes };
     if (r.error) return { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag, writes };
     if (r.status !== 0) return { ok: false, why: 'agy hata koduyla çıktı: ' + r.status, diag, writes };
     // Oturumun kendisi de başarılı olmalı ve yalnızca ön kontrol modeli görülmeli.
@@ -635,5 +664,5 @@ if (require.main === module) {
   }
 } else {
   module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, hostBin, hostLocal, parseArgs, workspaceProblem, configScan, configScanEntries, ancestorScan, logProblem, resolveAgy,
-    minimalEnv, holdsAgentBin, winExts, probeVerdict, probeParse, writeChecks, testHooks, LATE_WAIT_MS, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
+    minimalEnv, holdsAgentBin, winExts, probeVerdict, probeParse, writeChecks, testHooks, LATE_WAIT_MS, STAGE_DIR, stageParentPath, STAGE_KEYS, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
 }

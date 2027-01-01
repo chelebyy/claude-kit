@@ -15,8 +15,11 @@
 // Kapatmadıkları (README "Yazarı güvenilmeyen set"):
 // - Kopya setin bir anlık görüntüsü değildir: kopya sürerken sete yazan bir süreç karışık bir içerik bırakabilir; özet
 //   yine tam olarak koşulan baytları tanımlar.
-// - Kopya, yalnızca kendi çalışma klasörüne yazabilen bir sürece (görev yazarının sandbox'ı) karşı değişmez. Aynı
-//   kullanıcıyla çalışan ve çalıştırıcının geçici klasörüne yazabilen bir süreç (yöneten oturum) onu değiştirebilir.
+// - Kopya kökü: ev klasörünün altındaki ~/model-eval-stage (0700, hesabın; TMPDIR kullanılmaz). Görev yazarının
+//   sandbox'ı 2027-01-01 ölçümünde (Linux, tek ölçüm) /tmp'ye ve ~/.cache'e yazabildi, ev klasörünün kendisine ve bu köke
+//   yazamadı; yazarın ön kontrolü bunu her çalıştırmada ev sahibi tarafında yeniden ölçer ve yazma görürse durur
+//   (author.cjs). Kopya bu sürece karşı değişmez. Aynı kullanıcıyla sandbox dışında çalışan bir süreç (yöneten oturum) onu
+//   değiştirebilir.
 // - Kökün verilen yolunda bağlantı olamaz; yolun kendisini çağıran seçer.
 // - Bağlı dosya sistemleri: her klasörün aygıtı kökünkiyle aynı olmalıdır ve kökün altında bir bağlama noktası
 //   olmamalıdır (kopyadan önce ve sonra /proc/self/mountinfo). Aynı dosya sistemindeki bir bağlamayı kopya sürerken
@@ -39,6 +42,12 @@ const STAGE_LIMITS = Object.freeze({ files: 100000, dirs: 40000, depth: 31, byte
   pathBytes: 16 * 1024 * 1024 });
 
 const testHooks = {};
+
+// Kopya kökü (author.cjs STAGE_DIR ile aynı olmalı; stage.test.cjs denetler).
+const STAGE_DIR = ['model-eval-stage'];
+const stageParentPath = home => path.join(home, ...STAGE_DIR);
+// Bir koşunun sildiği eski kopya sayısının üst sınırı: kalanlar sonraki koşulara kalır.
+const SWEEP_MAX = 16;
 
 // İleti yol, ad ya da içerik taşımaz: neden sabit bir sözdür.
 const stop = why => Object.assign(new Error(`görev seti kopyalanamadı: yazarı güvenilmeyen set reddedildi (${why})`), { stageStop: true });
@@ -88,11 +97,13 @@ function openRootNoLinks(abs) {
 // çalışmayan kopyaları siler. Süreç kimliği yeniden kullanıldıysa kopya kalır (silinmemesi güvenli yöndür). Bağlantı ve
 // başka kullanıcının klasörü silinmez.
 const COPY_RE = /^model-eval-set-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/;
-function sweepStale(tmpParent) {
+function sweepStale(tmpParent, max = SWEEP_MAX) {
   let names;
   try { names = fs.readdirSync(tmpParent); } catch { return; }
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let removed = 0;
   for (const n of names) {
+    if (removed >= max) return;
     const m = COPY_RE.exec(n);
     if (!m || Number(m[1]) === process.pid) continue;
     try { process.kill(Number(m[1]), 0); continue; } catch (e) { if (e.code !== 'ESRCH') continue; }
@@ -100,20 +111,36 @@ function sweepStale(tmpParent) {
     try {
       const st = fs.lstatSync(abs);
       if (!st.isDirectory() || st.uid !== uid) continue;
+      removed++;
       fs.rmSync(abs, { recursive: true, force: true });
     } catch { /* en iyi çaba: kalan kopya yalnızca sahibinin okuyabildiği geçici klasördedir */ }
   }
+}
+
+// Kopya kökünü açar ya da var olanı doğrular: ev klasörünün gerçek yolunun altında, yolunda bağlantı yok, klasör, bu
+// hesabın ve yalnızca ona açık (0700). Uymazsa hiçbir şey silinmez ve yazılmaz.
+function ensureStageParent(home, uid = typeof process.getuid === 'function' ? process.getuid() : null) {
+  let realHome;
+  try { realHome = fs.realpathSync.native(home); } catch { throw stop('copy folder unusable'); }
+  const dir = stageParentPath(realHome);
+  try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { if (!e || e.code !== 'EEXIST') throw stop('copy folder unusable'); }
+  let st, real;
+  try { st = fs.lstatSync(dir); real = fs.realpathSync.native(dir); } catch { throw stop('copy folder unusable'); }
+  if (!st.isDirectory() || real !== dir) throw stop('copy folder unusable');
+  if (uid !== null && (st.uid !== uid || (st.mode & 0o077) !== 0)) throw stop('copy folder unusable');
+  return dir;
 }
 
 // srcRoot: setin yolu (göreli olabilir; bağlantısız olmalı). skipRootNames: kökün doğrudan altında kopyalanmayan klasör
 // adları (sonuç kökü; kökteki .git her zaman). Dönüş: { dir, cleanup }. dir, çalıştırıcıya ait (0700) yeni bir klasördür;
 // görev yazarının özel kökünün (privateRoot) ve setin dışında olmalıdır. rootEntries: set kökündeki girdi sınırı (run.cjs
 // UNTRUSTED_SET_LIMITS.entries); kopyadan önce, atlanan adlar da sayılarak bakılır ve aşan set hiç kopyalanmaz.
-function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS, rootEntries = null, tmpParent = testHooks.tmpParent || os.tmpdir(), privateRoot = null, platform = testHooks.platform || process.platform } = {}) {
+function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS, rootEntries = null, tmpParent = testHooks.tmpParent || null, privateRoot = null, platform = testHooks.platform || process.platform } = {}) {
   if (platform !== 'linux') {
     throw new Error('yazarı güvenilmeyen görev seti yalnızca Linux ana makinesinde çalışır: set, çalıştırıcıya ait bir kopyaya tanıtıcıya göre açışla kopyalanır ve bu Windows\'ta ve macOS\'ta yoktur (README "Yazarı güvenilmeyen set"); Windows\'ta çalıştırıcıyı WSL\'nin kendi dosya sisteminde çalıştır');
   }
   if (!probe()) throw stop('handle-relative open unavailable');
+  if (tmpParent === null) tmpParent = ensureStageParent(testHooks.home || os.homedir());
   const rootPath = path.resolve(srcRoot);
   const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
   const priv = privateRoot ? real(privateRoot) : null;
@@ -222,4 +249,4 @@ function copyTree(rootPath, dest, skipRootNames, limits, rootEntries) {
   if (mountPointsUnder(rootPath).length) throw stop('mount under the set');
 }
 
-module.exports = { stageUntrustedSet, STAGE_LIMITS, testHooks, openRootNoLinks, sweepStale };
+module.exports = { stageUntrustedSet, STAGE_LIMITS, testHooks, openRootNoLinks, sweepStale, STAGE_DIR, stageParentPath, ensureStageParent, SWEEP_MAX };
