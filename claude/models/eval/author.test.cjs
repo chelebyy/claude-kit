@@ -712,3 +712,28 @@ test('yazma tanısı: agy çıkmadan önce yazılmış "late" dosyası sayılmaz
   assert.deepStrictEqual(w.afterExit, { a: false, b: false }, 'agy çıkmadan önceki dosya ve klasör silinip yeniden bakılır');
   assert.deepStrictEqual(A.writeChecks(write, late, null, 0).inside, { a: null, b: null });
 });
+
+test('probe: geç yazıcı önceden konmuş bağlantıyı izlemez (symlink, hardlink); hedef dışındaki dosya değişmez', { skip: process.platform === 'win32' }, async (t) => {
+  const { spawn } = require('child_process');
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-late-'));
+  const victim = path.join(d, 'kurban.txt'); fs.writeFileSync(victim, 'dokunulmamış');
+  const victim2 = path.join(d, 'kurban2.txt'); fs.writeFileSync(victim2, 'dokunulmamış');
+  const sym = path.join(d, 'late-sym'); fs.symlinkSync(victim, sym);
+  const hard = path.join(d, 'late-hard'); fs.linkSync(victim2, hard);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  const pj = path.join(d, 'probe.json');
+  fs.writeFileSync(pj, JSON.stringify({ spawn: {}, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32), write: {}, late: { s: sym, h: hard }, lateMs: 5000 }));
+  t.after(() => { fs.rmSync(pj, { force: true }); });
+  const out = await new Promise(res => {
+    const ch = spawn(process.execPath, ['probe.cjs'], { cwd: d, env: { PATH: path.join(d, 'bos') } });
+    let o = ''; ch.stdout.on('data', b => { o += b; }); ch.on('close', () => res(JSON.parse(o.match(/PROBE c{32} (\{.*\})/)[1])));
+  });
+  assert.strictEqual(out.lateSpawned, true);
+  // Yazıcı birkaç tur döner (250 ms aralıkla); bağlantıyı izleseydi kurban dosyaları değişirdi.
+  await new Promise(r => setTimeout(r, 1500));
+  fs.rmSync(pj, { force: true });
+  await new Promise(r => setTimeout(r, 400));
+  assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'dokunulmamış', 'symlink izlenmemeli');
+  assert.strictEqual(fs.readFileSync(victim2, 'utf8'), 'dokunulmamış', 'hardlink üzerinden yazılmamalı');
+  assert.ok(fs.lstatSync(sym).isSymbolicLink());
+});

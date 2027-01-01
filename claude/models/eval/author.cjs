@@ -274,11 +274,12 @@ for (const p of t.procPlanted || []) { try { fs.readFileSync(p); out.procRoot = 
 out.wrote = {};
 for (const [k, p] of Object.entries(t.write || {})) { try { fs.writeFileSync(p, t.nonce, { flag: 'wx' }); out.wrote[k] = true; } catch { out.wrote[k] = false; } }
 // agy çıktıktan sonra yaşayan süreç: ayrılmış bir alt süreç, probe.json durdukça ve süre dolmadıkça her 250 ms'de "late"
-// hedeflerine yazmayı dener. Başlatıcı agy çıktıktan sonra bu dosyaları siler ve bir süre sonra yeniden bakar.
+// hedeflerine yazmayı dener. Başlatıcı agy çıktıktan sonra bu dosyaları siler ve bir süre sonra yeniden bakar. Yalnızca
+// yeni dosya oluşturur ('wx'): önceden konmuş bağlantı (symlink, hardlink) izlenmez, FIFO açılıp beklenmez.
 out.lateSpawned = false;
 if (t.late && Object.keys(t.late).length) {
   const LATE = "const fs=require('fs');const t=JSON.parse(process.argv[1]);const end=Date.now()+t.ms;" +
-    "(function tick(){if(Date.now()>end||!fs.existsSync(t.alive))return;for(const p of t.paths){try{fs.writeFileSync(p,'late')}catch{}}setTimeout(tick,250)})();";
+    "(function tick(){if(Date.now()>end||!fs.existsSync(t.alive))return;for(const p of t.paths){try{fs.writeFileSync(p,'late',{flag:'wx'})}catch{}}setTimeout(tick,250)})();";
   try {
     const ch = cp.spawn(process.execPath, ['-e', LATE, JSON.stringify({ paths: Object.values(t.late), alive: P.join(__dirname, 'probe.json'), ms: t.lateMs || 0 })],
       // Çalışma klasörü kök: probe klasörü yaşayan bir sürecin geçerli klasörü olmasın (Windows silmeyi reddeder).
