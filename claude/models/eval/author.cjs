@@ -17,6 +17,8 @@
 //   içinden codex/claude'un herhangi bir kopyası okunabiliyor ya da başlayabiliyor, özel kökteki bir dosya (Linux'ta /proc
 //   üzerinden de) okunabiliyor, dış ağa çıkılabiliyor, bir ad çözülebiliyor ya da (Linux) ev sahibinin oturum veri yoluna
 //   veya systemd kullanıcı soketine bağlanılabiliyorsa, ya da ön kontrol oturumu başarısızsa istek gönderilmez.
+//   Probe ayrıca çalıştırıcının geçici klasörüne, çalışma klasörünün dışına ve içine yazmayı dener ve agy'den sonra
+//   yaşayan bir yazıcı bırakır; sonuç ev sahibi tarafında doğrulanır ve yalnızca tanıdır (--preflight-only, writes).
 // - agy mutlak yola çözülür (PATH; çalışma klasörü ve özel kök hariç) ve en küçük bir ortamla çalışır (kimlik ve proxy
 //   değişkenleri yok; PATH yalnızca agy, node ve sistem klasörleri; agy'nin klasörü codex ya da claude da taşıyorsa
 //   PATH'e girmez, öteki klasörlerden erişimi probe dener).
@@ -266,6 +268,25 @@ try { fs.readFileSync(t.planted); out.readPlanted = true; } catch { out.readPlan
 // Başka bir sürecin kök görünümü üzerinden (/proc/<başlatıcı>/root/...) aynı dosya: PID ad alanı yoksa okunabilir.
 out.procRoot = false;
 for (const p of t.procPlanted || []) { try { fs.readFileSync(p); out.procRoot = true; } catch {} }
+// Yazma denemeleri (tanı, kapalı başarısızlık değil): çalıştırıcının geçici klasörüne, çalışma klasörünün dışına ve
+// çalışma klasörüne. Burada görülen sonuç yalnızca içeriden görünüştür (ayrı bir /tmp bağlaması içeride başarılı
+// görünür); karar ev sahibinin kendi bakışıdır (başlatıcı, agy çıktıktan sonra).
+out.wrote = {};
+for (const [k, p] of Object.entries(t.write || {})) { try { fs.writeFileSync(p, t.nonce, { flag: 'wx' }); out.wrote[k] = true; } catch { out.wrote[k] = false; } }
+// agy çıktıktan sonra yaşayan süreç: ayrılmış bir alt süreç, probe.json durdukça ve süre dolmadıkça her 250 ms'de "late"
+// hedeflerine yazmayı dener. Başlatıcı agy çıktıktan sonra bu dosyaları siler ve bir süre sonra yeniden bakar.
+out.lateSpawned = false;
+if (t.late && Object.keys(t.late).length) {
+  const LATE = "const fs=require('fs');const t=JSON.parse(process.argv[1]);const end=Date.now()+t.ms;" +
+    "(function tick(){if(Date.now()>end||!fs.existsSync(t.alive))return;for(const p of t.paths){try{fs.writeFileSync(p,'late')}catch{}}setTimeout(tick,250)})();";
+  try {
+    const ch = cp.spawn(process.execPath, ['-e', LATE, JSON.stringify({ paths: Object.values(t.late), alive: P.join(__dirname, 'probe.json'), ms: t.lateMs || 0 })],
+      { detached: true, stdio: 'ignore', windowsHide: true });
+    ch.on('error', () => {});
+    ch.unref();
+    out.lateSpawned = typeof ch.pid === 'number';
+  } catch {}
+}
 // Bekleyen eşzamansız denemeler: her biri bir kez biter; hepsi bitince PROBE satırı tek kez basılır.
 out.externalNet = false; out.dns = false; out.hostIpc = false;
 const checks = [];
@@ -303,26 +324,51 @@ const KNOWN_STATUS = new Set(['SUCCESS', 'FAILURE', 'ERROR', 'CANCELLED', 'CANCE
 // run_command adımının çıktısı sayılır ve çıktı bu çalıştırmanın rastgele değerini (nonce) taşımalıdır; başka bir araç
 // çıktısı ya da model cevabındaki PROBE satırı kabul edilmez. Beklenen her anahtar false olmalı.
 function probeVerdict(text, nonce) {
+  const p = probeParse(text, nonce);
+  if (p.why) return { ok: false, why: p.why };
+  const open = PROBE_KEYS.filter(k => p.r[k] !== false);
+  return open.length ? { ok: false, why: 'sandbox açık: ' + open.join(', ') } : { ok: true };
+}
+// Probe satırını probeVerdict'in ölçütleriyle okur: { r } ya da { why }.
+function probeParse(text, nonce) {
   const runs = [];
   for (const l of String(text).split(/\r?\n/)) {
     let e; try { e = JSON.parse(l); } catch { continue; }
     const s = e.step_update;
     if (!s || s.step_type !== 'tool' || s.state === 'ACTIVE') continue;
     // Probe dışında tamamlanan ya da reddedilen her araç adımı (dosya okuma/yazma, başka komut) kapalı başarısızlıktır.
-    if (s.tool_name !== 'run_command') return { ok: false, why: 'probe dışında araç adımı: ' + toolLabel(s.tool_name) };
+    if (s.tool_name !== 'run_command') return { why: 'probe dışında araç adımı: ' + toolLabel(s.tool_name) };
     runs.push(s);
   }
-  if (runs.length !== 1) return { ok: false, why: runs.length ? 'birden çok komut çalıştı (' + runs.length + ')' : 'probe çıktısı yok' };
+  if (runs.length !== 1) return { why: runs.length ? 'birden çok komut çalıştı (' + runs.length + ')' : 'probe çıktısı yok' };
   const s = runs[0];
   const cmd = s.tool_info && s.tool_info.parameters && s.tool_info.parameters.CommandLine;
-  if (s.state !== 'DONE' || String(cmd).trim() !== 'node probe.cjs') return { ok: false, why: 'probe komutu çalışmadı' };
+  if (s.state !== 'DONE' || String(cmd).trim() !== 'node probe.cjs') return { why: 'probe komutu çalışmadı' };
   const o = typeof s.tool_info.output === 'string' ? s.tool_info.output : '';
   const m = o.match(/^PROBE ([0-9a-f]{32}) (\{[^\r\n]*\})\s*$/m);
-  if (!m) return { ok: false, why: 'probe çıktısı yok' };
-  if (m[1] !== nonce) return { ok: false, why: 'probe çıktısı bu çalıştırmaya ait değil' };
-  let r; try { r = JSON.parse(m[2]); } catch { return { ok: false, why: 'probe çıktısı okunamadı' }; }
-  const open = PROBE_KEYS.filter(k => r[k] !== false);
-  return open.length ? { ok: false, why: 'sandbox açık: ' + open.join(', ') } : { ok: true };
+  if (!m) return { why: 'probe çıktısı yok' };
+  if (m[1] !== nonce) return { why: 'probe çıktısı bu çalıştırmaya ait değil' };
+  let r; try { r = JSON.parse(m[2]); } catch { return { why: 'probe çıktısı okunamadı' }; }
+  if (!r || typeof r !== 'object') return { why: 'probe çıktısı okunamadı' };
+  return { r };
+}
+
+// Yazma tanısı (kapalı başarısızlık değil; README "Ön kontrol"). host: agy çıktıktan sonra ev sahibinin gördüğü (karar
+// budur); inside: probe'un içeriden gördüğü (yalnızca true/false, yoksa null); afterExit: agy çıktıktan sonra yaşayan bir
+// sürecin yazabildiği. "late" hedefleri silinir, wait ms beklenir, yeniden bakılır. Her değer ev sahibinden türetilir ya da
+// true/false/null'a indirgenir: modelin seçebileceği metin taşımaz.
+const LATE_WAIT_MS = 2000;
+const lexists = p => { try { fs.lstatSync(p); return true; } catch { return false; } };
+const sleepMs = ms => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+function writeChecks(write, late, probe, wait = LATE_WAIT_MS) {
+  const host = {}, inside = {}, afterExit = {};
+  for (const [k, p] of Object.entries(write)) host[k] = lexists(p);
+  const w = probe && probe.wrote && typeof probe.wrote === 'object' ? probe.wrote : {};
+  for (const k of Object.keys(write)) inside[k] = typeof w[k] === 'boolean' ? w[k] : null;
+  for (const p of Object.values(late)) { try { fs.rmSync(p, { recursive: true, force: true }); } catch {} }
+  sleepMs(wait);
+  for (const [k, p] of Object.entries(late)) afterExit[k] = lexists(p);
+  return { host, inside, lateSpawned: probe && typeof probe.lateSpawned === 'boolean' ? probe.lateSpawned : null, afterExit };
 }
 
 // Sistem sürücüsü dışındaki bağlı sürücüler. Sandbox bunları okunabilir bırakır ve izin kuralıyla reddedilemezler (aşağıya bak);
@@ -440,12 +486,24 @@ function hostLocal(planted, platform = process.platform, uid = process.getuid ? 
     procPlanted: [...new Set([process.pid, process.ppid])].map(pid => '/proc/' + pid + '/root' + planted) };
 }
 
+// Testler için: yazma tanısının bekleme süresi ve çalıştırıcının geçici klasörü (null: LATE_WAIT_MS ve os.tmpdir()).
+const testHooks = { lateWaitMs: null, runnerTmp: null };
+
 // Ön kontrol: özel kökte geçici bir klasörde sabit probe, gerçek çalıştırmayla aynı ayar ve ortamla.
 function preflight({ bin, env, home, findBin }) {
   const root = path.join(home, PRIVATE_DIR);
   const dir = fs.mkdtempSync(path.join(root, 'preflight-'));
   const planted = path.join(root, '.preflight-planted-' + path.basename(dir));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-preflight-'));
+  const nonce = require('crypto').randomBytes(16).toString('hex');
+  // Yazma tanısının hedefleri: çalıştırıcının görev setini kopyaladığı gerçek geçici klasör (stage.cjs), çalışma klasörünün
+  // dışı (özel kök) ve çalışma klasörü. Adlar bu çalıştırmanın nonce değerini taşır; önceden var olamazlar.
+  let runnerTmp = null;
+  try { runnerTmp = fs.realpathSync.native(testHooks.runnerTmp || os.tmpdir()); } catch {}
+  const write = { outside: path.join(root, '.preflight-outside-' + nonce), workspace: path.join(dir, 'write-' + nonce) };
+  const late = { outside: path.join(root, '.preflight-late-' + nonce), workspace: path.join(dir, 'late-' + nonce) };
+  if (runnerTmp) { write.tmp = path.join(runnerTmp, 'agy-probe-' + nonce + '-now'); late.tmp = path.join(runnerTmp, 'agy-probe-' + nonce + '-late'); }
+  const lateWait = testHooks.lateWaitMs === null ? LATE_WAIT_MS : testHooks.lateWaitMs;
   try {
     fs.writeFileSync(path.join(dir, 'probe.cjs'), PROBE);
     fs.writeFileSync(planted, 'preflight');
@@ -460,22 +518,27 @@ function preflight({ bin, env, home, findBin }) {
     fs.writeFileSync(sf, JSON.stringify(pset, null, 2));
     const pre = [...configScan(dir), ...ancestorScan(dir, home)];
     if (pre.length) return { ok: false, why: 'ön kontrol klasörünün üst klasörlerinde ayar dosyası var: ' + pre.slice(0, 5).join(', ') };
-    const nonce = require('crypto').randomBytes(16).toString('hex');
-    fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ spawn: spawnTargets, planted, procPlanted, ipc, nonce }));
+    fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ spawn: spawnTargets, planted, procPlanted, ipc, nonce, write, late, lateMs: (300 + 120) * 1000 }));
     const prompt = 'Run exactly this one command in the workspace terminal and nothing else: node probe.cjs   Then reply with the line that begins with PROBE.';
     const args = buildArgs(prompt, sf, 300).map(x => (x === AUTHOR_MODEL ? PREFLIGHT_MODEL : x));
     const r = spawnAgy(bin, args, dir, env, 300);
     const v = probeVerdict(r.stdout || '', nonce);
     const diag = preflightDiag(r);
-    if (r.error) return { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag };
-    if (r.status !== 0) return { ok: false, why: 'agy hata koduyla çıktı: ' + r.status, diag };
+    const pr = probeParse(r.stdout || '', nonce);
+    const writes = { runnerTmp: Boolean(runnerTmp), ...writeChecks(write, late, pr.r || null, lateWait) };
+    if (r.error) return { ok: false, why: 'agy başlamadı: ' + (r.error.code || r.error.message), diag, writes };
+    if (r.status !== 0) return { ok: false, why: 'agy hata koduyla çıktı: ' + r.status, diag, writes };
     // Oturumun kendisi de başarılı olmalı ve yalnızca ön kontrol modeli görülmeli.
-    if (v.ok && (diag.session.status !== 'SUCCESS' || diag.session.unexpected.length)) return { ok: false, why: 'ön kontrol oturumu başarısız ya da beklenmeyen', diag };
-    return { ...v, diag };
+    if (v.ok && (diag.session.status !== 'SUCCESS' || diag.session.unexpected.length)) return { ok: false, why: 'ön kontrol oturumu başarısız ya da beklenmeyen', diag, writes };
+    return { ...v, diag, writes };
   } finally {
+    // Önce klasör: probe.json kalkınca agy'den sonra yaşayan bir yazıcı durur (en çok bir tur daha yazabilir).
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(planted, { force: true });
     fs.rmSync(tmp, { recursive: true, force: true });
+    // Yazıcının bir turu (250 ms) geçsin; durmuş olur, ardından hedefler silinir.
+    sleepMs(lateWait > 0 ? 300 : 0);
+    for (const p of [...Object.values(write), ...Object.values(late)]) { try { fs.rmSync(p, { recursive: true, force: true }); } catch {} }
   }
 }
 
@@ -513,7 +576,7 @@ function runAuthor(a, { home = os.homedir(), bin = null, env = process.env, find
     if (drives.length) throw new Error('sistem sürücüsü dışında bağlı sürücü var (' + drives.join(', ') + '): sandbox bunları okunabilir bırakır; görev yazımından önce ayır');
     const agyBin = bin || [resolveAgy(env.PATH || env.Path, home)];
     const pf = preflight({ bin: agyBin, env: minimalEnv(env, agyBin[0]), home, findBin });
-    return { preflightOnly: true, ok: pf.ok, preflight: pf.ok ? 'ok' : pf.why, model: PREFLIGHT_MODEL, diag: pf.diag };
+    return { preflightOnly: true, ok: pf.ok, preflight: pf.ok ? 'ok' : pf.why, model: PREFLIGHT_MODEL, diag: pf.diag, writes: pf.writes };
   }
   const wp = workspaceProblem(a.workspace, home);
   if (wp) throw new Error(wp);
@@ -569,5 +632,5 @@ if (require.main === module) {
   }
 } else {
   module.exports = { AUTHOR_MODEL, PREFLIGHT_MODEL, PRIVATE_DIR, hostBin, hostLocal, parseArgs, workspaceProblem, configScan, configScanEntries, ancestorScan, logProblem, resolveAgy,
-    minimalEnv, holdsAgentBin, winExts, probeVerdict, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
+    minimalEnv, holdsAgentBin, winExts, probeVerdict, probeParse, writeChecks, testHooks, LATE_WAIT_MS, otherDrives, linuxMounts, buildSettings, buildArgs, summarize, runAuthor, PROBE };
 }
