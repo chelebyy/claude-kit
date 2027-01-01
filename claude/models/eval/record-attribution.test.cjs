@@ -7,7 +7,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, main } = require('./record-attribution.cjs');
+const { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, main } = require('./record-attribution.cjs');
 const { listRecords, locate } = require('./guard-attach.cjs');
 
 const dirs = [];
@@ -355,6 +355,7 @@ test('kutunun yokluğu: yalnızca ağ geçidinin "sandbox not found" hatası ve 
   assert.strictEqual(gatewayBoxGone(name, fakeCli({ error: null, status: null, stdout: '', stderr: NOT_FOUND.stderr }, names())), false);
   assert.strictEqual(gatewayBoxGone(name, fakeCli({ error: null, status: 0, stdout: '', stderr: NOT_FOUND.stderr }, names())), false);
   assert.strictEqual(gatewayBoxGone(name, fakeCli(undefined, names())), false);
+  assert.strictEqual(gatewayBoxGone(name), false);
   // Çalıştırıcının kutu adı biçiminde olmayan ad için CLI hiç çağrılmaz.
   for (const bad of ['--all', 'mev-xyz-1', `${name}; rm -rf /`, '', null, 7]) {
     const c = [];
@@ -444,4 +445,31 @@ test('komut satırı: --confirm-boxes ağ geçidine sorar ve sonucu yazar; veril
   const none = [];
   const no = run1({ argv: [out, '--guard-record-dir', r.dir], more: { run: fakeCli(NOT_FOUND, names(), none), settle } });
   assert.deepStrictEqual([no.confirmBoxes, no.interrupted[0].final, 'boxGone' in no.interrupted[0], none.length], [false, false, false, 0]);
+});
+
+test('ağ geçidi komutu: openshell yalnızca PATH\'in mutlak girdilerinden çözülür; çözülemezse kutunun yokluğu doğrulanmaz', { skip: process.platform === 'win32' && 'çalıştırılabilir betik POSIX\'e özgü' }, () => {
+  const bin = tmp(), cwdBin = tmp();
+  const script = (dir, text) => { fs.writeFileSync(path.join(dir, 'openshell'), `#!/bin/sh\n${text}\n`, { mode: 0o755 }); };
+  // Gerçek yanıtları veren sahte CLI (mutlak bir PATH girdisinde).
+  script(bin, 'if [ "$2" = get ]; then echo \'Error:   × code: x, message: "sandbox not found"\' >&2; exit 1; fi; exit 0');
+  const name = `mev-${RUN_A}-4`;
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(bin)), true);
+  // O anki klasördeki (göreli ya da boş PATH girdisi) aynı adlı program çalıştırılmaz.
+  script(cwdBin, 'touch calisti; if [ "$2" = get ]; then echo \'message: "sandbox not found"\' >&2; exit 1; fi; exit 0');
+  const saved = process.cwd();
+  process.chdir(cwdBin);
+  try {
+    for (const p of ['', '.', ':.', '::']) {
+      const cli = gatewayCli(p);
+      const r = cli(['sandbox', 'list', '--names']);
+      assert.ok(r.error && r.status === null, JSON.stringify(p));
+      assert.strictEqual(gatewayBoxGone(name, cli), false, JSON.stringify(p));
+    }
+  } finally { process.chdir(saved); }
+  assert.ok(!fs.existsSync(path.join(cwdBin, 'calisti')));
+  // Çalıştırılabilir olmayan dosya ve klasör atlanır; sonraki mutlak girdi kullanılır.
+  const notExec = tmp();
+  fs.writeFileSync(path.join(notExec, 'openshell'), 'x', { mode: 0o644 });
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(notExec)), false);
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(`${notExec}:${bin}`)), true);
 });

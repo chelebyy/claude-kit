@@ -95,10 +95,20 @@ function attemptsOf(summary) {
 const SETTLE_READS = 10, SETTLE_WAIT_MS = 500;
 const GATEWAY_TIMEOUT_MS = 60000;
 
-// OpenShell CLI'ı kabuksuz çağırır (argümanlar dizi olarak geçer; kutu adı çağrılmadan önce BOX_NAME_RE'den geçmiştir).
-function openshellCli(args) {
-  const r = spawnSync('openshell', args, { encoding: 'utf8', timeout: GATEWAY_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, shell: false, windowsHide: true });
-  return { error: r.error || null, status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
+// OpenShell CLI'ı kabuksuz çağıran işlevi verir (argümanlar dizi olarak geçer; kutu adı çağrılmadan önce BOX_NAME_RE'den
+// geçmiştir). Program, çalıştırıcıdaki kuralla bir kez mutlak yola çözülür (openshell.cjs resolveOnPath: yalnızca PATH'in
+// mutlak girdileri; göreli ya da boş girdi, yani o anki klasör, atlanır; bulunan yol çalıştırılabilir normal bir dosya
+// olmalıdır). Çözülemezse her çağrı hata döndürür: kutunun yokluğu doğrulanmamış sayılır.
+function gatewayCli(envPath = process.env.PATH) {
+  let exe = null, failed = null;
+  return args => {
+    if (!exe && !failed) {
+      try { exe = require('./openshell.cjs').resolveOnPath('openshell', envPath); } catch (e) { failed = e; }
+    }
+    if (failed) return { error: failed, status: null, stdout: '', stderr: '' };
+    const r = spawnSync(exe, args, { encoding: 'utf8', timeout: GATEWAY_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, shell: false, windowsHide: true });
+    return { error: r.error || null, status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
+  };
 }
 
 // Kutunun artık olmadığı ağ geçidinden doğrulandı mı. Çalıştırıcının silme doğrulamasıyla aynı iki şart (openshell.cjs
@@ -107,7 +117,8 @@ function openshellCli(args) {
 // olması) doğrulanmamıştır. Yalnızca sorar: hiçbir kutuyu silmez.
 // Sınır: yanıt, CLI'ın o anda ulaştığı ağ geçidinindir; kutuyu açan ağ geçidi olduğu buradan doğrulanamaz (başka bir ağ
 // geçidine bakan bir ortamda her kutu "yok" görünür).
-function gatewayBoxGone(name, run = openshellCli) {
+function gatewayBoxGone(name, run) {
+  if (typeof run !== 'function') return false;
   if (typeof name !== 'string' || !BOX_NAME_RE.test(name)) return false;
   const g = run(['sandbox', 'get', name, '-o', 'json']);
   if (!g || g.error || g.status === 0 || !Number.isInteger(g.status)) return false;
@@ -245,7 +256,7 @@ function attribute(summary, recordDir, { modelRoutes = [], dirState, boxGone, se
 }
 
 // run, settle: testler için (varsayılan: gerçek OpenShell CLI ve SETTLE_* değerleri).
-function main(argv, { run = openshellCli, settle } = {}) {
+function main(argv, { run, settle } = {}) {
   const usage = 'kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>] [--confirm-boxes]';
   let dir, recordDir, rulesFile, confirm = false;
   for (let i = 0; i < argv.length; i++) {
@@ -263,7 +274,7 @@ function main(argv, { run = openshellCli, settle } = {}) {
   try { summary = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8')); } catch (e) { throw new Error('summary.json okunamadı (' + (e.code || 'JSON') + ')'); }
   if (!isObj(summary)) throw new Error('summary.json bir nesne değil');
   const modelRoutes = rulesFile === undefined ? [] : guardAttach.loadRules(rulesFile, { model: summary.model, effort: summary.effort }).modelRoutes;
-  const out = attribute(summary, state.path, { modelRoutes, dirState: state, ...(confirm ? { boxGone: name => gatewayBoxGone(name, run), settle } : {}) });
+  const out = attribute(summary, state.path, { modelRoutes, dirState: state, ...(confirm ? { boxGone: (cli => name => gatewayBoxGone(name, cli))(run || gatewayCli()), settle } : {}) });
   console.log(JSON.stringify({ model: summary.model, effort: summary.effort, rules: rulesFile !== undefined, confirmBoxes: confirm, ...out }, null, 2));
 }
 
@@ -271,4 +282,4 @@ if (require.main === module) {
   try { main(process.argv.slice(2)); } catch (e) { console.error(`record-attribution: ${e.message}`); process.exit(1); }
 }
 
-module.exports = { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, main };
+module.exports = { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, main };
