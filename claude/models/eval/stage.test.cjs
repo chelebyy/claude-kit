@@ -108,8 +108,59 @@ test('kopya: sınırı aşan set reddedilir, sınırın tam değeri geçer; sın
     }
     assert.deepStrictEqual(fs.readdirSync(parent), []);
     // Başta bakılan boyut sınırın içindeyken okunurken büyüyen dosya da durur (sınır okunan baytlardadır).
-    testHooks.afterOpen = r => { if (r === 'gizli-gorev/sir.txt') fs.appendFileSync(path.join(root, 'gizli-gorev', 'sir.txt'), Buffer.alloc(L.fileBytes)); };
-    try { rejects(parent, () => stageUntrustedSet(root, { limits: L, tmpParent: parent }), 'file too large'); } finally { delete testHooks.afterOpen; }
+    // Büyüme boyut denetiminden ve yeniden açıştan sonra, okumadan hemen önce olur.
+    let grew = false;
+    testHooks.beforeRead = r => { if (r === 'gizli-gorev/sir.txt') { grew = true; fs.appendFileSync(path.join(root, 'gizli-gorev', 'sir.txt'), Buffer.alloc(L.fileBytes)); } };
+    try { rejects(parent, () => stageUntrustedSet(root, { limits: L, tmpParent: parent }), 'file too large'); } finally { delete testHooks.beforeRead; }
+    assert.ok(grew);
+    // Toplam sınır da okunan baytlara uygulanır.
+    fs.writeFileSync(path.join(root, 'gizli-gorev', 'sir.txt'), 'abc');
+    testHooks.beforeRead = r => { if (r === 'gizli-gorev/sir.txt') fs.appendFileSync(path.join(root, 'gizli-gorev', 'sir.txt'), Buffer.alloc(L.fileBytes - 3)); };
+    try { rejects(parent, () => stageUntrustedSet(root, { limits: { ...L, bytes: 400 }, tmpParent: parent }), 'set too large'); } finally { delete testHooks.beforeRead; }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('kopya: set kökündeki girdi sınırı kopyadan önce uygulanır; atlanan adlar da sayılır', { skip: onlyLinux }, () => {
+  const { tmp, parent } = place();
+  try {
+    const root = set(tmp);
+    fs.mkdirSync(path.join(root, 'results'));
+    // Kökte t1, gizli-gorev ve results: 3 girdi.
+    stageUntrustedSet(root, { skipRootNames: ['results'], rootEntries: 3, limits: L, tmpParent: parent }).cleanup();
+    let opened = 0;
+    testHooks.afterOpen = () => { opened++; };
+    try { rejects(parent, () => stageUntrustedSet(root, { skipRootNames: ['results'], rootEntries: 2, limits: L, tmpParent: parent }), 'too many entries in the set root'); } finally { delete testHooks.afterOpen; }
+    assert.strictEqual(opened, 0, 'hiçbir girdi kopyalanmak için açılmadı');
+    assert.strictEqual(runModule.UNTRUSTED_SET_LIMITS.entries, 1000);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+// Sinyalle öldürülen koşunun kopyası (finally çalışmaz) sonraki kopyada silinir: süreci çalışmayan, aynı kullanıcının
+// klasörüyse. Çalışan sürecin kopyası, bağlantı ve kalıba uymayan ad kalır.
+test('kopya: süreci çalışmayan eski kopyalar silinir; çalışan sürecinki, bağlantı ve başka adlar kalır', { skip: onlyLinux }, () => {
+  const { tmp, parent } = place();
+  try {
+    const root = set(tmp);
+    const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
+    const deadPid = Number(dead.stdout);
+    assert.ok(deadPid > 0);
+    const mk = name => { fs.mkdirSync(path.join(parent, name)); fs.writeFileSync(path.join(parent, name, 'gizli.txt'), 'x'); };
+    mk(`model-eval-set-${deadPid}-abc123`);
+    mk(`model-eval-set-${process.ppid}-def456`);
+    mk(`model-eval-set-${deadPid}-kisa`);
+    mk('baska-klasor');
+    const target = path.join(tmp, 'hedef');
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, 'kalmali.txt'), 'y');
+    fs.symlinkSync(target, path.join(parent, `model-eval-set-${deadPid}-lnk999`));
+    const s = stageUntrustedSet(root, { limits: L, tmpParent: parent });
+    try {
+      const left = fs.readdirSync(parent).sort();
+      assert.ok(!left.includes(`model-eval-set-${deadPid}-abc123`), 'süreci çalışmayan kopya silindi');
+      for (const n of [`model-eval-set-${process.ppid}-def456`, `model-eval-set-${deadPid}-kisa`, 'baska-klasor', `model-eval-set-${deadPid}-lnk999`, path.basename(s.dir)]) assert.ok(left.includes(n), n);
+      assert.match(path.basename(s.dir), new RegExp(`^model-eval-set-${process.pid}-[A-Za-z0-9]{6}$`));
+      assert.strictEqual(fs.readFileSync(path.join(target, 'kalmali.txt'), 'utf8'), 'y', 'bağlantının hedefi silinmedi');
+    } finally { s.cleanup(); }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 

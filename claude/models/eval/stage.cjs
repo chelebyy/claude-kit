@@ -83,23 +83,47 @@ function openRootNoLinks(abs) {
   } catch (e) { fs.closeSync(fd); throw e; }
 }
 
+// Kopya klasörünün adı onu açan sürecin kimliğini taşır: model-eval-set-<pid>-<rastgele>. Sinyalle ya da SIGKILL ile
+// öldürülen bir koşu kendi kopyasını silemez (finally çalışmaz); sonraki kopya, aynı kullanıcıya ait olup süreci artık
+// çalışmayan kopyaları siler. Süreç kimliği yeniden kullanıldıysa kopya kalır (silinmemesi güvenli yöndür). Bağlantı ve
+// başka kullanıcının klasörü silinmez.
+const COPY_RE = /^model-eval-set-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/;
+function sweepStale(tmpParent) {
+  let names;
+  try { names = fs.readdirSync(tmpParent); } catch { return; }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  for (const n of names) {
+    const m = COPY_RE.exec(n);
+    if (!m || Number(m[1]) === process.pid) continue;
+    try { process.kill(Number(m[1]), 0); continue; } catch (e) { if (e.code !== 'ESRCH') continue; }
+    const abs = path.join(tmpParent, n);
+    try {
+      const st = fs.lstatSync(abs);
+      if (!st.isDirectory() || st.uid !== uid) continue;
+      fs.rmSync(abs, { recursive: true, force: true });
+    } catch { /* en iyi çaba: kalan kopya yalnızca sahibinin okuyabildiği geçici klasördedir */ }
+  }
+}
+
 // srcRoot: setin yolu (göreli olabilir; bağlantısız olmalı). skipRootNames: kökün doğrudan altında kopyalanmayan klasör
 // adları (sonuç kökü; kökteki .git her zaman). Dönüş: { dir, cleanup }. dir, çalıştırıcıya ait (0700) yeni bir klasördür;
-// görev yazarının özel kökünün (privateRoot) ve setin dışında olmalıdır.
-function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS, tmpParent = testHooks.tmpParent || os.tmpdir(), privateRoot = null, platform = testHooks.platform || process.platform } = {}) {
+// görev yazarının özel kökünün (privateRoot) ve setin dışında olmalıdır. rootEntries: set kökündeki girdi sınırı (run.cjs
+// UNTRUSTED_SET_LIMITS.entries); kopyadan önce, atlanan adlar da sayılarak bakılır ve aşan set hiç kopyalanmaz.
+function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS, rootEntries = null, tmpParent = testHooks.tmpParent || os.tmpdir(), privateRoot = null, platform = testHooks.platform || process.platform } = {}) {
   if (platform !== 'linux') {
     throw new Error('yazarı güvenilmeyen görev seti yalnızca Linux ana makinesinde çalışır: set, çalıştırıcıya ait bir kopyaya tanıtıcıya göre açışla kopyalanır ve bu Windows\'ta ve macOS\'ta yoktur (README "Yazarı güvenilmeyen set"); Windows\'ta çalıştırıcıyı WSL\'nin kendi dosya sisteminde çalıştır');
   }
   if (!probe()) throw stop('handle-relative open unavailable');
   const rootPath = path.resolve(srcRoot);
-  const dest = fs.mkdtempSync(path.join(tmpParent, 'model-eval-set-'));
+  sweepStale(tmpParent);
+  const dest = fs.mkdtempSync(path.join(tmpParent, `model-eval-set-${process.pid}-`));
   const cleanup = () => { try { fs.rmSync(dest, { recursive: true, force: true }); } catch { /* kalan klasör yalnızca çalıştırıcının geçici klasöründedir */ } };
   try {
     fs.chmodSync(dest, 0o700);
     const realDest = fs.realpathSync.native(dest);
     const priv = privateRoot ? (() => { try { return fs.realpathSync.native(privateRoot); } catch { return path.resolve(privateRoot); } })() : null;
     if ((priv && (inside(priv, realDest) || path.relative(priv, realDest) === '')) || inside(rootPath, realDest)) throw stop('copy folder inside the set or the author root');
-    copyTree(rootPath, dest, new Set(['.git', ...skipRootNames]), limits);
+    copyTree(rootPath, dest, new Set(['.git', ...skipRootNames]), limits, rootEntries);
     return { dir: dest, cleanup };
   } catch (e) {
     cleanup();
@@ -108,13 +132,18 @@ function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS,
   }
 }
 
-function copyTree(rootPath, dest, skipRootNames, limits) {
+function copyTree(rootPath, dest, skipRootNames, limits, rootEntries) {
   if (mountPointsUnder(rootPath).length) throw stop('mount under the set');
   const rootFd = openRootNoLinks(rootPath);
   let files = 0, dirs = 0, bytes = 0, pathBytes = 0;
   const chunk = Buffer.alloc(1024 * 1024);
   try {
     const rootDev = fs.fstatSync(rootFd, { bigint: true }).dev;
+    if (rootEntries !== null) {
+      // Akışla sayılır: sınır aşılınca kalan girdiler okunmadan durulur.
+      const d = fs.opendirSync(`/proc/self/fd/${rootFd}`);
+      try { for (let n = 0; d.readSync() !== null;) if (++n > rootEntries) throw stop('too many entries in the set root'); } finally { d.closeSync(); }
+    }
     const walk = (dirFd, destDir, rel, depth) => {
       if (depth > limits.depth) throw stop('too deep');
       const d = fs.opendirSync(`/proc/self/fd/${dirFd}`);
@@ -153,6 +182,7 @@ function copyTree(rootPath, dest, skipRootNames, limits) {
               try {
                 const s2 = fs.fstatSync(rfd, { bigint: true });
                 if (s2.ino !== st.ino || s2.dev !== st.dev || !s2.isFile()) throw stop('changed while it was read');
+                if (testHooks.beforeRead) testHooks.beforeRead(r);
                 const wfd = fs.openSync(path.join(destDir, name), 'wx', 0o600);
                 try {
                   // Sınır okunan baytlara uygulanır (başta bakılan boyuta değil): okunurken büyüyen dosya da durur.
@@ -178,4 +208,4 @@ function copyTree(rootPath, dest, skipRootNames, limits) {
   if (mountPointsUnder(rootPath).length) throw stop('mount under the set');
 }
 
-module.exports = { stageUntrustedSet, STAGE_LIMITS, testHooks, openRootNoLinks };
+module.exports = { stageUntrustedSet, STAGE_LIMITS, testHooks, openRootNoLinks, sweepStale };

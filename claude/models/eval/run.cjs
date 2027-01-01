@@ -2380,7 +2380,7 @@ function mainRun(a) {
   // Yazarı güvenilmeyen set canlı klasörden okunmaz: koşunun başında çalıştırıcıya ait bir kopyaya alınır (stage.cjs;
   // yalnızca Linux) ve görevler, içerik özeti ve sandbox'lara giden bütün dosyalar o kopyadan gelir. Sonuç klasörü
   // kopyalanmaz; kopya koşu bitince (hata verse de) silinir. --plan ve --dry-run da kopyadan okur.
-  const stage = untrusted ? stageUntrustedSet(tasksRoot, { skipRootNames: resultsDirName ? [resultsDirName] : [], privateRoot: path.join(os.homedir(), PRIVATE_AUTHOR_DIR) }) : null;
+  const stage = untrusted ? stageUntrustedSet(tasksRoot, { skipRootNames: resultsDirName ? [resultsDirName] : [], rootEntries: UNTRUSTED_SET_LIMITS.entries, privateRoot: path.join(os.homedir(), PRIVATE_AUTHOR_DIR) }) : null;
   try {
     if (stage && testHooks.afterStage) testHooks.afterStage(stage.dir);
     return mainRunFrom(a, { tasksRoot: stage ? stage.dir : tasksRoot, resultsRoot, resultsDirName: stage ? null : resultsDirName, untrusted, staged: Boolean(stage) });

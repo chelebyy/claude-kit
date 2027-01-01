@@ -184,7 +184,7 @@ if (require.main === module) {
   // her dosya (görev tanımı, fixture, gizli, doğrulayıcı ve çözüm dosyaları) o kopyadan okunur; kopya sonunda silinir.
   let staged = null;
   if (untrusted) {
-    try { staged = stageUntrustedSet(dir, { privateRoot: path.join(os.homedir(), runModule.PRIVATE_AUTHOR_DIR) }); } catch (e) { console.error(e.message); process.exit(2); }
+    try { staged = stageUntrustedSet(dir, { rootEntries: runModule.UNTRUSTED_SET_LIMITS.entries, privateRoot: path.join(os.homedir(), runModule.PRIVATE_AUTHOR_DIR) }); } catch (e) { console.error(e.message); process.exit(2); }
   }
   const readDir = staged ? staged.dir : dir;
   let failed = 0;
