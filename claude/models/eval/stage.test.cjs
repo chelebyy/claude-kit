@@ -289,6 +289,24 @@ test('kopya: kopya klasörü setin ya da görev yazarının özel kökünün iç
       assert.strictEqual(fs.readFileSync(path.join(root, look, 'veri.txt'), 'utf8'), 'kalmali', tmpParent);
     }
     assert.deepStrictEqual(fs.readdirSync(inner), ['sir.txt']);
+    // Geçici klasör yolu bir bağlantıysa denetimden sonra başka yere çevrilmesi işe yaramaz: silme ve kopya denetlenen
+    // gerçek yolda yapılır.
+    const other = path.join(tmp, 'baska');
+    fs.mkdirSync(other);
+    fs.mkdirSync(path.join(other, look));
+    fs.writeFileSync(path.join(other, look, 'veri.txt'), 'kalmali');
+    const lnk = path.join(tmp, 'tmp-lnk');
+    fs.symlinkSync(parent, lnk);
+    testHooks.afterPlaceCheck = () => { fs.rmSync(lnk); fs.symlinkSync(other, lnk); };
+    let s;
+    try { s = stageUntrustedSet(root, { limits: L, tmpParent: lnk }); } finally { delete testHooks.afterPlaceCheck; }
+    try {
+      assert.strictEqual(path.dirname(s.dir), parent, 'kopya denetlenen yerde');
+      assert.deepStrictEqual(fs.readdirSync(other), [look], 'çevrilen hedefte hiçbir şey açılmadı');
+      assert.strictEqual(fs.readFileSync(path.join(other, look, 'veri.txt'), 'utf8'), 'kalmali', 'çevrilen hedefte hiçbir şey silinmedi');
+    } finally { s.cleanup(); }
+    // Çözülemeyen geçici klasör yolu reddedilir.
+    assert.throws(() => stageUntrustedSet(root, { limits: L, tmpParent: path.join(tmp, 'yok') }), /copy folder unusable/);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 

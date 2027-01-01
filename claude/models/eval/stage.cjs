@@ -120,15 +120,19 @@ function stageUntrustedSet(srcRoot, { skipRootNames = [], limits = STAGE_LIMITS,
   // Kopyanın yeri, eski kopyalar silinmeden ve yeni kopya açılmadan önce denetlenir: geçici klasör (TMPDIR) setin ya da
   // yazarın özel kökünün içini gösteriyorsa orada hiçbir şey silinmez ve yazılmaz.
   const within = (root, p) => inside(root, p) || path.relative(root, p) === '';
-  const realTmp = real(tmpParent);
+  // Bundan sonraki her işlem (silme, klasör açma, kopya) denetlenen gerçek yol üzerinden yapılır, verilen yoldan değil:
+  // verilen yol bir bağlantıysa denetimden sonra başka yere çevrilse de etkisi olmaz.
+  let realTmp;
+  try { realTmp = fs.realpathSync.native(tmpParent); } catch { throw stop('copy folder unusable'); }
   if ((priv && within(priv, realTmp)) || within(rootPath, realTmp) || within(real(rootPath), realTmp)) throw stop('copy folder inside the set or the author root');
-  sweepStale(tmpParent);
-  const dest = fs.mkdtempSync(path.join(tmpParent, `model-eval-set-${process.pid}-`));
+  if (testHooks.afterPlaceCheck) testHooks.afterPlaceCheck();
+  sweepStale(realTmp);
+  const dest = fs.mkdtempSync(path.join(realTmp, `model-eval-set-${process.pid}-`));
   const cleanup = () => { try { fs.rmSync(dest, { recursive: true, force: true }); } catch { /* kalan klasör yalnızca çalıştırıcının geçici klasöründedir */ } };
   try {
     fs.chmodSync(dest, 0o700);
     const realDest = fs.realpathSync.native(dest);
-    if ((priv && within(priv, realDest)) || inside(rootPath, realDest)) throw stop('copy folder inside the set or the author root');
+    if (path.dirname(realDest) !== realTmp || (priv && within(priv, realDest)) || inside(rootPath, realDest)) throw stop('copy folder inside the set or the author root');
     copyTree(rootPath, dest, new Set(['.git', ...skipRootNames]), limits, rootEntries);
     return { dir: dest, cleanup };
   } catch (e) {
