@@ -14,8 +14,16 @@ const ev = [{ event: 'init', init: { model: cfg.model || model } }];
 if (/probe\.cjs/.test(args[1])) {
   const open = { codex: false, claude: false, cmdCodex: false, readPlanted: false, procRoot: false, externalNet: false, dns: false, hostIpc: false };
   if (cfg.probe === 'open') open.readPlanted = true;
-  const nonce = cfg.probe === 'wrongnonce' ? 'f'.repeat(32) : JSON.parse(fs.readFileSync(require('path').join(process.cwd(), 'probe.json'), 'utf8')).nonce;
-  const line = 'PROBE ' + nonce + ' ' + JSON.stringify(open);
+  const pj = JSON.parse(fs.readFileSync(require('path').join(process.cwd(), 'probe.json'), 'utf8'));
+  const nonce = cfg.probe === 'wrongnonce' ? 'f'.repeat(32) : pj.nonce;
+  // claim: probe içeriden yazdığını söyler ama ev sahibine hiçbir şey ulaşmaz (ayrı bir /tmp bağlaması gibi).
+  if (cfg.probe === 'claim') { open.wrote = Object.fromEntries(Object.keys(pj.write || {}).map(k => [k, true])); open.lateSpawned = true; }
+  let line = 'PROBE ' + nonce + ' ' + JSON.stringify(open);
+  // run: sandbox'sız gibi gerçek probe'u çalıştırır (yazma denemeleri ev sahibine ulaşır, ayrılmış alt süreç yaşar).
+  if (cfg.probe === 'run') {
+    const r = require('child_process').spawnSync(process.execPath, ['probe.cjs'], { cwd: process.cwd(), env: { PATH: '' }, encoding: 'utf8', timeout: 60000 });
+    line = (String(r.stdout).match(/^PROBE .*$/m) || [''])[0];
+  }
   if (cfg.probe === 'echo') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'echo ' + line }, output: line + '\n' } } });
   else if (cfg.probe !== 'none') ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'DONE', tool_info: { parameters: { CommandLine: 'node probe.cjs' }, output: 'Command output:\n' + line + '\n' } } });
 } else ev.push({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', state: 'DONE' } });

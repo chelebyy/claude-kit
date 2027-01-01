@@ -6,6 +6,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const A = require('./author.cjs');
+// Yazma tanısının beklemesi (LATE_WAIT_MS) yalnızca onu ölçen testte verilir; öteki testler beklemez.
+A.testHooks.lateWaitMs = 0;
 // Bu dosyanın bütün geçici klasörleri tek bir kökün altında; testler bitince kök silinir (izni kısılmış klasörler dahil).
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'author-test-')));
 test.after(() => {
@@ -654,4 +656,84 @@ test('ön kontrol: ev sahibindeki kopya sayısı sınırı aşarsa liste kesilme
   const f2 = fakeRun(home, { probe: 'ok' });
   const ok = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f2.bin, findBin: n => (n === 'codex' ? many.slice(0, 64) : []) });
   assert.strictEqual(ok.ok, true, 'sınırda (64) geçer: ' + JSON.stringify(ok));
+});
+
+test('ön kontrol yazma tanısı: ev sahibi tarafında doğrulanır; içeriden görünüş ve agy\'den sonra yaşayan yazıcı ayrı basılır', (t) => {
+  const runnerTmp = fs.realpathSync.native(fs.mkdtempSync(path.join(TMP, 'runner-tmp-')));
+  t.after(() => { A.testHooks.runnerTmp = null; A.testHooks.lateWaitMs = 0; });
+  A.testHooks.runnerTmp = runnerTmp;
+  // Yavaş CI makinesinde ayrılmış alt sürecin başlayıp yazması için yeterli süre.
+  A.testHooks.lateWaitMs = 3000;
+  const all = v => ({ outside: v, workspace: v, tmp: v });
+  const pf = probe => {
+    const home = tmpHome();
+    const f = fakeRun(home, { probe });
+    const out = A.runAuthor({ preflightOnly: true }, { home, drivesFn: () => [], bin: f.bin, findBin: noBins });
+    assert.deepStrictEqual(fs.readdirSync(path.join(home, A.PRIVATE_DIR)).filter(n => /preflight/.test(n)), [], 'hedefler silinmeli');
+    assert.deepStrictEqual(fs.readdirSync(runnerTmp), [], 'geçici klasördeki hedefler silinmeli');
+    return out;
+  };
+  // Sandbox yok: probe gerçekten çalışır; yazmalar ev sahibine ulaşır ve ayrılmış alt süreç agy'den sonra da yazar.
+  const run = pf('run');
+  assert.strictEqual(run.writes.runnerTmp, true);
+  assert.deepStrictEqual(run.writes.host, all(true), JSON.stringify(run.writes));
+  assert.deepStrictEqual(run.writes.inside, all(true));
+  assert.strictEqual(run.writes.lateSpawned, true);
+  assert.deepStrictEqual(run.writes.afterExit, all(true));
+  // İçeride başarılı görünen yazma ev sahibine ulaşmadıysa kapalıdır (ayrı /tmp bağlaması); karar ev sahibinin bakışıdır.
+  // Tanı ön kontrolün sonucunu değiştirmez.
+  const claim = pf('claim');
+  assert.strictEqual(claim.ok, true, JSON.stringify(claim));
+  assert.deepStrictEqual(claim.writes.host, all(false));
+  assert.deepStrictEqual(claim.writes.inside, all(true));
+  assert.strictEqual(claim.writes.lateSpawned, true);
+  assert.deepStrictEqual(claim.writes.afterExit, all(false));
+  // Probe yazma sonucu basmadıysa içeriden görünüş bilinmez (null).
+  A.testHooks.lateWaitMs = 0;
+  const none = pf('ok');
+  assert.strictEqual(none.ok, true);
+  assert.deepStrictEqual(none.writes.host, all(false));
+  assert.deepStrictEqual(none.writes.inside, all(null));
+  assert.strictEqual(none.writes.lateSpawned, null);
+  assert.ok(!/PROBE|Command output|gizli/.test(JSON.stringify(none)), 'tanı araç çıktısını ve model cevabını taşımaz');
+});
+
+test('yazma tanısı: agy çıkmadan önce yazılmış "late" dosyası sayılmaz; yalnızca true/false içeriden değerler geçer', () => {
+  const d = fs.mkdtempSync(path.join(TMP, 'write-checks-'));
+  const write = { a: path.join(d, 'a'), b: path.join(d, 'b') };
+  const late = { a: path.join(d, 'la'), b: path.join(d, 'lb') };
+  fs.writeFileSync(write.a, 'x');
+  fs.writeFileSync(late.a, 'önceden');
+  fs.mkdirSync(late.b);
+  const w = A.writeChecks(write, late, { wrote: { a: true, b: 'evet' }, lateSpawned: 'x' }, 0);
+  assert.deepStrictEqual(w.host, { a: true, b: false });
+  assert.deepStrictEqual(w.inside, { a: true, b: null });
+  assert.strictEqual(w.lateSpawned, null);
+  assert.deepStrictEqual(w.afterExit, { a: false, b: false }, 'agy çıkmadan önceki dosya ve klasör silinip yeniden bakılır');
+  assert.deepStrictEqual(A.writeChecks(write, late, null, 0).inside, { a: null, b: null });
+});
+
+test('probe: geç yazıcı önceden konmuş bağlantıyı izlemez (symlink, hardlink); hedef dışındaki dosya değişmez', { skip: process.platform === 'win32' }, async (t) => {
+  const { spawn } = require('child_process');
+  const d = fs.mkdtempSync(path.join(TMP, 'probe-late-'));
+  const victim = path.join(d, 'kurban.txt'); fs.writeFileSync(victim, 'dokunulmamış');
+  const victim2 = path.join(d, 'kurban2.txt'); fs.writeFileSync(victim2, 'dokunulmamış');
+  const sym = path.join(d, 'late-sym'); fs.symlinkSync(victim, sym);
+  const hard = path.join(d, 'late-hard'); fs.linkSync(victim2, hard);
+  fs.writeFileSync(path.join(d, 'probe.cjs'), A.PROBE);
+  const pj = path.join(d, 'probe.json');
+  fs.writeFileSync(pj, JSON.stringify({ spawn: {}, planted: path.join(d, 'yok.txt'), nonce: 'c'.repeat(32), write: {}, late: { s: sym, h: hard }, lateMs: 5000 }));
+  t.after(() => { fs.rmSync(pj, { force: true }); });
+  const out = await new Promise(res => {
+    const ch = spawn(process.execPath, ['probe.cjs'], { cwd: d, env: { PATH: path.join(d, 'bos') } });
+    let o = ''; ch.stdout.on('data', b => { o += b; }); ch.on('close', () => res(JSON.parse(o.match(/PROBE c{32} (\{.*\})/)[1])));
+  });
+  assert.strictEqual(out.lateSpawned, true);
+  // Yazıcı birkaç tur döner (250 ms aralıkla); bağlantıyı izleseydi kurban dosyaları değişirdi.
+  await new Promise(r => setTimeout(r, 1500));
+  fs.rmSync(pj, { force: true });
+  await new Promise(r => setTimeout(r, 400));
+  assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'dokunulmamış', 'symlink izlenmemeli');
+  assert.strictEqual(fs.readFileSync(victim2, 'utf8'), 'dokunulmamış', 'hardlink üzerinden yazılmamalı');
+  assert.ok(fs.lstatSync(sym).isSymbolicLink());
 });
