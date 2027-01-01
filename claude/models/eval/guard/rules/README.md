@@ -126,7 +126,9 @@ Aşağıda "reddedilir" diye yazılan her şey, kuralın reddetme kipinde verece
 - **Yalnızca varsayılan katman ve `standard` erişim programı.** Başka bir katmanda Codex gövdede `service_tier` ve yönlendirme başlığında katman gönderir (kaynaktan okuma); ikisi de reddedilir. Başka bir erişim programıyla ölçülen model için ayrı bir kural gerekir.
 - **Kayıt kipinde bir istek tek neden taşır.** Bu dosyayla yapılan koşuda bir model isteği işaret alırsa yalnızca ilk takıldığı yer görünür; düzeltme ve yeni bir koşu gerekebilir.
 
-### Doğrulama (her canlı koşu kullanıcının o koşu için onayını ister)
+### Doğrulama (her canlı koşu kullanıcının onayını ister)
+
+Onay biçimi (kullanıcı kararı 2027-01-01; önceki biçim koşu başına onaydı ve aşağıdaki 2026-12 koşuları onunla yapıldı): canlı koşular faz başına onaylanır. Fazın başında o fazın bütün canlı koşuları tek listede, her biri adıyla ve parametreleriyle (model, efor, görev, kural dosyası ve kipi, ağ geçidi ya da kurulum değişikliği, tekrar sayısı) kullanıcıya gösterilir ve kullanıcı listenin tamamını bir kez onaylar. Onay yalnızca listedekileri kapsar: listede olmayan bir koşu ya da listedeki bir koşunun parametre değişikliği yeni onay ister; onay sonraki faza geçmez. Sözleşmenin istediği onaylar (her özet sabiti için onay, tur eki, eşikler) bu kuraldan ayrıdır.
 
 1. **Bu dosyayla bir koşu (kayıt kipi): yapıldı, 2026-12-28** (altıncı canlı koşu; dosyanın `0dbc556` commit'indeki hali; önceki koşularla aynı kurulum, aynı aday `gpt-6.1-terra`, efor `medium`, aynı görev, belirteçsiz geçici kayıt). Beklenen şuydu: model isteklerinin hiçbiri `would_deny` almaz; yan isteklerden yalnızca gövde taşıyanlar `body_not_allowed` alır; yukarıdaki eksiksizlik listesi yine sağlanır. Sonuç, kaydın satırlarına bakan oturumun denetimidir (kayıt depo dışındadır):
    - Aday görevi çözdü: 13 istek, 13 yanıt, 3 model isteği, üçü de yanıtlandı.
