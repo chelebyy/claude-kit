@@ -7,7 +7,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, main } = require('./record-attribution.cjs');
+const { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, cliEnv, main } = require('./record-attribution.cjs');
 const { listRecords, locate } = require('./guard-attach.cjs');
 
 const dirs = [];
@@ -449,18 +449,20 @@ test('komut satırı: --confirm-boxes ağ geçidine sorar ve sonucu yazar; veril
 
 test('ağ geçidi komutu: openshell yalnızca PATH\'in mutlak girdilerinden çözülür; çözülemezse kutunun yokluğu doğrulanmaz', { skip: process.platform === 'win32' && 'çalıştırılabilir betik POSIX\'e özgü' }, () => {
   const bin = tmp(), cwdBin = tmp();
+  // Geçici klasörün üstü herkese yazılabilir olabilir: yol güveni ayrı testte ölçülür, burada geçirilir.
+  const PASS = { trusted: f => f };
   const script = (dir, text) => { fs.writeFileSync(path.join(dir, 'openshell'), `#!/bin/sh\n${text}\n`, { mode: 0o755 }); };
   // Gerçek yanıtları veren sahte CLI (mutlak bir PATH girdisinde).
   script(bin, 'if [ "$2" = get ]; then echo \'Error:   × code: x, message: "sandbox not found"\' >&2; exit 1; fi; exit 0');
   const name = `mev-${RUN_A}-4`;
-  assert.strictEqual(gatewayBoxGone(name, gatewayCli(bin)), true);
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(bin, PASS)), true);
   // O anki klasördeki (göreli ya da boş PATH girdisi) aynı adlı program çalıştırılmaz.
   script(cwdBin, 'touch calisti; if [ "$2" = get ]; then echo \'message: "sandbox not found"\' >&2; exit 1; fi; exit 0');
   const saved = process.cwd();
   process.chdir(cwdBin);
   try {
     for (const p of ['', '.', ':.', '::']) {
-      const cli = gatewayCli(p);
+      const cli = gatewayCli(p, PASS);
       const r = cli(['sandbox', 'list', '--names']);
       assert.ok(r.error && r.status === null, JSON.stringify(p));
       assert.strictEqual(gatewayBoxGone(name, cli), false, JSON.stringify(p));
@@ -470,6 +472,61 @@ test('ağ geçidi komutu: openshell yalnızca PATH\'in mutlak girdilerinden çö
   // Çalıştırılabilir olmayan dosya ve klasör atlanır; sonraki mutlak girdi kullanılır.
   const notExec = tmp();
   fs.writeFileSync(path.join(notExec, 'openshell'), 'x', { mode: 0o644 });
-  assert.strictEqual(gatewayBoxGone(name, gatewayCli(notExec)), false);
-  assert.strictEqual(gatewayBoxGone(name, gatewayCli(`${notExec}:${bin}`)), true);
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(notExec, PASS)), false);
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(`${notExec}:${bin}`, PASS)), true);
+});
+
+test('ağ geçidi komutu: başka bir hesabın değiştirebildiği program ya da klasör çalıştırılmaz', { skip: process.platform === 'win32' && 'sahiplik ve izin bitleri POSIX\'e özgü' }, () => {
+  const ME = 1000, OTHER = 2000;
+  const dir = (uid, mode) => ({ uid, mode: 0o040000 | mode, isFile: () => false, isDirectory: () => true });
+  const file = (uid, mode) => ({ uid, mode: 0o100000 | mode, isFile: () => true, isDirectory: () => false });
+  const world = (over = {}, links = {}) => {
+    const fsys = { '/': dir(0, 0o755), '/home': dir(0, 0o755), '/home/me': dir(ME, 0o700), '/home/me/bin': dir(ME, 0o755), '/home/me/bin/openshell': file(ME, 0o755),
+      '/usr': dir(0, 0o755), '/usr/bin': dir(0, 0o755), '/usr/bin/openshell': file(0, 0o755), '/opt': dir(0, 0o755), ...over };
+    const stat = p => { if (!fsys[p]) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return fsys[p]; };
+    const realpath = p => links[p] || p;
+    return f => trustedProgram(f, { stat, realpath, uid: ME });
+  };
+  // Kullanıcının ve root'un programı geçer; çalıştırılacak yol gerçek yoldur.
+  assert.strictEqual(world()('/home/me/bin/openshell'), '/home/me/bin/openshell');
+  assert.strictEqual(world()('/usr/bin/openshell'), '/usr/bin/openshell');
+  const bad = [
+    // Başka bir hesabın dosyası; grup ya da başkalarının yazabildiği dosya.
+    [{ '/home/me/bin/openshell': file(OTHER, 0o755) }, {}, '/home/me/bin/openshell'],
+    [{ '/home/me/bin/openshell': file(ME, 0o775) }, {}, '/home/me/bin/openshell'],
+    [{ '/home/me/bin/openshell': file(ME, 0o757) }, {}, '/home/me/bin/openshell'],
+    // Başka bir hesabın ya da herkesin yazabildiği klasör (yapışkan bitli olsa da): doğrudan klasör ve bir üst klasör.
+    [{ '/opt/shared': dir(OTHER, 0o755), '/opt/shared/openshell': file(0, 0o755) }, {}, '/opt/shared/openshell'],
+    [{ '/opt/shared': dir(0, 0o775), '/opt/shared/openshell': file(0, 0o755) }, {}, '/opt/shared/openshell'],
+    [{ '/opt/shared': dir(0, 0o1777), '/opt/shared/openshell': file(ME, 0o755) }, {}, '/opt/shared/openshell'],
+    [{ '/opt': dir(0, 0o777), '/opt/shared': dir(0, 0o755), '/opt/shared/openshell': file(0, 0o755) }, {}, '/opt/shared/openshell'],
+    // Normal dosya değil.
+    [{ '/home/me/bin/openshell': dir(ME, 0o755) }, {}, '/home/me/bin/openshell'],
+    // Bağlantı: hedef güvenli olsa da bağlantının durduğu klasör başkasınca yazılabiliyor.
+    [{ '/opt/shared': dir(0, 0o777) }, { '/opt/shared/openshell': '/usr/bin/openshell' }, '/opt/shared/openshell'],
+    // Bağlantı: bulunduğu klasör güvenli, hedefi başkasınca değiştirilebiliyor.
+    [{ '/opt/shared': dir(OTHER, 0o755), '/opt/shared/openshell': file(OTHER, 0o755) }, { '/home/me/bin/openshell': '/opt/shared/openshell' }, '/home/me/bin/openshell'],
+  ];
+  for (const [over, links, f] of bad) assert.throws(() => world(over, links)(f), /can be changed by another account|only this user or root can change/, JSON.stringify([Object.keys(over), links]));
+  // Güvenli bir klasördeki, güvenli bir hedefe giden bağlantı geçer ve hedefin gerçek yolu döner.
+  assert.strictEqual(world({}, { '/home/me/bin/openshell': '/usr/bin/openshell' })('/home/me/bin/openshell'), '/usr/bin/openshell');
+  // gatewayCli: sınavdan geçmeyen program çalıştırılmaz (geçici klasördeki betik; /tmp herkese yazılabilir ya da değil, sınav enjekte edilir).
+  const bin = tmp();
+  fs.writeFileSync(path.join(bin, 'openshell'), '#!/bin/sh\ntouch "$(dirname "$0")/calisti"\nexit 0\n', { mode: 0o755 });
+  const cli = gatewayCli(bin, { trusted: () => { throw new Error('a folder on the way to the program can be changed by another account'); } });
+  const r = cli(['sandbox', 'list', '--names']);
+  assert.ok(r.error && r.status === null);
+  assert.strictEqual(gatewayBoxGone(`mev-${RUN_A}-4`, cli), false);
+  assert.ok(!fs.existsSync(path.join(bin, 'calisti')));
+  // Gerçek dosya sistemiyle: başkalarının yazabildiği bir klasördeki program reddedilir.
+  const open = tmp();
+  fs.chmodSync(open, 0o777);
+  fs.writeFileSync(path.join(open, 'openshell'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  assert.throws(() => trustedProgram(path.join(open, 'openshell')), /can be changed by another account/);
+});
+
+test('ağ geçidi komutu: alt sürece yalnızca gereken ortam değişkenleri geçer', () => {
+  const env = { HOME: '/h', PATH: '/p', LANG: 'tr_TR.UTF-8', LC_ALL: 'C', XDG_CONFIG_HOME: '/c', XDG_RUNTIME_DIR: '/r', OPENSHELL_GATEWAY: 'g', TZ: 'UTC', USER: 'u', LOGNAME: 'u',
+    OPENAI_API_KEY: 'gizli', CODEX_ACCOUNT_ID: 'gizli', ANTHROPIC_API_KEY: 'gizli', GH_TOKEN: 'gizli', NODE_OPTIONS: '--require x', LD_PRELOAD: '/x.so', XDG_SESSION_ID: '3', DBUS_SESSION_BUS_ADDRESS: 'x' };
+  assert.deepStrictEqual(Object.keys(cliEnv(env)).sort(), ['HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'OPENSHELL_GATEWAY', 'PATH', 'TZ', 'USER', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR']);
 });

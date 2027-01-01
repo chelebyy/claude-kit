@@ -181,7 +181,8 @@ function calculations() {
 // alanı ([{ id, run, at, read, status }]; her işaret için bir girdi); verilmezse (düzenek çalıştırılmadı) listedeki her
 // deneme okunmamış sayılır.
 // Bir kesintinin kaydı ancak son haliyle okunduysa okunmuş sayılır (kullanıcının 2027-01-01 yön kararı): girdi read: true
-// ve final: true taşımalı (record-attribution.cjs --confirm-boxes: kutunun yokluğu doğrulandı ve kayıt duruldu). final
+// ve final: true taşımalı (record-attribution.cjs --confirm-boxes: kutunun yokluğu doğrulandı ve kayıt duruldu; girdi
+// bunları da taşımalı: boxGone: true ve settled: true; taşımadan final: true diyen girdi bozuktur). final
 // taşımayan (bu alandan önce yazılmış) ya da final'i true olmayan okuma sayılmaz: kutu sürerken okunan kayıt sonradan
 // büyüyebilir.
 // Bir denemenin okunmuş sayılması için bilinen her kesintisinin okunmuş bir kaydı olmalı. Kesinti sayısı iki kaynağın
@@ -200,7 +201,10 @@ function unreadRecords(list, attributed) {
     const places = new Set();
     for (const x of attributed) {
       const ok = isObj(x) && typeof x.id === 'string' && Number.isInteger(x.run) && x.run >= 1 && typeof x.at === 'string' && x.at !== ''
-        && typeof x.read === 'boolean' && typeof x.status === 'string' && (x.read === (x.status === 'read'));
+        && typeof x.read === 'boolean' && typeof x.status === 'string' && (x.read === (x.status === 'read'))
+        // final: true ancak kendi kanıtlarıyla birlikte geçerlidir (okunmuş, kutunun yokluğu doğrulanmış, kayıt durulmuş);
+        // çelişen bir girdi bozuktur.
+        && (x.final !== true || (x.read === true && x.boxGone === true && x.settled === true));
       const place = ok ? JSON.stringify([x.id, x.run, x.at]) : null;
       if (!ok || places.has(place)) { bad = true; break; }
       places.add(place);

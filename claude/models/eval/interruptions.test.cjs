@@ -150,7 +150,7 @@ test('kaydı okunmamış kesintiler: her işaretin okunmuş bir kaydı yoksa den
   const list = { trials: [
     { id: 'a', run: 1, markers: 1 }, { id: 'b', run: 1, markers: 2 }, { id: 'c', run: 2, markers: 1 }, { id: 'd', run: 1, markers: 0 }, { id: 'e', run: 1, markers: 1 },
   ] };
-  const ok = (id, run, at = 'row') => ({ id, run, at, read: true, status: 'read', final: true });
+  const ok = (id, run, at = 'row') => ({ id, run, at, read: true, status: 'read', final: true, boxGone: true, settled: true });
   const no = (id, run, status, at = 'row') => ({ id, run, at, read: false, status });
   const attributed = [
     ok('a', 1),
@@ -183,23 +183,32 @@ test('kaydı okunmamış kesintiler: her işaretin okunmuş bir kaydı yoksa den
 test('kaydı okunmamış kesintiler: yalnızca son haliyle okunan kayıt sayılır (kutunun yokluğu doğrulanmış ve kayıt durulmuş)', () => {
   const a1 = [{ id: 'a', run: 1, markers: 1 }], a2 = [{ id: 'a', run: 1, markers: 2 }];
   const e = (over = {}) => ({ id: 'a', run: 1, at: 'row', read: true, status: 'read', ...over });
+  const fin = { final: true, boxGone: true, settled: true };
   const row = (over = {}) => ({ id: 'a', run: 1, reason: 'not_final', markers: 1, groups: 0, read: 1, final: 0, ...over });
-  assert.deepStrictEqual(unreadRecords(a1, [e({ final: true })]), []);
+  assert.deepStrictEqual(unreadRecords(a1, [e(fin)]), []);
   // Kutu sürerken okunan kayıt (final: false) okunmuş sayılmaz.
   assert.deepStrictEqual(unreadRecords(a1, [e({ final: false })]), [row()]);
+  assert.deepStrictEqual(unreadRecords(a1, [e({ final: false, boxGone: false })]), [row()]);
+  assert.deepStrictEqual(unreadRecords(a1, [e({ final: false, boxGone: true, settled: false })]), [row()]);
   // final alanı olmayan (bu alandan önce yazılmış atıf çıktısı) ya da true olmayan değer de sayılmaz.
   assert.deepStrictEqual(unreadRecords(a1, [e()]), [row()]);
-  for (const v of ['true', 1, null, {}]) assert.deepStrictEqual(unreadRecords(a1, [e({ final: v })]), [row()], JSON.stringify(v));
+  for (const v of ['true', 1, null, {}]) assert.deepStrictEqual(unreadRecords(a1, [e({ final: v, boxGone: true, settled: true })]), [row()], JSON.stringify(v));
   // İki kesintiden biri son haliyle okunmamışsa deneme okunmamıştır.
-  assert.deepStrictEqual(unreadRecords(a2, [e({ final: true }), e({ at: 'previousAttempts[0]', final: false })]), [row({ markers: 2, read: 2, final: 1 })]);
-  assert.deepStrictEqual(unreadRecords(a2, [e({ final: true }), e({ at: 'previousAttempts[0]', final: true })]), []);
-  // Okunmamış bir girdinin final taşıması onu okunmuş yapmaz.
-  assert.deepStrictEqual(unreadRecords(a1, [e({ read: false, status: 'not_found', final: true })]).map(x => [x.reason, x.read, x.final]), [['unread', 0, 0]]);
+  assert.deepStrictEqual(unreadRecords(a2, [e(fin), e({ at: 'previousAttempts[0]', final: false })]), [row({ markers: 2, read: 2, final: 1 })]);
+  assert.deepStrictEqual(unreadRecords(a2, [e(fin), e({ at: 'previousAttempts[0]', ...fin })]), []);
+  // final: true kendi kanıtlarıyla çelişiyorsa (kutunun yokluğu doğrulanmamış, kayıt durulmamış, alan eksik ya da yanlış
+  // türde, kayıt okunmamış) girdi bozuktur ve atıf çıktısının bütünü güvenilmez sayılır.
+  const bad = { id: 'a', run: 1, reason: 'bad_attribution', markers: 1, groups: 0, read: 0, final: 0 };
+  for (const over of [{ boxGone: false, settled: false }, { boxGone: false, settled: true }, { boxGone: true, settled: false }, { boxGone: true }, { settled: true }, {},
+    { boxGone: 'true', settled: true }, { boxGone: 1, settled: 1 }, { boxGone: true, settled: null }]) {
+    assert.deepStrictEqual(unreadRecords(a1, [e({ final: true, ...over })]), [bad], JSON.stringify(over));
+  }
+  assert.deepStrictEqual(unreadRecords(a1, [e({ read: false, status: 'not_found', ...fin })]), [bad]);
 });
 
 test('kaydı okunmamış kesintiler: atıf girdisi sıkı okunur; eksik alan varsayılanla doldurulmaz, yinelenen girdi iki kez sayılmaz', () => {
   const a1 = [{ id: 'a', run: 1, markers: 1 }], a2 = [{ id: 'a', run: 1, markers: 2 }];
-  const ok = (over = {}) => ({ id: 'a', run: 1, at: 'row', read: true, status: 'read', final: true, ...over });
+  const ok = (over = {}) => ({ id: 'a', run: 1, at: 'row', read: true, status: 'read', final: true, boxGone: true, settled: true, ...over });
   assert.deepStrictEqual(unreadRecords(a1, [ok()]), []);
   const bad = { id: 'a', run: 1, reason: 'bad_attribution', markers: 1, groups: 0, read: 0, final: 0 };
   // Deneme numarası ya da işaretin yeri eksik ya da bozuk: 1. deneme diye okunmaz.
@@ -217,7 +226,7 @@ test('kaydı okunmamış kesintiler: atıf girdisi sıkı okunur; eksik alan var
   assert.deepStrictEqual(unreadRecords([...a1, { id: 'b', run: 1, markers: 1 }], [ok(), ok({ id: 'b', run: undefined })]).map(x => [x.id, x.reason]), [['a', 'bad_attribution'], ['b', 'bad_attribution']]);
   // İşaretten çok girdi (aynı denemeye fazladan atıf) da okunmuş saymaz.
   assert.deepStrictEqual(unreadRecords(a1, [ok(), ok({ at: 'previousAttempts[0]' })]).map(x => x.reason), ['unread']);
-  assert.deepStrictEqual(unreadRecords(a1, [ok(), ok({ at: 'previousAttempts[0]', read: false, status: 'not_found' })]).map(x => [x.reason, x.read]), [['unread', 1]]);
+  assert.deepStrictEqual(unreadRecords(a1, [ok(), ok({ at: 'previousAttempts[0]', read: false, status: 'not_found', final: false })]).map(x => [x.reason, x.read]), [['unread', 1]]);
   // Başka bir denemenin okunmuş kaydı bu denemeye sayılmaz.
   assert.deepStrictEqual(unreadRecords(a1, [ok({ run: 2 })]).map(x => x.reason), ['unread']);
 });

@@ -95,18 +95,49 @@ function attemptsOf(summary) {
 const SETTLE_READS = 10, SETTLE_WAIT_MS = 500;
 const GATEWAY_TIMEOUT_MS = 60000;
 
+// Çalıştırılacak programın ve yolunun başka bir hesapça değiştirilemediği: programın gerçek yolu normal bir dosya
+// olmalı; o dosya, gerçek yolunun bütün üst klasörleri ve PATH'te bulunduğu klasörün (bağlantıysa gerçek yolunun) bütün üst
+// klasörleri bu kullanıcıya ya da root'a ait olmalı ve grup ya da başkaları yazamamalı (yapışkan bitli ortak klasörler de
+// reddedilir). Dönüş: çalıştırılacak gerçek yol; şart sağlanmıyorsa hata.
+// Sınır: bağlantı zincirinin ara halkalarının klasörleri ayrıca sınanmaz (ilk ve son halkanınkiler sınanır); ACL'lere ve
+// dosya sistemi bağlama seçeneklerine bakılmaz; denetimle çalıştırma arasında dosyayı bu kullanıcı ya da root değiştirebilir.
+function trustedProgram(file, { stat = fs.statSync, realpath = fs.realpathSync.native, uid = process.getuid() } = {}) {
+  const ok = st => (st.uid === 0 || st.uid === uid) && (st.mode & 0o022) === 0;
+  const real = realpath(file);
+  const st = stat(real);
+  if (!st.isFile() || !ok(st)) throw new Error('the program is not a file only this user or root can change');
+  const seen = new Set();
+  for (const start of [path.dirname(real), realpath(path.dirname(file))]) {
+    for (let d = start; ; d = path.dirname(d)) {
+      if (!seen.has(d)) {
+        seen.add(d);
+        const ds = stat(d);
+        if (!ds.isDirectory() || !ok(ds)) throw new Error('a folder on the way to the program can be changed by another account');
+      }
+      if (path.dirname(d) === d) break;
+    }
+  }
+  return real;
+}
+
+// Alt sürece geçen ortam: yalnızca CLI'ın ağ geçidini bulması için gerekenler (ev ve yapılandırma klasörleri, OpenShell'in
+// kendi değişkenleri, yerel ayar). Öteki değişkenler (kimlik bilgileri dahil) geçmez.
+const CLI_ENV = /^(HOME|USER|LOGNAME|PATH|LANG|LC_[A-Z_]+|TZ|XDG_(CONFIG_HOME|DATA_HOME|STATE_HOME|CACHE_HOME|RUNTIME_DIR)|OPENSHELL_[A-Z0-9_]+)$/;
+const cliEnv = (env = process.env) => Object.fromEntries(Object.entries(env).filter(([k]) => CLI_ENV.test(k)));
+
 // OpenShell CLI'ı kabuksuz çağıran işlevi verir (argümanlar dizi olarak geçer; kutu adı çağrılmadan önce BOX_NAME_RE'den
-// geçmiştir). Program, çalıştırıcıdaki kuralla bir kez mutlak yola çözülür (openshell.cjs resolveOnPath: yalnızca PATH'in
-// mutlak girdileri; göreli ya da boş girdi, yani o anki klasör, atlanır; bulunan yol çalıştırılabilir normal bir dosya
-// olmalıdır). Çözülemezse her çağrı hata döndürür: kutunun yokluğu doğrulanmamış sayılır.
-function gatewayCli(envPath = process.env.PATH) {
+// geçmiştir). Program bir kez çözülür: çalıştırıcıdaki kuralla PATH'in mutlak girdilerinde aranır (openshell.cjs
+// resolveOnPath: göreli ya da boş girdi, yani o anki klasör, atlanır), sonra yolunun başka bir hesapça değiştirilemediği
+// sınanır (trustedProgram) ve gerçek yolu çalıştırılır. Çözülemezse ya da sınavdan geçmezse her çağrı hata döndürür:
+// kutunun yokluğu doğrulanmamış sayılır ve hiçbir program çalıştırılmaz.
+function gatewayCli(envPath = process.env.PATH, { trusted = trustedProgram } = {}) {
   let exe = null, failed = null;
   return args => {
     if (!exe && !failed) {
-      try { exe = require('./openshell.cjs').resolveOnPath('openshell', envPath); } catch (e) { failed = e; }
+      try { exe = trusted(require('./openshell.cjs').resolveOnPath('openshell', envPath)); } catch (e) { failed = e; }
     }
     if (failed) return { error: failed, status: null, stdout: '', stderr: '' };
-    const r = spawnSync(exe, args, { encoding: 'utf8', timeout: GATEWAY_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, shell: false, windowsHide: true });
+    const r = spawnSync(exe, args, { encoding: 'utf8', timeout: GATEWAY_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, shell: false, windowsHide: true, env: cliEnv() });
     return { error: r.error || null, status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
   };
 }
@@ -282,4 +313,4 @@ if (require.main === module) {
   try { main(process.argv.slice(2)); } catch (e) { console.error(`record-attribution: ${e.message}`); process.exit(1); }
 }
 
-module.exports = { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, main };
+module.exports = { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, cliEnv, main };
