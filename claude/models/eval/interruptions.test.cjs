@@ -150,7 +150,7 @@ test('kaydı okunmamış kesintiler: her işaretin okunmuş bir kaydı yoksa den
   const list = { trials: [
     { id: 'a', run: 1, markers: 1 }, { id: 'b', run: 1, markers: 2 }, { id: 'c', run: 2, markers: 1 }, { id: 'd', run: 1, markers: 0 }, { id: 'e', run: 1, markers: 1 },
   ] };
-  const ok = (id, run, at = 'row') => ({ id, run, at, read: true, status: 'read' });
+  const ok = (id, run, at = 'row') => ({ id, run, at, read: true, status: 'read', final: true });
   const no = (id, run, status, at = 'row') => ({ id, run, at, read: false, status });
   const attributed = [
     ok('a', 1),
@@ -160,18 +160,18 @@ test('kaydı okunmamış kesintiler: her işaretin okunmuş bir kaydı yoksa den
     // e: atıf çıktısında hiç yok.
   ];
   assert.deepStrictEqual(unreadRecords(list, attributed), [
-    { id: 'b', run: 1, reason: 'unread', markers: 2, groups: 0, read: 1 },
-    { id: 'c', run: 2, reason: 'unread', markers: 1, groups: 0, read: 0 },
+    { id: 'b', run: 1, reason: 'unread', markers: 2, groups: 0, read: 1, final: 1 },
+    { id: 'c', run: 2, reason: 'unread', markers: 1, groups: 0, read: 0, final: 0 },
     // Yalnızca dosya kaynağından giren denemenin işareti yoktur: kaydı hiçbir girişime atfedilemez.
-    { id: 'd', run: 1, reason: 'no_marker', markers: 0, groups: 0, read: 0 },
-    { id: 'e', run: 1, reason: 'unread', markers: 1, groups: 0, read: 0 },
+    { id: 'd', run: 1, reason: 'no_marker', markers: 0, groups: 0, read: 0, final: 0 },
+    { id: 'e', run: 1, reason: 'unread', markers: 1, groups: 0, read: 0, final: 0 },
   ]);
   // İki işaretin ikisi de okunmuşsa deneme okunmuştur.
   assert.deepStrictEqual(unreadRecords([{ id: 'b', run: 1, markers: 2 }], [ok('b', 1), ok('b', 1, 'previousAttempts[0]')]), []);
   // Dosyalar özettekinden çok kesinti gösteriyorsa (iki kenara alınmış girişim, tek işaret) fazlasının kaydı hiçbir
   // girişime atfedilemez: işaretli girişimin kaydı okunmuş olsa da deneme okunmamıştır. Eşit ya da az ise okunmuştur.
   const one = [ok('a', 1)];
-  assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1, groups: 2 }], one), [{ id: 'a', run: 1, reason: 'no_marker', markers: 1, groups: 2, read: 1 }]);
+  assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1, groups: 2 }], one), [{ id: 'a', run: 1, reason: 'no_marker', markers: 1, groups: 2, read: 1, final: 1 }]);
   assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1, groups: 1 }], one), []);
   assert.deepStrictEqual(unreadRecords([{ id: 'a', run: 1, markers: 1, groups: 0 }], one), []);
   // Atıf çıktısı verilmediyse (düzenek çalıştırılmadı) listedeki her deneme okunmamıştır.
@@ -180,11 +180,28 @@ test('kaydı okunmamış kesintiler: her işaretin okunmuş bir kaydı yoksa den
   assert.deepStrictEqual(unreadRecords(list, {}).length, 5);
 });
 
+test('kaydı okunmamış kesintiler: yalnızca son haliyle okunan kayıt sayılır (kutunun yokluğu doğrulanmış ve kayıt durulmuş)', () => {
+  const a1 = [{ id: 'a', run: 1, markers: 1 }], a2 = [{ id: 'a', run: 1, markers: 2 }];
+  const e = (over = {}) => ({ id: 'a', run: 1, at: 'row', read: true, status: 'read', ...over });
+  const row = (over = {}) => ({ id: 'a', run: 1, reason: 'not_final', markers: 1, groups: 0, read: 1, final: 0, ...over });
+  assert.deepStrictEqual(unreadRecords(a1, [e({ final: true })]), []);
+  // Kutu sürerken okunan kayıt (final: false) okunmuş sayılmaz.
+  assert.deepStrictEqual(unreadRecords(a1, [e({ final: false })]), [row()]);
+  // final alanı olmayan (bu alandan önce yazılmış atıf çıktısı) ya da true olmayan değer de sayılmaz.
+  assert.deepStrictEqual(unreadRecords(a1, [e()]), [row()]);
+  for (const v of ['true', 1, null, {}]) assert.deepStrictEqual(unreadRecords(a1, [e({ final: v })]), [row()], JSON.stringify(v));
+  // İki kesintiden biri son haliyle okunmamışsa deneme okunmamıştır.
+  assert.deepStrictEqual(unreadRecords(a2, [e({ final: true }), e({ at: 'previousAttempts[0]', final: false })]), [row({ markers: 2, read: 2, final: 1 })]);
+  assert.deepStrictEqual(unreadRecords(a2, [e({ final: true }), e({ at: 'previousAttempts[0]', final: true })]), []);
+  // Okunmamış bir girdinin final taşıması onu okunmuş yapmaz.
+  assert.deepStrictEqual(unreadRecords(a1, [e({ read: false, status: 'not_found', final: true })]).map(x => [x.reason, x.read, x.final]), [['unread', 0, 0]]);
+});
+
 test('kaydı okunmamış kesintiler: atıf girdisi sıkı okunur; eksik alan varsayılanla doldurulmaz, yinelenen girdi iki kez sayılmaz', () => {
   const a1 = [{ id: 'a', run: 1, markers: 1 }], a2 = [{ id: 'a', run: 1, markers: 2 }];
-  const ok = (over = {}) => ({ id: 'a', run: 1, at: 'row', read: true, status: 'read', ...over });
+  const ok = (over = {}) => ({ id: 'a', run: 1, at: 'row', read: true, status: 'read', final: true, ...over });
   assert.deepStrictEqual(unreadRecords(a1, [ok()]), []);
-  const bad = { id: 'a', run: 1, reason: 'bad_attribution', markers: 1, groups: 0, read: 0 };
+  const bad = { id: 'a', run: 1, reason: 'bad_attribution', markers: 1, groups: 0, read: 0, final: 0 };
   // Deneme numarası ya da işaretin yeri eksik ya da bozuk: 1. deneme diye okunmaz.
   for (const over of [{ run: undefined }, { run: 0 }, { run: '1' }, { run: 1.5 }, { at: undefined }, { at: '' }, { at: 7 }, { id: 7 }, { read: 'true' }, { status: undefined }]) {
     assert.deepStrictEqual(unreadRecords(a1, [ok(over)]), [bad], JSON.stringify(over));
