@@ -180,6 +180,11 @@ function calculations() {
 // atfedilip okunmamışsa deneme burada listelenir. attributed: record-attribution.cjs attribute() çıktısının interrupted
 // alanı ([{ id, run, at, read, status }]; her işaret için bir girdi); verilmezse (düzenek çalıştırılmadı) listedeki her
 // deneme okunmamış sayılır.
+// Bir kesintinin kaydı ancak son haliyle okunduysa okunmuş sayılır (kullanıcının 2027-01-01 yön kararı): girdi read: true
+// ve final: true taşımalı (record-attribution.cjs --confirm-boxes: kutunun yokluğu doğrulandı ve kayıt duruldu; girdi
+// bunları da taşımalı: boxGone: true ve settled: true; taşımadan final: true diyen girdi bozuktur). final
+// taşımayan (bu alandan önce yazılmış) ya da final'i true olmayan okuma sayılmaz: kutu sürerken okunan kayıt sonradan
+// büyüyebilir.
 // Bir denemenin okunmuş sayılması için bilinen her kesintisinin okunmuş bir kaydı olmalı. Kesinti sayısı iki kaynağın
 // büyüğüdür: özetteki işaretler ve kenara alınmış girişimler (groups). Dosya kaynağı özettekinden çok kesinti gösteriyorsa
 // (ya da deneme yalnızca dosyadan listeye girdiyse) fazlasının işareti yoktur ve kaydı hiçbir girişime atfedilemez:
@@ -190,19 +195,23 @@ function unreadRecords(list, attributed) {
   // özetteki yeri) gösterir. Biçimi bozuk, deneme numarası ya da yeri eksik, ya da aynı işareti iki kez gösteren bir girdi
   // varsa çıktının bütünü güvenilmez sayılır ve listedeki her deneme okunmamış döner: eksik bir alan varsayılan değerle
   // doldurulup bir kaydı okunmuş saydırmasın.
-  const read = new Map(), seen = new Map();
+  const read = new Map(), seen = new Map(), fin = new Map();
   let bad = false;
   if (Array.isArray(attributed)) {
     const places = new Set();
     for (const x of attributed) {
       const ok = isObj(x) && typeof x.id === 'string' && Number.isInteger(x.run) && x.run >= 1 && typeof x.at === 'string' && x.at !== ''
-        && typeof x.read === 'boolean' && typeof x.status === 'string' && (x.read === (x.status === 'read'));
+        && typeof x.read === 'boolean' && typeof x.status === 'string' && (x.read === (x.status === 'read'))
+        // final: true ancak kendi kanıtlarıyla birlikte geçerlidir (okunmuş, kutunun yokluğu doğrulanmış, kayıt durulmuş);
+        // çelişen bir girdi bozuktur.
+        && (x.final !== true || (x.read === true && x.boxGone === true && x.settled === true));
       const place = ok ? JSON.stringify([x.id, x.run, x.at]) : null;
       if (!ok || places.has(place)) { bad = true; break; }
       places.add(place);
       const k = keyOf(x);
       seen.set(k, (seen.get(k) || 0) + 1);
       if (x.read) read.set(k, (read.get(k) || 0) + 1);
+      if (x.read && x.final === true) fin.set(k, (fin.get(k) || 0) + 1);
     }
   }
   const out = [];
@@ -214,7 +223,9 @@ function unreadRecords(list, attributed) {
     else if (!t.markers || (t.groups || 0) > t.markers) reason = 'no_marker';
     // Her işaretin tam bir girdisi ve o girdinin okunmuş bir kaydı olmalı: eksik ya da fazla girdi de okunmamıştır.
     else if ((seen.get(k) || 0) !== t.markers || (read.get(k) || 0) !== t.markers) reason = 'unread';
-    if (reason) out.push({ id: t.id, run: t.run, reason, markers: t.markers, groups: t.groups || 0, read: bad ? 0 : read.get(k) || 0 });
+    // Her işaretin kaydı okunmuş, ama en az biri son haliyle değil.
+    else if ((fin.get(k) || 0) !== t.markers) reason = 'not_final';
+    if (reason) out.push({ id: t.id, run: t.run, reason, markers: t.markers, groups: t.groups || 0, read: bad ? 0 : read.get(k) || 0, final: bad ? 0 : fin.get(k) || 0 });
   }
   return out;
 }

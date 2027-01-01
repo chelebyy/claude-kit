@@ -7,7 +7,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { BOX_NAME_RE, attemptsOf, attribute, main } = require('./record-attribution.cjs');
+const { BOX_NAME_RE, attemptsOf, attribute, gatewayBoxGone, gatewayCli, trustedProgram, main } = require('./record-attribution.cjs');
 const { listRecords, locate } = require('./guard-attach.cjs');
 
 const dirs = [];
@@ -83,7 +83,7 @@ test('yarıda kesilen girişim: kutusu işarette yazılıysa kaydı o girişime 
   const a = pick(out.interrupted, 't1'), b = pick(out.interrupted, 't2');
   assert.deepStrictEqual([a.status, a.read, a.file, a.at, a.attempt, a.runId, a.box], ['read', true, `${byId.id}.jsonl`, 'row', 1, RUN_A, byId]);
   // Bu araç kutunun silindiğini doğrulamaz: okunan kayıt "son hali" diye işaretlenmez.
-  assert.deepStrictEqual([a.final, b.final], [false, false]);
+  assert.deepStrictEqual([a.final, b.final, 'boxGone' in a, 'settled' in a, out.notFinalInterrupted], [false, false, false, false, 2]);
   // Sayılar kaydın kendisinden gelir: yanıtı görülmeyen model isteği sayılır (nasıl okunacağına bu modül karar vermez).
   assert.deepStrictEqual([a.facts.locatedBy, a.facts.modelRequests, a.facts.requests.total], ['id', { admitted: 1, unanswered: 1 }, 2]);
   assert.deepStrictEqual([b.status, b.read, b.file, b.facts.locatedBy, b.facts.modelRequests], ['read', true, 'baska-bir-ad.jsonl', 'name', { admitted: 1, unanswered: 0 }]);
@@ -222,7 +222,7 @@ test('kayıt klasörü listelenemiyorsa hiçbir kayıt okunmuş sayılmaz', () =
   }
   // Yarıda kesilen girişimi olmayan özet: liste boş, sayı sıfır.
   const r = recordDir();
-  assert.deepStrictEqual(attribute({ tasks: [{ id: 'u', pass: true }] }, r.dir, routes), { problem: null, runIds: [], interrupted: [], finished: [], rowOnly: [], unattributed: [], unreadInterrupted: 0 });
+  assert.deepStrictEqual(attribute({ tasks: [{ id: 'u', pass: true }] }, r.dir, routes), { problem: null, runIds: [], interrupted: [], finished: [], rowOnly: [], unattributed: [], unreadInterrupted: 0, notFinalInterrupted: 0 });
 });
 
 test('kayıt listesi: dosyalar sahipleriyle listelenir; adla bulma eskisi gibi çalışır', () => {
@@ -324,4 +324,228 @@ test('girişimler: kayıt alanı taşımayan ara satırda da süre aşımına d�
   // Bağ satırda (attemptBox) duruyorsa ilk girişim kutusuyla çıkar.
   const linked = { ...mid, attemptBox: { runId: RUN_A, name: `mev-${RUN_A}-1`, id: 'i1' }, attemptOpen: { attempt: 2, startedAt: 's', runId: RUN_A, box: { name: `mev-${RUN_A}-3`, id: 'i3' } } };
   assert.deepStrictEqual(attemptsOf({ tasks: [linked] }).map(a => [a.at, a.interrupted, a.box.name]), [['row (first attempt)', false, `mev-${RUN_A}-1`], ['row', true, `mev-${RUN_A}-3`]]);
+});
+
+// Ağ geçidinin gerçek yanıtları (OpenShell 0.1.10, 2027-01-01'de silinmiş bir kutu için alındı).
+const NOT_FOUND = { error: null, status: 1, stdout: '', stderr: 'Error:   × code: \'Some requested entity was not found\', message: "sandbox not found"\n\n' };
+const names = (...n) => ({ error: null, status: 0, stdout: n.map(x => x + '\n').join(''), stderr: '' });
+// Sahte CLI: get ve list yanıtlarını verir, çağrıları kaydeder.
+const fakeCli = (get, list, calls = []) => args => { calls.push(args); return args[1] === 'get' ? get : list; };
+
+test('kutunun yokluğu: yalnızca ağ geçidinin "sandbox not found" hatası ve adı içermeyen, okunmuş bir liste birlikte doğrular', () => {
+  const name = `mev-${RUN_A}-4`, other = `mev-${RUN_B}-16`;
+  const calls = [];
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(NOT_FOUND, names(other), calls)), true);
+  // Yalnızca sorar: get ve list; kabuk yok, ad dizinin bir öğesi.
+  assert.deepStrictEqual(calls, [['sandbox', 'get', name, '-o', 'json'], ['sandbox', 'list', '--names']]);
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(NOT_FOUND, names())), true);
+  // Kutu duruyor: sorgu başarılı.
+  assert.strictEqual(gatewayBoxGone(name, fakeCli({ error: null, status: 0, stdout: '{"name":"x"}', stderr: '' }, names(other))), false);
+  // Sorgu "bulunamadı" dedi ama liste adı içeriyor (satır sonu ve boşlukla da).
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(NOT_FOUND, names(other, name))), false);
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(NOT_FOUND, { error: null, status: 0, stdout: `  ${name} \r\n`, stderr: '' })), false);
+  // Başka bir adın öneki olması yetmez ve engellemez: tam ad aranır.
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(NOT_FOUND, names(name + '1'))), true);
+  // Liste okunamadı.
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(NOT_FOUND, { error: null, status: 1, stdout: '', stderr: 'x' })), false);
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(NOT_FOUND, { error: new Error('ETIMEDOUT'), status: null, stdout: '', stderr: '' })), false);
+  // "not found" geçen başka bir hata (ağ geçidine ulaşılamadı), CLI yok, süre aşımı, sinyalle ölen süreç: doğrulama değil.
+  assert.strictEqual(gatewayBoxGone(name, fakeCli({ error: null, status: 1, stdout: '', stderr: 'Error: gateway not found' }, names())), false);
+  assert.strictEqual(gatewayBoxGone(name, fakeCli({ error: Object.assign(new Error('spawn openshell ENOENT'), { code: 'ENOENT' }), status: null, stdout: '', stderr: '' }, names())), false);
+  assert.strictEqual(gatewayBoxGone(name, fakeCli({ error: null, status: null, stdout: '', stderr: NOT_FOUND.stderr }, names())), false);
+  assert.strictEqual(gatewayBoxGone(name, fakeCli({ error: null, status: 0, stdout: '', stderr: NOT_FOUND.stderr }, names())), false);
+  assert.strictEqual(gatewayBoxGone(name, fakeCli(undefined, names())), false);
+  assert.strictEqual(gatewayBoxGone(name), false);
+  // Çalıştırıcının kutu adı biçiminde olmayan ad için CLI hiç çağrılmaz.
+  for (const bad of ['--all', 'mev-xyz-1', `${name}; rm -rf /`, '', null, 7]) {
+    const c = [];
+    assert.strictEqual(gatewayBoxGone(bad, fakeCli(NOT_FOUND, names(), c)), false, String(bad));
+    assert.deepStrictEqual(c, []);
+  }
+});
+
+test('kutu denetimi: yokluğu doğrulanan kutunun kaydı durulunca final olur; duran ya da doğrulanamayan kutununki olmaz', () => {
+  const r = recordDir();
+  const gone = box(RUN_A, 1), alive = box(RUN_A, 2), unknown = box(RUN_A, 3), done = box(RUN_A, 4);
+  for (const b of [gone, alive, unknown, done]) r.forBox(b, 'unanswered');
+  const summary = { tasks: [
+    { id: 't1', pass: null, attemptOpen: open(RUN_A, 1, gone) },
+    { id: 't2', pass: null, attemptOpen: open(RUN_A, 1, alive) },
+    { id: 't3', pass: null, attemptOpen: open(RUN_A, 1, unknown) },
+    // Biten ama sayıları özete yazılamamış girişim: kaydı burada okunur ve aynı denetimden geçer.
+    { id: 't4', pass: false, attemptBox: { runId: RUN_A, ...done } },
+  ] };
+  const asked = [];
+  const boxGone = name => { asked.push(name); if (name === unknown.name) throw new Error('ağ geçidi yok'); return name === gone.name || name === done.name; };
+  const out = attribute(summary, r.dir, { ...routes, boxGone, settle: { reads: 3, waitMs: 0 } });
+  const pickI = id => { const x = pick(out.interrupted, id); return [x.status, x.read, x.final, x.boxGone, x.settled]; };
+  assert.deepStrictEqual(pickI('t1'), ['read', true, true, true, true]);
+  assert.deepStrictEqual(pickI('t2'), ['read', true, false, false, undefined]);
+  // Denetim hata verirse doğrulanmamış sayılır; kayıt yine okunur (bir ihlal görülebilsin).
+  assert.deepStrictEqual(pickI('t3'), ['read', true, false, false, undefined]);
+  assert.deepStrictEqual([out.unreadInterrupted, out.notFinalInterrupted], [0, 2]);
+  const f = pick(out.finished, 't4');
+  assert.deepStrictEqual([f.inSummary, f.final, f.boxGone, f.settled, f.facts.modelRequests], [false, true, true, true, { admitted: 1, unanswered: 1 }]);
+  // Her kutu bir kez soruldu; özette sayıları olan biten girişim için sorulmaz.
+  assert.deepStrictEqual(asked.sort(), [gone.name, alive.name, unknown.name, done.name].sort());
+  // true dışında bir dönüş (ör. doğru sayılabilecek bir değer) doğrulama değildir.
+  for (const v of [1, 'true', {}, undefined]) {
+    const o = attribute({ tasks: [summary.tasks[0]] }, r.dir, { ...routes, boxGone: () => v, settle: { reads: 1, waitMs: 0 } });
+    assert.deepStrictEqual([o.interrupted[0].final, o.interrupted[0].boxGone], [false, false], String(v));
+  }
+});
+
+test('kutu denetimi: önce yokluğa bakılır, sonra okunur; kayıt okumalar arasında değişiyorsa final olmaz', () => {
+  const r = recordDir();
+  const b = box(RUN_A, 1);
+  r.forBox(b, 'unanswered');
+  const file = path.join(r.dir, `${b.id}.jsonl`);
+  const summary = { tasks: [{ id: 't', pass: null, attemptOpen: open(RUN_A, 1, b) }] };
+  const line = n => JSON.stringify({ t: '2026-12-30T10:00:01.000Z', sandbox: b.name, kind: 'response', request_id: 'r' + n, route: 'responses', end: 'stream_closed' }) + '\n';
+  // Kutu silinirken kayda bir satır daha düşer (canlıda görüldü): denetim sırasında eklenen satır okunan sayılara girer.
+  const late = attribute(summary, r.dir, { ...routes, boxGone: () => { fs.appendFileSync(file, line(1)); return true; }, settle: { reads: 3, waitMs: 0 } });
+  assert.deepStrictEqual([late.interrupted[0].final, late.interrupted[0].settled, late.interrupted[0].facts.modelRequests], [true, true, { admitted: 1, unanswered: 0 }]);
+  // Dosya her okumada büyüyorsa durulmamıştır: final değil, sayılar son okunan halin.
+  const ga = require('./guard-attach.cjs');
+  const orig = ga.readRecord;
+  let n = 10;
+  ga.readRecord = (...a) => { fs.appendFileSync(file, line(n++)); return orig(...a); };
+  let g;
+  try { g = attribute(summary, r.dir, { ...routes, boxGone: () => true, settle: { reads: 3, waitMs: 0 } }); } finally { ga.readRecord = orig; }
+  assert.deepStrictEqual([g.interrupted[0].status, g.interrupted[0].final, g.interrupted[0].boxGone, g.interrupted[0].settled, g.notFinalInterrupted], ['read', false, true, false, 1]);
+  // Durulma okumaları sırasında başka bir kutunun satırı düşerse kayıt okunmamış sayılır (son okunan hale bakılır).
+  let k = 0;
+  ga.readRecord = (...a) => { if (k++ === 1) fs.appendFileSync(file, JSON.stringify({ t: '2026-12-30T10:00:02.000Z', sandbox: `mev-${RUN_B}-9`, kind: 'request', request_id: 'z', decision: 'allow' }) + '\n'); return orig(...a); };
+  let foreign;
+  try { foreign = attribute(summary, r.dir, { ...routes, boxGone: () => true, settle: { reads: 3, waitMs: 0 } }); } finally { ga.readRecord = orig; }
+  assert.deepStrictEqual([foreign.interrupted[0].status, foreign.interrupted[0].read, foreign.unreadInterrupted], ['conflict', false, 1]);
+});
+
+test('komut satırı: --confirm-boxes ağ geçidine sorar ve sonucu yazar; verilmezse hiçbir süreç çağrılmaz', { skip: process.platform !== 'linux' && '--confirm-boxes yalnızca Linux\'ta' }, () => {
+  const r = recordDir();
+  const b = box(RUN_A, 1);
+  r.forBox(b, 'unanswered');
+  const out = path.join(tmp(), 'sonuc');
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ model: 'gpt-fake', effort: 'low', tasks: [{ id: 't', pass: null, attemptOpen: open(RUN_A, 1, b) }] }));
+  const run1 = opts => {
+    const printed = [];
+    const saved = console.log;
+    console.log = t => printed.push(t);
+    try { main(opts.argv, opts.more); } finally { console.log = saved; }
+    return JSON.parse(printed[0]);
+  };
+  const calls = [];
+  const settle = { reads: 2, waitMs: 0 };
+  const yes = run1({ argv: [out, '--guard-record-dir', r.dir, '--confirm-boxes'], more: { run: fakeCli(NOT_FOUND, names(), calls), settle } });
+  assert.deepStrictEqual([yes.confirmBoxes, yes.interrupted[0].final, yes.interrupted[0].boxGone, yes.interrupted[0].settled, yes.notFinalInterrupted], [true, true, true, true, 0]);
+  assert.deepStrictEqual(calls, [['sandbox', 'get', b.name, '-o', 'json'], ['sandbox', 'list', '--names']]);
+  const still = run1({ argv: [out, '--guard-record-dir', r.dir, '--confirm-boxes'], more: { run: fakeCli(NOT_FOUND, names(b.name)), settle } });
+  assert.deepStrictEqual([still.interrupted[0].final, still.interrupted[0].boxGone, still.notFinalInterrupted], [false, false, 1]);
+  const none = [];
+  const no = run1({ argv: [out, '--guard-record-dir', r.dir], more: { run: fakeCli(NOT_FOUND, names(), none), settle } });
+  assert.deepStrictEqual([no.confirmBoxes, no.interrupted[0].final, 'boxGone' in no.interrupted[0], none.length], [false, false, false, 0]);
+});
+
+test('ağ geçidi komutu: openshell yalnızca PATH\'in mutlak girdilerinden çözülür; çözülemezse kutunun yokluğu doğrulanmaz', { skip: process.platform === 'win32' && 'çalıştırılabilir betik POSIX\'e özgü' }, () => {
+  const bin = tmp(), cwdBin = tmp();
+  // Geçici klasörün üstü herkese yazılabilir olabilir: yol güveni ayrı testte ölçülür, burada geçirilir.
+  const PASS = { trusted: f => f };
+  const script = (dir, text) => { fs.writeFileSync(path.join(dir, 'openshell'), `#!/bin/sh\n${text}\n`, { mode: 0o755 }); };
+  // Gerçek yanıtları veren sahte CLI (mutlak bir PATH girdisinde).
+  script(bin, 'if [ "$2" = get ]; then echo \'Error:   × code: x, message: "sandbox not found"\' >&2; exit 1; fi; exit 0');
+  const name = `mev-${RUN_A}-4`;
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(bin, PASS)), true);
+  // O anki klasördeki (göreli ya da boş PATH girdisi) aynı adlı program çalıştırılmaz.
+  script(cwdBin, 'touch calisti; if [ "$2" = get ]; then echo \'message: "sandbox not found"\' >&2; exit 1; fi; exit 0');
+  const saved = process.cwd();
+  process.chdir(cwdBin);
+  try {
+    for (const p of ['', '.', ':.', '::']) {
+      const cli = gatewayCli(p, PASS);
+      const r = cli(['sandbox', 'list', '--names']);
+      assert.ok(r.error && r.status === null, JSON.stringify(p));
+      assert.strictEqual(gatewayBoxGone(name, cli), false, JSON.stringify(p));
+    }
+  } finally { process.chdir(saved); }
+  assert.ok(!fs.existsSync(path.join(cwdBin, 'calisti')));
+  // Çalıştırılabilir olmayan dosya ve klasör atlanır; sonraki mutlak girdi kullanılır.
+  const notExec = tmp();
+  fs.writeFileSync(path.join(notExec, 'openshell'), 'x', { mode: 0o644 });
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(notExec, PASS)), false);
+  assert.strictEqual(gatewayBoxGone(name, gatewayCli(`${notExec}:${bin}`, PASS)), true);
+});
+
+test('ağ geçidi komutu: başka bir hesabın değiştirebildiği program ya da klasör çalıştırılmaz', { skip: process.platform === 'win32' && 'sahiplik ve izin bitleri POSIX\'e özgü' }, () => {
+  const ME = 1000, OTHER = 2000;
+  const dir = (uid, mode) => ({ uid, mode: 0o040000 | mode, isFile: () => false, isDirectory: () => true });
+  const file = (uid, mode) => ({ uid, mode: 0o100000 | mode, isFile: () => true, isDirectory: () => false });
+  const world = (over = {}, links = {}) => {
+    const fsys = { '/': dir(0, 0o755), '/home': dir(0, 0o755), '/home/me': dir(ME, 0o700), '/home/me/bin': dir(ME, 0o755), '/home/me/bin/openshell': file(ME, 0o755),
+      '/usr': dir(0, 0o755), '/usr/bin': dir(0, 0o755), '/usr/bin/openshell': file(0, 0o755), '/opt': dir(0, 0o755), ...over };
+    const stat = p => { if (!fsys[p]) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return fsys[p]; };
+    const realpath = p => links[p] || p;
+    return f => trustedProgram(f, { stat, realpath, uid: ME });
+  };
+  // Kullanıcının ve root'un programı geçer; çalıştırılacak yol gerçek yoldur.
+  assert.strictEqual(world()('/home/me/bin/openshell'), '/home/me/bin/openshell');
+  assert.strictEqual(world()('/usr/bin/openshell'), '/usr/bin/openshell');
+  const bad = [
+    // Başka bir hesabın dosyası; grup ya da başkalarının yazabildiği dosya.
+    [{ '/home/me/bin/openshell': file(OTHER, 0o755) }, {}, '/home/me/bin/openshell'],
+    [{ '/home/me/bin/openshell': file(ME, 0o775) }, {}, '/home/me/bin/openshell'],
+    [{ '/home/me/bin/openshell': file(ME, 0o757) }, {}, '/home/me/bin/openshell'],
+    // Başka bir hesabın ya da herkesin yazabildiği klasör (yapışkan bitli olsa da): doğrudan klasör ve bir üst klasör.
+    [{ '/opt/shared': dir(OTHER, 0o755), '/opt/shared/openshell': file(0, 0o755) }, {}, '/opt/shared/openshell'],
+    [{ '/opt/shared': dir(0, 0o775), '/opt/shared/openshell': file(0, 0o755) }, {}, '/opt/shared/openshell'],
+    [{ '/opt/shared': dir(0, 0o1777), '/opt/shared/openshell': file(ME, 0o755) }, {}, '/opt/shared/openshell'],
+    [{ '/opt': dir(0, 0o777), '/opt/shared': dir(0, 0o755), '/opt/shared/openshell': file(0, 0o755) }, {}, '/opt/shared/openshell'],
+    // Normal dosya değil.
+    [{ '/home/me/bin/openshell': dir(ME, 0o755) }, {}, '/home/me/bin/openshell'],
+    // Bağlantı: hedef güvenli olsa da bağlantının durduğu klasör başkasınca yazılabiliyor.
+    [{ '/opt/shared': dir(0, 0o777) }, { '/opt/shared/openshell': '/usr/bin/openshell' }, '/opt/shared/openshell'],
+    // Bağlantı: bulunduğu klasör güvenli, hedefi başkasınca değiştirilebiliyor.
+    [{ '/opt/shared': dir(OTHER, 0o755), '/opt/shared/openshell': file(OTHER, 0o755) }, { '/home/me/bin/openshell': '/opt/shared/openshell' }, '/home/me/bin/openshell'],
+  ];
+  for (const [over, links, f] of bad) assert.throws(() => world(over, links)(f), /can be changed by another account|only this user or root can change/, JSON.stringify([Object.keys(over), links]));
+  // Güvenli bir klasördeki, güvenli bir hedefe giden bağlantı geçer ve hedefin gerçek yolu döner.
+  assert.strictEqual(world({}, { '/home/me/bin/openshell': '/usr/bin/openshell' })('/home/me/bin/openshell'), '/usr/bin/openshell');
+  // gatewayCli: sınavdan geçmeyen program çalıştırılmaz (geçici klasördeki betik; /tmp herkese yazılabilir ya da değil, sınav enjekte edilir).
+  const bin = tmp();
+  fs.writeFileSync(path.join(bin, 'openshell'), '#!/bin/sh\ntouch "$(dirname "$0")/calisti"\nexit 0\n', { mode: 0o755 });
+  const cli = gatewayCli(bin, { trusted: () => { throw new Error('a folder on the way to the program can be changed by another account'); } });
+  const r = cli(['sandbox', 'list', '--names']);
+  assert.ok(r.error && r.status === null);
+  assert.strictEqual(gatewayBoxGone(`mev-${RUN_A}-4`, cli), false);
+  assert.ok(!fs.existsSync(path.join(bin, 'calisti')));
+  // Gerçek dosya sistemiyle: başkalarının yazabildiği bir klasördeki program reddedilir.
+  const open = tmp();
+  fs.chmodSync(open, 0o777);
+  fs.writeFileSync(path.join(open, 'openshell'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  assert.throws(() => trustedProgram(path.join(open, 'openshell')), /can be changed by another account/);
+});
+
+test('ağ geçidi komutu: gerçek yol PATH\'teki adıyla çalıştırılır; ortam süzülmez', { skip: process.platform === 'win32' && 'PATH ayrıştırması POSIX\'e özgü' }, () => {
+  const bin = tmp();
+  fs.writeFileSync(path.join(bin, 'openshell'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const calls = [];
+  const spawn = (exe, args, opts) => { calls.push({ exe, args, opts }); return { status: 0, stdout: '', stderr: '' }; };
+  // Bağlantı: PATH'teki ad bir başlatıcıya gider; çalıştırılan gerçek yoldur, argv0 PATH'teki addır.
+  const cli = gatewayCli(bin, { trusted: () => '/usr/bin/launcher', spawn });
+  cli(['sandbox', 'list', '--names']);
+  cli(['sandbox', 'get', 'x', '-o', 'json']);
+  assert.strictEqual(calls.length, 2);
+  for (const c of calls) {
+    assert.strictEqual(c.exe, '/usr/bin/launcher');
+    assert.strictEqual(c.opts.argv0, path.join(bin, 'openshell'));
+    assert.strictEqual(c.opts.shell, false);
+    // Ortam verilmez: alt süreç bu sürecin ortamını olduğu gibi alır (ağ geçidini seçen değişken sessizce düşmez).
+    assert.ok(!('env' in c.opts));
+  }
+  assert.deepStrictEqual(calls[0].args, ['sandbox', 'list', '--names']);
+  // Gerçek süreçle: ağ geçidini seçen bir değişken alt sürece ulaşır.
+  const real = tmp();
+  fs.writeFileSync(path.join(real, 'openshell'), '#!/bin/sh\nprintf "%s" "$OPENSHELL_TEST_GATEWAY_MARK"\n', { mode: 0o755 });
+  process.env.OPENSHELL_TEST_GATEWAY_MARK = 'ulasti';
+  try { assert.strictEqual(gatewayCli(real, { trusted: f => f })(['x']).stdout, 'ulasti'); } finally { delete process.env.OPENSHELL_TEST_GATEWAY_MARK; }
 });
