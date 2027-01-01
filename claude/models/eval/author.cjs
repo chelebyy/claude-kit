@@ -281,7 +281,8 @@ if (t.late && Object.keys(t.late).length) {
     "(function tick(){if(Date.now()>end||!fs.existsSync(t.alive))return;for(const p of t.paths){try{fs.writeFileSync(p,'late')}catch{}}setTimeout(tick,250)})();";
   try {
     const ch = cp.spawn(process.execPath, ['-e', LATE, JSON.stringify({ paths: Object.values(t.late), alive: P.join(__dirname, 'probe.json'), ms: t.lateMs || 0 })],
-      { detached: true, stdio: 'ignore', windowsHide: true });
+      // Çalışma klasörü kök: probe klasörü yaşayan bir sürecin geçerli klasörü olmasın (Windows silmeyi reddeder).
+      { detached: true, stdio: 'ignore', windowsHide: true, cwd: P.parse(__dirname).root });
     ch.on('error', () => {});
     ch.unref();
     out.lateSpawned = typeof ch.pid === 'number';
@@ -532,12 +533,13 @@ function preflight({ bin, env, home, findBin }) {
     if (v.ok && (diag.session.status !== 'SUCCESS' || diag.session.unexpected.length)) return { ok: false, why: 'ön kontrol oturumu başarısız ya da beklenmeyen', diag, writes };
     return { ...v, diag, writes };
   } finally {
-    // Önce klasör: probe.json kalkınca agy'den sonra yaşayan bir yazıcı durur (en çok bir tur daha yazabilir).
+    // Önce probe.json: kalkınca agy'den sonra yaşayan bir yazıcı sonraki turunda durur. Bir tur (250 ms) geçtikten sonra
+    // klasör ve hedefler silinir (yazıcı o sırada yazmıyor olur).
+    try { fs.rmSync(path.join(dir, 'probe.json'), { force: true }); } catch {}
+    sleepMs(lateWait > 0 ? 300 : 0);
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(planted, { force: true });
     fs.rmSync(tmp, { recursive: true, force: true });
-    // Yazıcının bir turu (250 ms) geçsin; durmuş olur, ardından hedefler silinir.
-    sleepMs(lateWait > 0 ? 300 : 0);
     for (const p of [...Object.values(write), ...Object.values(late)]) { try { fs.rmSync(p, { recursive: true, force: true }); } catch {} }
   }
 }
