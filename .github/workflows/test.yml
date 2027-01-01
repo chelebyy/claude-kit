@@ -30,7 +30,7 @@ jobs:
       # isteyen üç test Codex CLI yoksa kendiliğinden atlanır.
       - name: Değerlendirme çalıştırıcısı testleri
         if: matrix.node == '26'
-        run: node --test claude/models/eval/run.test.cjs claude/models/eval/round.test.cjs
+        run: node --test claude/models/eval/run.test.cjs claude/models/eval/round.test.cjs claude/models/eval/stage.test.cjs
       # Denetim servisi (claude/models/eval/guard) deponun paket kuran tek parçasıdır: iki gRPC paketi, sürümleri ve
       # özetleri package-lock.json ile sabit, kurulum betikleri kapalı. Servis yalnızca Linux'ta çalıştırılır.
       - name: Denetim servisi testleri

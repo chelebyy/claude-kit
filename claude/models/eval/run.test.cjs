@@ -1606,6 +1606,28 @@ test('görev seti kimliği: Node\'da hesaplanan içerik özeti; sonuç kökü ve
   }
 });
 
+// Yazarı güvenilmeyen setin özeti yalnızca çalıştırıcının kopyasından hesaplanır (stage.cjs; kopyanın kendi testleri
+// stage.test.cjs'te).
+test('ortam kaydı: yazarı güvenilmeyen canlı set özetlenmez; kopyanın özeti değişmemiş setin özetiyle aynıdır', { skip: process.platform !== 'linux' && 'kopya yalnızca Linux\'ta yapılır' }, () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-envstage-')));
+  const set = path.join(root, 'set');
+  fs.mkdirSync(path.join(set, 't1', 'fixture'), { recursive: true });
+  fs.writeFileSync(path.join(set, 't1', 'task.json'), '{"id":"t1"}');
+  fs.writeFileSync(path.join(set, 't1', 'fixture', 'x.js'), '1;');
+  testHooks.gitRun = () => ({ status: 0, stdout: 'f'.repeat(40) + '\n', stderr: '' });
+  const { stageUntrustedSet } = require('./stage.cjs');
+  const s = stageUntrustedSet(set, { tmpParent: root });
+  try {
+    const plain = runModule.runEnvironment(args, set, root + '-results').taskSet.digest;
+    assert.throws(() => runModule.runEnvironment({ ...args, untrusted: true }, set, root + '-results'), /yalnızca çalıştırıcının kopyasından/);
+    assert.strictEqual(runModule.runEnvironment({ ...args, untrusted: true }, s.dir, root + '-results', { staged: true }).taskSet.digest, plain);
+  } finally {
+    s.cleanup();
+    delete testHooks.gitRun;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('ortam kaydı: görev seti klasöründe git çalıştırılmaz; çalıştırıcının commit\'i yalnızca kendi klasöründe rev-parse ile okunur', () => {
   const tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-set-'));
   const calls = [];
@@ -4818,9 +4840,9 @@ test('kilitli bölüm, yazarı güvenilmeyen set: kökteki girdi sayısı ve oku
   } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
 });
 
-// Yazarı güvenilmeyen set yalnızca OpenShell arka ucuyla koşulur; o arka uç macOS'ta yoktur ve komut orada daha
-// argümanlarda reddedilir (kök denetimine varmadan).
-test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kimliği taşımaz', { skip: process.platform === 'darwin' && 'OpenShell arka ucu macOS\'ta yok' }, () => {
+// Yazarı güvenilmeyen set yalnızca OpenShell arka ucuyla ve yalnızca Linux'ta koşulur (çalıştırıcının kopyası, stage.cjs);
+// macOS'ta komut daha argümanlarda, Windows'ta kopyadan önce reddedilir.
+test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kimliği taşımaz', { skip: process.platform !== 'linux' && 'yazarı güvenilmeyen set yalnızca Linux\'ta koşulur (çalıştırıcının kopyası)' }, () => {
   const s = reviewSet(['foo', 'foo.run2']);
   try {
     const cli = (...extra) => s.cli('--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '2', ...extra);
@@ -4834,4 +4856,55 @@ test('kilitli bölüm, yazarı güvenilmeyen set: çakışma iletisi görev kiml
     const one = s.cli('--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '1', '--task', 'foo');
     assert.strictEqual(one.status, 0, one.stderr);
   } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+// Yazarı güvenilmeyen set koşunun başında çalıştırıcının kopyasına alınır; görevler o kopyadan okunur. Kopyadan sonra canlı
+// klasörde yapılan değişiklik koşuya ulaşmaz ve kopya koşu bitince silinir.
+test('yazarı güvenilmeyen set: koşu çalıştırıcının kopyasından okur, canlı klasördeki sonraki değişiklik koşuya ulaşmaz, kopya silinir', { skip: process.platform !== 'linux' && 'kopya yalnızca Linux\'ta yapılır' }, () => {
+  const s = reviewSet(['foo', 'bar']);
+  const registry = path.join(s.root, 'registry.json');
+  fs.writeFileSync(registry, JSON.stringify({ codex: {} }));
+  let staged = null;
+  const out = [];
+  const log = console.log;
+  testHooks.registryPath = registry;
+  testHooks.afterStage = dir => {
+    staged = dir;
+    fs.rmSync(path.join(s.tasks, 'bar', 'prompt.md'));
+    fs.writeFileSync(path.join(s.tasks, 'foo', 'prompt.md'), 'CANLI KLASORDE SONRADAN YAZILDI');
+  };
+  try {
+    const a = runModule.parseArgs(['--model', 'claude-haiku-5-5', '--effort', 'low', '--dry-run', '--tasks', s.tasks, '--results', s.results,
+      '--split', 'frozen', '--untrusted', '--backend', 'openshell', '--openshell-image', 'localhost/model-eval-test:1', '--repeats', '1']);
+    console.log = (...x) => out.push(x.join(' '));
+    runModule.mainRun(a);
+  } finally {
+    console.log = log;
+    delete testHooks.afterStage;
+    delete testHooks.registryPath;
+  }
+  try {
+    assert.ok(staged && !staged.startsWith(s.root + path.sep), 'kopya setin dışında');
+    assert.ok(!fs.existsSync(staged), 'kopya silindi');
+    const text = out.join('\n');
+    // bar'ın istemi canlı klasörde silindi: koşu canlı klasörden okusaydı bütün bölümü koşan çalıştırma dururdu.
+    assert.match(text, /"bar"/);
+    assert.ok(!text.includes('CANLI KLASORDE'), 'sonradan yazılan istem koşuya girmedi');
+    assert.ok(!text.includes(staged), 'çıktı kopyanın yolunu taşımaz ya da taşısa da kopya silinmiştir');
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('yazarı güvenilmeyen set: decoys anahtarları fixture/ dışına çıkamaz', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-decoys-')));
+  try {
+    fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(root, 'fix-pagination'), { recursive: true });
+    const f = path.join(root, 'fix-pagination', 'task.json');
+    const t = JSON.parse(fs.readFileSync(f, 'utf8'));
+    for (const bad of ['../../../etc/passwd', '/etc/passwd', 'a/../../x', 'a\\..\\x', './x', '']) {
+      fs.writeFileSync(f, JSON.stringify({ ...t, decoys: { [bad]: [[1, 1]] } }));
+      assert.throws(() => runModule.loadTasks(undefined, undefined, root), /decoys anahtarları/, JSON.stringify(bad));
+    }
+    fs.writeFileSync(f, JSON.stringify({ ...t, decoys: { 'src/x.js': [[1, 1]] } }));
+    assert.strictEqual(runModule.loadTasks(undefined, undefined, root).length, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

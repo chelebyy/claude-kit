@@ -17,6 +17,7 @@ const { spawnSync } = require('child_process');
 const runModule = require('./run.cjs');
 const { OpenShellSession, readTree } = require('./openshell.cjs');
 const { stemProblem } = require('./stems.cjs');
+const { stageUntrustedSet } = require('./stage.cjs');
 
 // Bir görevin çıktı satırı. Yazarı güvenilmeyen sette içeriksizdir: yalnızca kimlik, sonuç ve düşülen aşamanın adı (bu
 // dosyadaki sabit adlardan biri); doğrulayıcı notları, kontrol çıktısı ya da hata metni (yazarın metnini taşıyabilir) yazılmaz.
@@ -179,6 +180,13 @@ if (require.main === module) {
   // aşama ve sonuç; yazarın metni, doğrulayıcı notları ya da kontrol çıktısı yazılmaz).
   const untrusted = untrustedFlag || runModule.untrustedTaskSet(dir);
   if (untrusted && backend !== 'openshell') { console.error('yazarı güvenilmeyen görev seti yalnızca --backend openshell ile doğrulanır'); process.exit(2); }
+  // Yazarı güvenilmeyen set çalıştırıcıdaki gibi önce çalıştırıcıya ait bir kopyaya alınır (stage.cjs; yalnızca Linux) ve
+  // her dosya (görev tanımı, fixture, gizli, doğrulayıcı ve çözüm dosyaları) o kopyadan okunur; kopya sonunda silinir.
+  let staged = null;
+  if (untrusted) {
+    try { staged = stageUntrustedSet(dir, { rootEntries: runModule.UNTRUSTED_SET_LIMITS.entries, privateRoot: path.join(os.homedir(), runModule.PRIVATE_AUTHOR_DIR) }); } catch (e) { console.error(e.message); process.exit(2); }
+  }
+  const readDir = staged ? staged.dir : dir;
   let failed = 0;
   let session = null;
   try {
@@ -188,7 +196,7 @@ if (require.main === module) {
       console.log(`backend openshell: ${id.cli}, ${id.computeDriver.name} ${id.computeDriver.version}, image ${id.image.ref} (${id.image.id}), node ${id.imageTools.node}, ${id.imageTools.codex}`);
     }
     let tasks;
-    try { tasks = runModule.loadTasks(undefined, undefined, dir, null, { untrusted }); } catch (e) { if (!untrusted) throw e; console.log('FAIL load (task definition rejected)'); process.exitCode = 1; tasks = []; failed++; }
+    try { tasks = runModule.loadTasks(undefined, undefined, readDir, null, { untrusted }); } catch (e) { if (!untrusted) throw e; console.log('FAIL load (task definition rejected)'); process.exitCode = 1; tasks = []; failed++; }
     for (const t of tasks) {
       const stage = { name: 'definition' };
       try {
@@ -201,6 +209,7 @@ if (require.main === module) {
   } finally {
     // Silindiği doğrulanamayan bir sandbox doğrulamayı başarısız kılar.
     if (session) try { session.close(); } catch (e) { failed++; console.log(`FAIL cleanup: ${e.message}`); }
+    if (staged) staged.cleanup();
   }
   process.exit(failed ? 1 : 0);
 } else {
