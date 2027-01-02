@@ -413,7 +413,8 @@ class OpenShellSession {
   //      Codex adayı için), platform (testler; varsayılan process.platform), spawn (testler), stageRoot (testler: yerel
   //      klasör), toHost (testler), marginMs, deleteWaitMs, hiddenDir, resultsMax, startScript (depodaki başlatma betiği),
   //      guard (isteğe bağlı; yoksa hiçbir şey değişmez): { name (gateway'e kayıtlı denetim servisinin adı), rules
-  //      (guard-attach.cjs loadRules sonucu), recordDir (servisin kayıt klasörü) }, recordSettleMs (testler) }
+  //      (guard-attach.cjs loadRules sonucu), recordDir (servisin kayıt klasörü), recordOwner (isteğe bağlı: kaydın
+  //      sahibi olan servis hesabının kullanıcı kimliği; guard-attach.cjs recordDirState owner) }, recordSettleMs (testler) }
   // Hesap kimliği aday sandbox'ına birebir verilir (komut satırında değil: --env-from ile CLI'nin ortamından; WSL'de
   // WSLENV ile), kayıtlardan gizlenir ve sonuç kimliğine yalnızca izi (HMAC) yazılır.
   constructor(o) {
@@ -450,7 +451,7 @@ class OpenShellSession {
     if (o.guard && this.host !== 'linux') throw new Error('the guard option only applies on Linux (OpenShell and the guard service on the same machine)');
     this.guard = o.guard || null;
     // Kayıt klasörü burada bir kez daha sınanır ve kimliği saklanır: kayıt okunurken aynı klasör olmalıdır.
-    this.guardDir = this.guard ? guardAttach.recordDirState(this.guard.recordDir) : null;
+    this.guardDir = this.guard ? guardAttach.recordDirState(this.guard.recordDir, { owner: this.guard.recordOwner }) : null;
     if (this.guardDir && this.guardDir.problem) throw new Error('the guard record folder ' + this.guardDir.problem);
     this.guardPolicy = null;
     this.prof = null;
@@ -928,7 +929,9 @@ class OpenShellSession {
     // dosyası ya da profil uyuşmuyorsa çalıştırma burada, hiçbir aday sandbox'ı açılmadan durur.
     try { out.policies.candidate = sha256(policyText(this.candidatePolicy())); } catch (e) { fail(e.message); }
     // Denetim servisiyle ve servissiz ölçülen sonuçlar birbirine karışmaz: alan yalnızca servis bağlıyken vardır.
-    if (this.guard) out.guard = { middleware: this.guard.name, mode: this.guard.rules.mode, rulesDigest: this.guard.rules.digest, ruleSpecDigest: this.guard.rules.specDigest };
+    // recordOwner: kayıt ayrı bir hesabın mıydı (yoksa bu hesabın); ortam karşılaştırması sahibi farklı bir sonucu yeniden kullanmaz.
+    if (this.guard) out.guard = { middleware: this.guard.name, mode: this.guard.rules.mode, rulesDigest: this.guard.rules.digest, ruleSpecDigest: this.guard.rules.specDigest,
+      ...(this.guard.recordOwner !== undefined ? { recordOwner: this.guard.recordOwner } : {}) };
     const box = this.create('check', false, 600);
     try {
       if (box.error) fail(box.error);

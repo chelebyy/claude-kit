@@ -416,7 +416,7 @@ function buildServer({ grpc, loader, record, verify, pins = null, audience, log 
 function parseArgs(argv) {
   const a = { insecure: false };
   const names = { '--listen': 'listen', '--record-dir': 'recordDir', '--rules-dir': 'rulesDir', '--tls-cert': 'tlsCert', '--tls-key': 'tlsKey',
-    '--jwt-public-key': 'jwtKey', '--gateway-id': 'gatewayId', '--audience': 'audience', '--jwt-kid': 'kid' };
+    '--jwt-public-key': 'jwtKey', '--gateway-id': 'gatewayId', '--audience': 'audience', '--jwt-kid': 'kid', '--record-group': 'recordGroup' };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--insecure-local') { a.insecure = true; continue; }
     const k = names[argv[i]];
@@ -432,6 +432,11 @@ function parseArgs(argv) {
   if (a.insecure) { if (auth.some(k => a[k]) || a.kid) throw new Error('--insecure-local cannot be combined with TLS or token options'); }
   else if (!auth.every(k => a[k])) throw new Error('TLS and token options are all required (or pass --insecure-local for a local trial)');
   else if (!a.rulesDir) throw new Error('--rules-dir is required with TLS and token options (the pinned rules)');
+  // Okuma grubu: kaydı yöneten hesap bu grubun üyesi olarak okur (record.cjs readGroup). Ayrı hesapta (TLS kipi) zorunlu.
+  if (a.recordGroup !== undefined) {
+    if (!/^[1-9][0-9]{0,9}$/.test(a.recordGroup)) throw new Error('--record-group must be a numeric group id above 0');
+    a.recordGroup = Number(a.recordGroup);
+  } else if (!a.insecure) throw new Error('--record-group is required with TLS and token options (the record read group)');
   return a;
 }
 
@@ -448,7 +453,8 @@ function main(argv) {
   const log = msg => console.error(new Date().toISOString() + ' ' + NAME + ': ' + msg);
   // Kurallar kayıttan önce okunur: sabitlenmiş kuralı okunamayan servis kayıt klasörüne hiçbir şey yazmaz.
   const pins = a.rulesDir !== undefined ? loadPins(a.rulesDir) : null;
-  const record = openRecord(a.recordDir);
+  const record = openRecord(a.recordDir, { readGroup: a.recordGroup });
+  if (a.recordGroup !== undefined) log('record read group: ' + a.recordGroup);
   let verify = null;
   let creds;
   if (a.insecure) {

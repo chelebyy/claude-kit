@@ -464,17 +464,23 @@ test('TLS: sunucu sertifikasıyla bağlanılır, belirteç TLS üzerinden doğru
   assert.strictEqual(d.data.expected_audience, 'urn:guard');
 });
 
-test('komut satırı: yalnızca yerel adres; TLS ve belirteç seçenekleri ya da sabitlenmiş kural klasörü eksikse başlamaz', () => {
-  const full = ['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--tls-cert', 'c', '--tls-key', 'k', '--jwt-public-key', 'p', '--gateway-id', 'g', '--audience', 'a', '--rules-dir', '/r'];
+test('komut satırı: yalnızca yerel adres; TLS ve belirteç seçenekleri, sabitlenmiş kural klasörü ya da okuma grubu eksikse başlamaz', () => {
+  const full = ['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--tls-cert', 'c', '--tls-key', 'k', '--jwt-public-key', 'p', '--gateway-id', 'g', '--audience', 'a', '--rules-dir', '/r', '--record-group', '977'];
   assert.strictEqual(parseArgs(full).insecure, false);
   assert.strictEqual(parseArgs(full).rulesDir, '/r');
-  assert.throws(() => parseArgs(full.slice(0, -2)), /--rules-dir is required/);
+  assert.strictEqual(parseArgs(full).recordGroup, 977);
+  assert.throws(() => parseArgs(full.slice(0, -2)), /--record-group is required/);
+  assert.throws(() => parseArgs([...full.slice(0, -2), '--record-group', 'eval']), /numeric group id/);
+  for (const bad of ['0', '010', '-1']) assert.throws(() => parseArgs([...full.slice(0, -2), '--record-group', bad]), /numeric group id above 0/, bad);
+  assert.throws(() => parseArgs([...full.slice(0, -4), '--record-group', '977']), /--rules-dir is required/);
+  assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--insecure-local']).recordGroup, undefined);
+  assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--record-group', '5', '--insecure-local']).recordGroup, 5);
   assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--rules-dir', '/r', '--insecure-local']).rulesDir, '/r');
   assert.throws(() => parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--rules-dir', '', '--insecure-local']), /--rules-dir must not be empty/);
   assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--insecure-local']).insecure, true);
   assert.throws(() => parseArgs(['--listen', '0.0.0.0:5000', '--record-dir', '/x', '--insecure-local']), /--listen/);
   assert.throws(() => parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x']), /required/);
-  assert.throws(() => parseArgs(full.slice(0, -4)), /required/);
+  assert.throws(() => parseArgs(full.slice(0, -6)), /required/);
   assert.throws(() => parseArgs([...full, '--insecure-local']), /cannot be combined/);
   assert.throws(() => parseArgs(['--listen', '127.0.0.1:5000', '--insecure-local']), /record-dir/);
   assert.throws(() => parseArgs([...full, '--verbose']), /unknown/);

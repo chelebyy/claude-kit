@@ -3,7 +3,7 @@
 // 3. alt bölüm, 10. madde, "İstek kaydıyla"; 15. bölüm, 10. açık madde).
 //
 // Kullanım: node claude/models/eval/record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü>
-//           [--guard-rules <kural-dosyası>] [--confirm-boxes]
+//           [--guard-rules <kural-dosyası>] [--guard-record-owner <kullanıcı kimliği>] [--confirm-boxes]
 // Çıktı JSON'dur ve yerel yol taşımaz. Hiçbir dosya yazılmaz. --confirm-boxes verilmezse ağ ve alt süreç yoktur.
 //
 // --confirm-boxes (yalnızca Linux; OpenShell CLI PATH'te olmalı): burada okunan her kaydın kutusu için ağ geçidine o
@@ -215,7 +215,9 @@ function attribute(summary, recordDir, { modelRoutes = [], ruleDigest, dirState,
   };
   const attempts = attemptsOf(summary);
   const runIds = [...new Set(attempts.map(a => a.runId).filter(Boolean))].sort();
-  const listed = guardAttach.listRecords(recordDir);
+  // Kaydın sahibi olarak adı verilmiş hesap (recordDirState owner): her okuma onunla yapılır.
+  const recordOwner = dirState ? dirState.owner : undefined;
+  const listed = guardAttach.listRecords(recordDir, { owner: recordOwner });
   const strip = a => { const { mismatch, badBox, interrupted, recorded, ...rest } = a; return rest; };
   if (listed.problem) {
     const interrupted = attempts.filter(a => a.interrupted).map(a => ({ ...strip(a), status: listed.problem, read: false }));
@@ -223,7 +225,7 @@ function attribute(summary, recordDir, { modelRoutes = [], ruleDigest, dirState,
   }
   const owner = new Map(listed.files.map(f => [f.file, f.sandbox]));
   // Her bağlı girişimin dosyası (locate: önce kimlikten türeyen ad, yoksa sahibi o kutu olan tek dosya).
-  const located = attempts.map(a => (a.box ? guardAttach.locate(recordDir, a.box, listed) : null));
+  const located = attempts.map(a => (a.box ? guardAttach.locate(recordDir, a.box, listed, { owner: recordOwner }) : null));
   const fileOf = i => (located[i] && located[i].file ? path.basename(located[i].file) : null);
   const claims = new Map();
   attempts.forEach((a, i) => { const f = fileOf(i); if (f) claims.set(f, [...(claims.get(f) || []), i]); });
@@ -288,18 +290,22 @@ function attribute(summary, recordDir, { modelRoutes = [], ruleDigest, dirState,
 
 // run, settle: testler için (varsayılan: gerçek OpenShell CLI ve SETTLE_* değerleri).
 function main(argv, { run, settle } = {}) {
-  const usage = 'kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>] [--confirm-boxes]';
-  let dir, recordDir, rulesFile, confirm = false;
+  const usage = 'kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>] [--guard-record-owner <kullanıcı kimliği>] [--confirm-boxes]';
+  let dir, recordDir, rulesFile, ownerText, confirm = false;
   for (let i = 0; i < argv.length; i++) {
+    // Değer alan seçeneğin değeri eksikse hata: son argüman olarak değersiz verilen bir seçenek sessizce düşmesin.
+    if (['--guard-record-dir', '--guard-rules', '--guard-record-owner'].includes(argv[i]) && (argv[i + 1] === undefined || argv[i + 1].startsWith('--'))) throw new Error(usage);
     if (argv[i] === '--guard-record-dir') recordDir = argv[++i];
     else if (argv[i] === '--guard-rules') rulesFile = argv[++i];
+    else if (argv[i] === '--guard-record-owner') ownerText = argv[++i];
     else if (argv[i] === '--confirm-boxes') confirm = true;
     else if (argv[i].startsWith('--') || dir !== undefined) throw new Error(usage);
     else dir = argv[i];
   }
   if (dir === undefined || typeof recordDir !== 'string') throw new Error(usage);
   if (confirm && process.platform !== 'linux') throw new Error('--confirm-boxes yalnızca Linux\'ta kullanılır');
-  const state = guardAttach.recordDirState(recordDir);
+  if (ownerText !== undefined && !/^[1-9][0-9]{0,9}$/.test(ownerText)) throw new Error('--guard-record-owner servisin hesabının kullanıcı kimliği (0\'dan büyük bir sayı) olmalı');
+  const state = guardAttach.recordDirState(recordDir, { owner: ownerText === undefined ? undefined : Number(ownerText) });
   if (state.problem) throw new Error('--guard-record-dir: ' + state.problem);
   let summary;
   try { summary = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8')); } catch (e) { throw new Error('summary.json okunamadı (' + (e.code || 'JSON') + ')'); }

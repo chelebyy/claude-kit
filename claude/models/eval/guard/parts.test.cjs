@@ -687,3 +687,161 @@ test('sabitlenmiş kurallar: adı uyan bir FIFO açılışı bekletmez, reddedil
   assert.strictEqual(require('node:child_process').spawnSync('mkfifo', ['-m', '0644', fifo]).status, 0);
   assert.throws(() => loadPins(dir, { lstat: trustAbove(root) }), /not a regular, singly linked file/);
 });
+
+// --- Okuma grubu (record.cjs readGroup) ve ACL ---
+// setfacl yoksa ya da dosya sistemi ACL almıyorsa ACL testleri atlanır. ACL'de grup bitleri maskedir: adı verilmiş bir
+// kullanıcıya verilen yazma izni kipte grup yazma biti olarak görünür; denetimler bunu reddeder.
+const aclOk = (() => {
+  if (process.platform !== 'linux') return false;
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'guard-acl-'));
+  try {
+    const f = path.join(d, 'x');
+    fs.writeFileSync(f, '', { mode: 0o640 });
+    const r = require('node:child_process').spawnSync('setfacl', ['-m', 'u:nobody:rw', f]);
+    return r.status === 0 && (fs.statSync(f).mode & 0o020) !== 0;
+  } catch { return false; } finally { fs.rmSync(d, { recursive: true, force: true }); }
+})();
+const grantAcl = (p, perms) => assert.strictEqual(require('node:child_process').spawnSync('setfacl', ['-m', 'u:nobody:' + perms, p]).status, 0);
+const linuxOnly = { skip: process.platform !== 'linux' && 'okuma grubu yalnızca Linux (ACL getfacl ile denetlenir)' };
+const groupDir = () => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'guard-rgroup-'));
+  fs.chmodSync(root, 0o755);
+  const dir = path.join(root, 'rec');
+  fs.mkdirSync(dir);
+  fs.chmodSync(dir, 0o2750);
+  return { root, dir, gid: fs.statSync(dir).gid };
+};
+
+test('kayıt (okuma grubu): dosyalar umask ne olursa olsun 0640 ve klasörün grubunda; var olan 0600 dosya ve işaret dosyası da', linuxOnly, () => {
+  const { root, dir, gid } = groupDir();
+  fs.writeFileSync(path.join(dir, 'sb-old.jsonl'), '', { mode: 0o600 });
+  const old = process.umask(0o077);
+  try {
+    const rec = openRecord(dir, { readGroup: gid, lstat: trustAbove(root) });
+    rec.write('sb-1', { kind: 'request', decision: 'deny' });
+    rec.write('sb-old', { kind: 'request', decision: 'deny' });
+    rec.noteDropped('sb-2', 'response');
+  } finally { process.umask(old); }
+  for (const f of ['sb-1.jsonl', 'sb-old.jsonl', 'dropped.log']) {
+    const st = fs.statSync(path.join(dir, f));
+    assert.deepStrictEqual([f, st.mode & 0o7777, st.gid], [f, 0o640, gid]);
+  }
+  assert.strictEqual(fs.statSync(dir).mode & 0o7777, 0o2750);
+});
+
+test('kayıt (okuma grubu): klasörü servis yaratmaz; setgid olmayan, başka gruplu, grubu yazabilen ya da başkalarına açık klasör ve güvenilmeyen üst klasör reddedilir', linuxOnly, () => {
+  const { root, dir, gid } = groupDir();
+  const o = { readGroup: gid, lstat: trustAbove(root) };
+  const missing = path.join(root, 'yok');
+  assert.throws(() => openRecord(missing, o), /must already exist/);
+  assert.ok(!fs.existsSync(missing));
+  assert.throws(() => openRecord(dir, { ...o, readGroup: gid + 1 }), /does not have the read group/);
+  assert.throws(() => openRecord(dir, { ...o, readGroup: -1 }), /group id/);
+  for (const [mode, re] of [[0o750, /setgid/], [0o2770, /writable by its group/], [0o2755, /open to others/]]) {
+    fs.chmodSync(dir, mode);
+    assert.throws(() => openRecord(dir, o), re, mode.toString(8));
+  }
+  fs.chmodSync(dir, 0o2750);
+  openRecord(dir, o);
+  // Grubunca ya da herkesçe yazılabilen üst klasör (yapışkan bit ayrıcalık tanımaz) ve bağlantılı yol.
+  const loose = path.join(root, 'loose');
+  fs.mkdirSync(loose);
+  fs.chmodSync(loose, 0o1777);
+  fs.mkdirSync(path.join(loose, 'rec'));
+  fs.chmodSync(path.join(loose, 'rec'), 0o2750);
+  assert.throws(() => openRecord(path.join(loose, 'rec'), o), /writable by its group or by others/);
+  fs.symlinkSync(root, path.join(root, 'link'));
+  assert.throws(() => openRecord(path.join(root, 'link', 'rec'), o), /symbolic link/);
+});
+
+test('kayıt (okuma grubu): grubu okuma grubu olmayan dosyaya yazılmaz', linuxOnly, () => {
+  const { root, dir, gid } = groupDir();
+  const rec = openRecord(dir, { readGroup: gid, lstat: trustAbove(root) });
+  const real = rec.io.fstatSync;
+  rec.io.fstatSync = fd => { const st = real(fd); return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { gid: gid + 1 }); };
+  assert.throws(() => rec.write('sb-3', { kind: 'request', decision: 'deny' }), /read group/);
+  assert.throws(() => rec.noteDropped('sb-3', 'response'), /read group/);
+});
+
+test('ACL: kayıt klasörüne ve sabitlenmiş kural dosyasına adı verilmiş bir kullanıcıya verilen yazma izni reddedilir', { skip: !aclOk && 'setfacl yok ya da ACL desteklenmiyor' }, () => {
+  const { root, dir, gid } = groupDir();
+  grantAcl(dir, 'rwx');
+  assert.throws(() => openRecord(dir, { readGroup: gid, lstat: trustAbove(root) }), /writable by its group/);
+  const pins = pinDir();
+  const name = writePin(pins.dir, pinSpec);
+  loadPins(pins.dir, { lstat: trustAbove(pins.root) });
+  grantAcl(path.join(pins.dir, name), 'rw');
+  assert.throws(() => loadPins(pins.dir, { lstat: trustAbove(pins.root) }), /writable by its group or by others/);
+  fs.chmodSync(path.join(pins.dir, name), 0o644);
+  loadPins(pins.dir, { lstat: trustAbove(pins.root) });
+  grantAcl(pins.dir, 'rwx');
+  assert.throws(() => loadPins(pins.dir, { lstat: trustAbove(pins.root) }), /writable by its group or by others/);
+});
+
+test('kayıt (okuma grubu): sondaki ya da çift bölüyle verilen bağlantı, normalleştirilmemiş yol ve grubun okuyamadığı klasör reddedilir', linuxOnly, () => {
+  const { root, dir, gid } = groupDir();
+  const o = { readGroup: gid, lstat: trustAbove(root) };
+  // Bağlantının hedefi herkesçe yazılabilen bir klasörün altında: sondaki bölüyle lstat hedefi görür, üst klasör
+  // denetimi de bağlantının yazılı yolunu yürür.
+  const loose = path.join(root, 'loose');
+  fs.mkdirSync(loose);
+  fs.chmodSync(loose, 0o777);
+  const target = path.join(loose, 'rec');
+  fs.mkdirSync(target);
+  fs.chmodSync(target, 0o2750);
+  fs.symlinkSync(target, path.join(root, 'link'));
+  for (const p of [path.join(root, 'link') + '/', path.join(root, 'link') + '//', root + '//rec', path.join(root, 'rec') + '/', root + '/loose/../rec']) {
+    assert.throws(() => openRecord(p, o), /normalised path/, p);
+  }
+  fs.symlinkSync(root, path.join(root, 'via'));
+  assert.throws(() => openRecord(path.join(root, 'via', 'rec'), o), /symbolic link/);
+  for (const mode of [0o2700, 0o2710, 0o2740]) {
+    fs.chmodSync(dir, mode);
+    assert.throws(() => openRecord(dir, o), /readable and searchable by the read group/, mode.toString(8));
+  }
+  fs.chmodSync(dir, 0o2750);
+  assert.throws(() => openRecord(dir, { ...o, readGroup: 0 }), /group id above 0/);
+  assert.throws(() => openRecord(dir, { ...o, aclCheck: () => 'sahte ACL' }), /sahte ACL/);
+  openRecord(dir, o);
+});
+
+test('kayıt (okuma grubu): var olan dosyalar açılışta 0640 yapılır; grubunca yazılabilen dosya açılışta da yazarken de reddedilir, kipi düzeltilmez', linuxOnly, () => {
+  const { root, dir, gid } = groupDir();
+  const o = { readGroup: gid, lstat: trustAbove(root) };
+  fs.writeFileSync(path.join(dir, 'sb-old.jsonl'), '{"kind":"request"}\n', { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'dropped.log'), '{"kind":"dropped","file":"sb-old","what":"response"}\n', { mode: 0o600 });
+  const rec = openRecord(dir, o);
+  for (const f of ['sb-old.jsonl', 'dropped.log']) assert.strictEqual(fs.statSync(path.join(dir, f)).mode & 0o7777, 0o640, f);
+  rec.write('sb-1', { kind: 'request', decision: 'deny' });
+  fs.chmodSync(path.join(dir, 'sb-1.jsonl'), 0o660);
+  assert.throws(() => rec.write('sb-1', { kind: 'request', decision: 'deny' }), /writable by its group/);
+  assert.strictEqual(fs.statSync(path.join(dir, 'sb-1.jsonl')).mode & 0o7777, 0o660);
+  assert.throws(() => openRecord(dir, o), /writable by its group/);
+  fs.chmodSync(path.join(dir, 'sb-1.jsonl'), 0o640);
+  fs.chmodSync(path.join(dir, 'dropped.log'), 0o666);
+  assert.throws(() => openRecord(dir, o), /writable by its group/);
+  fs.chmodSync(path.join(dir, 'dropped.log'), 0o640);
+  fs.symlinkSync(path.join(dir, 'sb-1.jsonl'), path.join(dir, 'sb-link.jsonl'));
+  assert.throws(() => openRecord(dir, o), /could not be opened \(ELOOP\)/);
+});
+
+test('ACL (okuma grubu): klasöre ya da dosyaya verilen okuma izni ve varsayılan ACL bekçiyi başlatmaz (getfacl)', { skip: !aclOk && 'setfacl yok ya da ACL desteklenmiyor' }, () => {
+  for (const [what, grant] of [['klasör', d => grantAcl(d, 'r-x')], ['dosya', d => { fs.writeFileSync(path.join(d, 'sb-1.jsonl'), '', { mode: 0o640 }); grantAcl(path.join(d, 'sb-1.jsonl'), 'r'); }],
+    ['varsayılan', d => assert.strictEqual(require('node:child_process').spawnSync('setfacl', ['-d', '-m', 'u:nobody:r', d]).status, 0)]]) {
+    const { root, dir, gid } = groupDir();
+    const o = { readGroup: gid, lstat: trustAbove(root) };
+    openRecord(dir, o);
+    grant(dir);
+    assert.strictEqual(fs.statSync(dir).mode & 0o7777, 0o2750, what);
+    assert.throws(() => openRecord(dir, o), /extended POSIX ACL/, what);
+  }
+});
+
+test('kayıt (okuma grubu): eski biçimli kutu işareti (.dropped) de açılışta denetlenir ve 0640 yapılır', linuxOnly, () => {
+  const { root, dir, gid } = groupDir();
+  fs.writeFileSync(path.join(dir, 'sb-old.dropped'), 'x\n', { mode: 0o600 });
+  openRecord(dir, { readGroup: gid, lstat: trustAbove(root) });
+  assert.strictEqual(fs.statSync(path.join(dir, 'sb-old.dropped')).mode & 0o7777, 0o640);
+  fs.chmodSync(path.join(dir, 'sb-old.dropped'), 0o660);
+  assert.throws(() => openRecord(dir, { readGroup: gid, lstat: trustAbove(root) }), /writable by its group/);
+});

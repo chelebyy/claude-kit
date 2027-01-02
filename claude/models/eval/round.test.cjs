@@ -1058,3 +1058,15 @@ test('denetim servisi: --guard-pins yeniden kullanılan koşunun kuralını sabi
     assert.ok(!fs.existsSync(out));
   } finally { u.done(); }
 });
+
+test('denetim servisi: guardRecordOwner kaydın sahibi olan hesabın kimliğidir ve run.cjs --guard-record-owner olarak geçer', { skip: process.platform === 'win32' && 'POSIX kimlikleri' }, () => {
+  const t = guardSetup();
+  try {
+    const bad = (more, re) => { t.write(t.withRules([CLAUDE]), more); assert.throws(() => goGuard(t), re); };
+    for (const v of [0, -1, 1.5, '1000', true]) bad({ ...t.more, guardRecordOwner: v }, /manifest\.guardRecordOwner/);
+    // Değer run.cjs'in denetimine ulaşır: bu klasörün sahibi o kimlik değildir; bu hesabın kimliği de sahip olamaz.
+    bad({ ...t.more, guardRecordOwner: 2147480001 }, /runs\[0\]: --guard-record-dir: must belong to the named record owner/);
+    bad({ ...t.more, guardRecordOwner: process.getuid() }, /runs\[0\]: --guard-record-dir: the record owner must be another account/);
+    assert.deepStrictEqual(calls(t), [], 'hiçbir koşu başlamamalı');
+  } finally { t.done(); }
+});
