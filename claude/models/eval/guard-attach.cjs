@@ -317,10 +317,11 @@ function ownerOf(file, owner) {
 // Kayıt klasöründeki bütün kayıt dosyaları (<ad>.jsonl) ve sahipleri: { files: [{ file, sandbox }] }; sandbox, sahibi
 // okunamayan dosyada undefined. Dosya adları sıralıdır. Klasör okunamıyorsa ya da dosya sayısı sınırı aşıyorsa
 // { problem } (unreadable, too_many_files): eksik bir liste "başka kayıt yok" diye okunmasın.
-function listRecords(dir, { owner } = {}) {
+// maxFiles (isteğe bağlı): SCAN_MAX_FILES'tan küçük bir dosya sayısı sınırı (okuyanın bayt bütçesi için).
+function listRecords(dir, { owner, maxFiles = SCAN_MAX_FILES } = {}) {
   let names;
   try { names = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl')).sort(); } catch { return { problem: 'unreadable' }; }
-  if (names.length > SCAN_MAX_FILES) return { problem: 'too_many_files' };
+  if (names.length > Math.min(SCAN_MAX_FILES, maxFiles)) return { problem: 'too_many_files' };
   return { files: names.map(n => ({ file: n, sandbox: ownerOf(path.join(dir, n), owner) })) };
 }
 
@@ -343,7 +344,8 @@ const bump = (map, key, cap = 32) => {
 // folder_changed). dirState (isteğe bağlı): recordDirState'in daha önce döndürdüğü kimlik; verilirse klasör yeniden
 // sınanır ve aynı klasör değilse kayıt okunmaz.
 // owner: recordDirState owner; dirState verildiyse onunki kullanılır.
-function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, owner: given }) {
+// listed (isteğe bağlı): listRecords'un bu klasör için döndürdüğü liste; verilirse klasör yeniden taranmaz.
+function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, owner: given, listed }) {
   const owner = dirState ? dirState.owner : given;
   if (dirState) {
     const now = recordDirState(dir, { owner: dirState.owner, uid: dirState.uid, lstat: dirState.lstat });
@@ -351,7 +353,7 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, own
     // Bundan sonraki her okuma denetlenen yolun kendisiyle yapılır.
     dir = now.path;
   }
-  const at = locate(dir, { id, name }, undefined, { owner });
+  const at = locate(dir, { id, name }, listed, { owner });
   if (at.problem) {
     // Kayıt dosyası yoksa da işaret okunur: klasör ya da dosya sayısı doluyken ilk satırı yazılamayan bir kutunun
     // dosyası hiç açılmaz, eksikliği yalnızca ortak işaret dosyasında görünür (kimliğinden türeyen dosya adıyla).
@@ -453,4 +455,5 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, own
   return out;
 }
 
-module.exports = { ENTRY, NAME_RE, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, locate, listRecords, canon };
+module.exports = { ENTRY, NAME_RE, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, locate, listRecords, canon,
+  readPlain, parseLine, markerFacts, recordBase, RECORD_MAX, FIRST_LINE_MAX, SCAN_MAX_FILES };
