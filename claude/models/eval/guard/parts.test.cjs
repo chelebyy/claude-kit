@@ -530,3 +530,49 @@ test('kayıt: işaretler tek dosyadadır; dolunca bir kez taşma yazılır ve so
   openRecord(dir, { markerBytes: 2000 }).noteDropped('gercek', 'request');
   assert.strictEqual(fs.statSync(marker).size, size);
 });
+
+test('kayıt: işaret satırı yarım yazılırsa geri alınır ve taşma durumu tutulmaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { markerBytes: 2000 });
+  rec.noteDropped('sb-1', 'response');
+  const marker = path.join(dir, 'dropped.log');
+  const before = fs.readFileSync(marker, 'utf8');
+  const real = rec.io.writeSync;
+  rec.io.writeSync = (fd, buf, off, len) => real(fd, buf, off, Math.min(len, 5)) && 0;
+  assert.throws(() => rec.noteDropped('sb-2', 'request'), /short write/);
+  assert.strictEqual(fs.readFileSync(marker, 'utf8'), before, 'yarım satır kalmaz');
+  rec.io.writeSync = real;
+  // Taşma satırı yazılamadıysa taşma tutulmaz: sonraki çağrı yine yazar.
+  for (let i = 0; i < 100; i++) { try { rec.noteDropped('sahte-' + i, 'request'); } catch { /* yok */ } }
+  const lines = fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.strictEqual(lines.filter(l => l.kind === 'overflow').length, 1);
+});
+
+test('kayıt: karşılığı olmayan bir yanıt, öteki kutuların bekleyen yanıtlarına ayrılan yeri kullanamaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { maxFileBytes: 4000, responseLineBytes: 300, maxTotalBytes: 2000 });
+  rec.write('b', { kind: 'request', decision: 'allow' });
+  // Klasörü, b'nin bekleyen yanıtının yeri kalacak kadar doldur.
+  for (let i = 0; i < 30; i++) { try { rec.write('a', { kind: 'request', decision: 'deny', pad: 'x'.repeat(60) }); } catch { break; } }
+  assert.throws(() => rec.write('a', { kind: 'response', pad: 'y'.repeat(100) }), e => e.code === 'RECORD_FULL');
+  rec.write('b', { kind: 'response', pad: 'y'.repeat(100) });
+});
+
+test('kayıt: yeni dosyaya sığmayan ilk satır boş bir dosya bırakmaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { maxFileBytes: 1000, responseLineBytes: 300, maxFiles: 5 });
+  assert.throws(() => rec.write('buyuk', { kind: 'request', decision: 'allow', pad: 'x'.repeat(900) }), e => e.code === 'RECORD_FULL');
+  assert.ok(!fs.existsSync(path.join(dir, 'buyuk.jsonl')));
+});
+
+test('kayıt: sınırı aşan ya da düz olmayan işaret dosyasıyla servis başlamaz; bozuk satır taşma sayılır', () => {
+  const dir = path.join(tmp(), 'rec');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'dropped.log'), 'x'.repeat(3000));
+  assert.throws(() => openRecord(dir, { markerBytes: 2000 }), /marker file/);
+  fs.writeFileSync(path.join(dir, 'dropped.log'), '{"kind":"dropped","file":"a","what":"request"}\n{"kind":"drop');
+  const rec = openRecord(dir, { markerBytes: 2000 });
+  const size = fs.statSync(path.join(dir, 'dropped.log')).size;
+  rec.noteDropped('b', 'request');
+  assert.strictEqual(fs.statSync(path.join(dir, 'dropped.log')).size, size, 'bozuk dosyaya eklenmez');
+});

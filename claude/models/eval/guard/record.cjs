@@ -68,12 +68,21 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
     if (s.isFile()) total += s.size;
   }
   const markerFile = path.join(dir, MARKER_FILE);
-  // Taşma yazılmış mı? Dosya okunamıyor ya da sınırı aşmışsa da taşmış sayılır: yeni işaret yazılmaz.
+  // Taşma yazılmış mı? Okuyucuyla aynı kural (guard-attach.cjs readRecord): taşma satırı, ya da bozuk ya da tanınmayan
+  // bir satır, taşma sayılır ve yeni işaret yazılmaz (okuyucu o klasördeki her kaydı zaten eksik sayar). Dosya düz bir
+  // dosya değilse, sınırı aşmışsa ya da okunamıyorsa servis başlamaz: yazıcı ile okuyucu ayrışmasın.
   let overflowed = false;
-  try {
-    const s = fs.lstatSync(markerFile);
-    overflowed = !s.isFile() || s.size > markerBytes || fs.readFileSync(markerFile, 'utf8').includes('"kind":"overflow"');
-  } catch (e) { if (e.code !== 'ENOENT') overflowed = true; }
+  let st2 = null;
+  try { st2 = fs.lstatSync(markerFile); } catch (e) { if (e.code !== 'ENOENT') throw new Error('the marker file could not be read (' + e.code + ')'); }
+  if (st2) {
+    if (!st2.isFile() || st2.size > markerBytes) throw new Error('the marker file is not a regular file within its limit');
+    for (const text of fs.readFileSync(markerFile, 'utf8').split('\n')) {
+      if (!text) continue;
+      let j = null;
+      try { j = JSON.parse(text); } catch { /* bozuk satır */ }
+      if (!j || j.kind !== 'dropped' || typeof j.file !== 'string') overflowed = true;
+    }
+  }
   // Testler yazma ve eşitleme çağrılarını değiştirebilsin diye ayrı tutulur.
   const io = { writeSync: fs.writeSync, fdatasyncSync: fs.fdatasyncSync, ftruncateSync: fs.ftruncateSync,
     // Yeni oluşturulan dosyanın klasör girdisi de diske inmelidir; yoksa güç kesintisinde dosyanın kendisi kaybolabilir.
@@ -103,10 +112,16 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       const file = fileFor(sandboxId);
       const waiting = pending.get(file) || 0;
       const full = what => Object.assign(new Error(what), { code: 'RECORD_FULL' });
-      // Yanıt satırının yeri istek kabul edilirken ayrılmıştır; öteki satırlar bekleyen bütün yanıtların yerini bırakır.
-      const totalLimit = isResponse ? maxTotalBytes : maxTotalBytes - (pendingTotal + (admits ? 1 : 0)) * responseLineBytes;
+      // Yanıt satırının yeri istek kabul edilirken ayrılmıştır. Yalnızca yeri ayrılmış bir yanıt (dosyasında bekleyen bir
+      // istek var) o yeri kullanır; öteki satırlar, karşılığı olmayan yanıtlar dahil, bekleyen bütün yanıtların yerini bırakır.
+      const reserved = isResponse && waiting > 0;
+      const totalLimit = reserved ? maxTotalBytes : maxTotalBytes - (pendingTotal + (admits ? 1 : 0)) * responseLineBytes;
       if (total + buf.length > totalLimit) throw full('record directory is full');
-      if (!known.has(file) && known.size >= maxFiles) throw full('record directory has too many files');
+      if (!known.has(file)) {
+        if (known.size >= maxFiles) throw full('record directory has too many files');
+        // Yeni dosyaya sığmayacak satır dosyayı hiç açmaz: boş bir dosya dosya sayısından yer tutmasın.
+        if (buf.length > (isResponse ? maxFileBytes : maxFileBytes - (admits ? 1 : 0) * responseLineBytes)) throw full('record file is full');
+      }
       // O_NOFOLLOW: kayıt klasörüne konmuş bir bağlantının hedefine yazılmaz.
       const fd = open(file);
       known.add(file);
@@ -127,6 +142,8 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
           if (before === 0) io.syncDir();
         } catch (e) {
           try { rollback(fd, file, before); } catch { /* geri alınamadı: hata yine çağırana gider */ }
+          // Geri alınamayan baytlar diskte kalır: toplam sayaç onları da saysın.
+          try { total += Math.max(0, fs.fstatSync(fd).size - before); } catch { /* sayılamadı */ }
           throw e;
         }
       } finally { fs.closeSync(fd); }
@@ -146,10 +163,21 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       try {
         const size = fs.fstatSync(fd).size;
         const last = size + Buffer.byteLength(line) > markerBytes - OVERFLOW_RESERVE;
-        const text = last ? JSON.stringify({ t: new Date().toISOString(), kind: 'overflow' }) + '\n' : line;
-        fs.writeSync(fd, text);
-        io.fdatasyncSync(fd);
-        if (size === 0) io.syncDir();
+        const buf = Buffer.from(last ? JSON.stringify({ t: new Date().toISOString(), kind: 'overflow' }) + '\n' : line, 'utf8');
+        // Satır ya bütünüyle yazılır ya hiç: yarım kalan satır geri alınır (write() gibi). Taşma durumu ancak taşma satırı
+        // diske indikten sonra tutulur; yazılamazsa sonraki çağrı yeniden dener.
+        try {
+          for (let off = 0; off < buf.length;) {
+            const n = io.writeSync(fd, buf, off, buf.length - off);
+            if (!(n > 0)) throw new Error('short write');
+            off += n;
+          }
+          io.fdatasyncSync(fd);
+          if (size === 0) io.syncDir();
+        } catch (e) {
+          try { rollback(fd, markerFile, size); } catch { /* geri alınamadı: okuyucu yarım satırı taşma sayar */ }
+          throw e;
+        }
         if (last) overflowed = true;
       } finally { fs.closeSync(fd); }
     },
