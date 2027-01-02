@@ -52,6 +52,8 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
     const name = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ? id : 'id-' + crypto.createHash('sha256').update(id).digest('hex').slice(0, 32);
     return path.join(dir, name + '.jsonl');
   };
+  // Bir işaret yazılamadıysa (geri alındı) o eksiklik hiçbir satırda yoktur: sonraki ilk işaret taşma satırı olur.
+  let markerFailed = false;
   let seq = 0;
   // dosya -> yanıt satırı beklenen (kabul edilmiş) istek sayısı
   const pending = new Map();
@@ -76,6 +78,8 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
   try { st2 = fs.lstatSync(markerFile); } catch (e) { if (e.code !== 'ENOENT') throw new Error('the marker file could not be read (' + e.code + ')'); }
   if (st2) {
     if (!st2.isFile() || st2.size > markerBytes) throw new Error('the marker file is not a regular file within its limit');
+    // Boş işaret dosyası, ilk işareti yazılamamış (geri alınmış) bir dosyadır: okuyucu onu taşma sayar, yazıcı da.
+    if (st2.size === 0) overflowed = true;
     for (const text of fs.readFileSync(markerFile, 'utf8').split('\n')) {
       if (!text) continue;
       let j = null;
@@ -162,7 +166,7 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       const fd = open(markerFile);
       try {
         const size = fs.fstatSync(fd).size;
-        const last = size + Buffer.byteLength(line) > markerBytes - OVERFLOW_RESERVE;
+        const last = markerFailed || size + Buffer.byteLength(line) > markerBytes - OVERFLOW_RESERVE;
         const buf = Buffer.from(last ? JSON.stringify({ t: new Date().toISOString(), kind: 'overflow' }) + '\n' : line, 'utf8');
         // Satır ya bütünüyle yazılır ya hiç: yarım kalan satır geri alınır (write() gibi). Taşma durumu ancak taşma satırı
         // diske indikten sonra tutulur; yazılamazsa sonraki çağrı yeniden dener.
@@ -176,6 +180,7 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
           if (size === 0) io.syncDir();
         } catch (e) {
           try { rollback(fd, markerFile, size); } catch { /* geri alınamadı: okuyucu yarım satırı taşma sayar */ }
+          markerFailed = true;
           throw e;
         }
         if (last) overflowed = true;

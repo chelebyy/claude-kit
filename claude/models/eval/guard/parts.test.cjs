@@ -576,3 +576,20 @@ test('kayıt: sınırı aşan ya da düz olmayan işaret dosyasıyla servis baş
   rec.noteDropped('b', 'request');
   assert.strictEqual(fs.statSync(path.join(dir, 'dropped.log')).size, size, 'bozuk dosyaya eklenmez');
 });
+
+test('kayıt: yazılamayan bir işaretten sonra ilk işaret taşma satırıdır; boş işaret dosyası yeniden başlatmada da taşmadır', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { markerBytes: 2000 });
+  const real = rec.io.fdatasyncSync;
+  rec.io.fdatasyncSync = () => { throw new Error('EIO'); };
+  assert.throws(() => rec.noteDropped('sb-1', 'request'), /EIO/);
+  const marker = path.join(dir, 'dropped.log');
+  assert.strictEqual(fs.readFileSync(marker, 'utf8'), '', 'geri alındı');
+  // Yeniden başlatılan yazıcı boş dosyaya hiçbir şey eklemez (okuyucu onu taşma sayar).
+  openRecord(dir, { markerBytes: 2000 }).noteDropped('sb-2', 'request');
+  assert.strictEqual(fs.readFileSync(marker, 'utf8'), '');
+  // Yeniden başlatılmayan yazıcı ise bir sonraki işareti taşma satırı olarak yazar.
+  rec.io.fdatasyncSync = real;
+  rec.noteDropped('sb-2', 'request');
+  assert.deepStrictEqual(fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l).kind), ['overflow']);
+});

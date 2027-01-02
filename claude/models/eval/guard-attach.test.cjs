@@ -989,3 +989,11 @@ test('kayıt: ortak işaret dosyası boş, bozuk ya da tanınmayan satırlıysa 
   assert.deepStrictEqual(readRecord(d, { id: 'yeni-1', name: 'mev-yeni-1' }), { found: false, problem: 'not_found', dropped: { present: true, lines: 1 } });
   assert.deepStrictEqual(readRecord(d, { id: 'baska-2', name: 'mev-baska-2' }), { found: false, problem: 'not_found' });
 });
+
+test('kayıt: dosya adla bulunsa da kimliğin kendi işareti okunur (başka bir dosya kutunun adını taşıyabilir)', () => {
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'sahte-1.jsonl'), line({ kind: 'request', request_id: 'q', sandbox: 'mev-gercek-1', decision: 'allow' }));
+  fs.writeFileSync(path.join(d, 'dropped.log'), '{"kind":"dropped","file":"gercek-id","what":"request"}\n');
+  const r = readRecord(d, { id: 'gercek-id', name: 'mev-gercek-1' });
+  assert.deepStrictEqual([r.found, r.locatedBy, r.dropped], [true, 'name', { present: true, lines: 1 }]);
+});

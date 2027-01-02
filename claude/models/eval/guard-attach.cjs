@@ -225,10 +225,10 @@ const parseLine = text => { try { const j = JSON.parse(text); return isObj(j) ? 
 // Servisin dosya adı kuralı (guard/record.cjs fileFor): güvenli karakterler değilse kimliğin özeti.
 const recordBase = id => (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ? id : 'id-' + sha256(id).slice(0, 32));
 
-// Klasörün ortak işaret dosyasından bir kayıt dosyası adı (base; null ise yalnızca taşma aranır) için: { present, lines,
+// Klasörün ortak işaret dosyasından kayıt dosyası adları (bases; boşsa yalnızca taşma aranır) için: { present, lines,
 // overflow? }. Kapalı okunur: dosya var ama okunamıyor (bağlantı, başkasına ait, sınırı aşmış), boş, ya da bozuk ya da
 // tanınmayan bir satır taşıyorsa taşma sayılır; taşma satırı olan klasörde her kaydın eksik olabileceği varsayılır.
-function markerFacts(dir, base) {
+function markerFacts(dir, bases) {
   const out = { present: false, lines: 0 };
   const markerFile = path.join(dir, MARKER_FILE);
   try { fs.lstatSync(markerFile); } catch (e) { if (e.code === 'ENOENT') return out; }
@@ -240,7 +240,7 @@ function markerFacts(dir, base) {
     const j = parseLine(text);
     if (!j || (j.kind !== 'dropped' && j.kind !== 'overflow') || (j.kind === 'dropped' && typeof j.file !== 'string')) fail();
     else if (j.kind === 'overflow') fail();
-    else if (base !== null && j.file === base) { out.present = true; out.lines++; }
+    else if (bases.includes(j.file)) { out.present = true; out.lines++; }
   }
   return out;
 }
@@ -312,8 +312,7 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   if (at.problem) {
     // Kayıt dosyası yoksa da işaret okunur: klasör ya da dosya sayısı doluyken ilk satırı yazılamayan bir kutunun
     // dosyası hiç açılmaz, eksikliği yalnızca ortak işaret dosyasında görünür (kimliğinden türeyen dosya adıyla).
-    const base = typeof id === 'string' && id ? recordBase(id) : null;
-    const dropped = markerFacts(dir, base);
+    const dropped = markerFacts(dir, typeof id === 'string' && id ? [recordBase(id)] : []);
     return dropped.present ? { found: false, problem: at.problem, dropped } : { found: false, problem: at.problem };
   }
   const got = readPlain(at.file, RECORD_MAX, false);
@@ -382,7 +381,11 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   // Eski biçim: kutu başına işaret dosyası (<kayıt>.dropped).
   const mark = readPlain(at.file.replace(/\.jsonl$/, '.dropped'), DROPPED_MAX, true);
   if (mark && mark.buf) { out.dropped.present = true; out.dropped.lines = mark.buf.toString('utf8').split('\n').filter(Boolean).length; }
-  const shared = markerFacts(dir, path.basename(at.file, '.jsonl'));
+  // Kimlik verildiyse o kimliğin adıyla yazılmış işaret her zaman okunur: dosya adla bulunduysa (başka bir dosya o
+  // kutunun adını taşıyorsa) kimliğin kendi işareti yok sayılmasın.
+  const bases = [path.basename(at.file, '.jsonl')];
+  if (typeof id === 'string' && id && !bases.includes(recordBase(id))) bases.push(recordBase(id));
+  const shared = markerFacts(dir, bases);
   if (shared.present) { out.dropped.present = true; out.dropped.lines += shared.lines; }
   if (shared.overflow) out.dropped.overflow = true;
   return out;
