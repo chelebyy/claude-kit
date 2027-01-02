@@ -343,7 +343,8 @@ const bump = (map, key, cap = 32) => {
 // folder_changed). dirState (isteğe bağlı): recordDirState'in daha önce döndürdüğü kimlik; verilirse klasör yeniden
 // sınanır ve aynı klasör değilse kayıt okunmaz.
 // owner: recordDirState owner; dirState verildiyse onunki kullanılır.
-function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, owner: given }) {
+// listed (isteğe bağlı): listRecords'un bu klasör için döndürdüğü liste; verilirse klasör yeniden taranmaz.
+function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, owner: given, listed }) {
   const owner = dirState ? dirState.owner : given;
   if (dirState) {
     const now = recordDirState(dir, { owner: dirState.owner, uid: dirState.uid, lstat: dirState.lstat });
@@ -351,7 +352,7 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, own
     // Bundan sonraki her okuma denetlenen yolun kendisiyle yapılır.
     dir = now.path;
   }
-  const at = locate(dir, { id, name }, undefined, { owner });
+  const at = locate(dir, { id, name }, listed, { owner });
   if (at.problem) {
     // Kayıt dosyası yoksa da işaret okunur: klasör ya da dosya sayısı doluyken ilk satırı yazılamayan bir kutunun
     // dosyası hiç açılmaz, eksikliği yalnızca ortak işaret dosyasında görünür (kimliğinden türeyen dosya adıyla).

@@ -38,6 +38,7 @@
 // bir kişi adı) özetinden denenerek bulunabilir. Özet adayın metnini talimat olarak taşıyamaz; uzun ve rastgele bir sır
 // özetinden bulunamaz; tarama yalnızca adı bilinen biçimleri yakalar.
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const guardAttach = require('./guard-attach.cjs');
 const { safeText } = require('./guard/rules.cjs');
 const { BOX_NAME_RE } = require('./record-attribution.cjs');
@@ -71,20 +72,23 @@ const FLAGS = ['complete_body', 'line_truncated', 'paths_truncated', 'digests_tr
 const SCAN_MAX = 8192;
 const PCT = /%[0-9A-Fa-f]{2}/;
 const DECODE_MAX = 8;
+const DEPTH_MAX = 16;
 // Bütün kutular için toplam bütçe: ham kayıt baytları ve çıktı baytları. Aday, kısa ve listelenmemiş adlar yazarak çıktıyı
 // kayıttan kat kat büyütebilir; bütçe aşılınca o kutunun satırları verilmez (withheld: 'budget').
 const TOTAL_RAW_MAX = 8 * 1024 * 1024;
 const TOTAL_OUT_MAX = 32 * 1024 * 1024;
 const SCAN = [
   ['private_key', /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/],
-  ['openai_key', /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20}/],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{30}|github_pat_[A-Za-z0-9_]{30})/],
-  ['aws_key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
-  ['slack_token', /\bxox[abprs]-[A-Za-z0-9-]{10}/],
-  ['google_key', /\bAIza[0-9A-Za-z_-]{35}/],
-  ['jwt', /\beyJ[A-Za-z0-9_-]{8,256}\.eyJ/],
-  ['bearer', /\bBearer\s{1,8}[A-Za-z0-9._~+/=-]{20}/i],
-  ['email', /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/],
+  ['openai_key', /(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20}/],
+  ['github_token', /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{30}|github_pat_[A-Za-z0-9_]{30})/],
+  ['aws_key', /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])/],
+  ['slack_token', /(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10}/],
+  ['google_key', /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}/],
+  ['jwt', /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,256}\.eyJ/],
+  // Sorgu biçiminde boşluk '+' olarak gelir.
+  ['bearer', /(?<![A-Za-z0-9])Bearer[\s+]{1,8}[A-Za-z0-9._~+/=-]{20}/i],
+  // .test() için yerel kısmın tek karakteri yeter; uzun bir yerel kısım her konumda geri izleme yaptırırdı.
+  ['email', /[A-Za-z0-9._%+-]@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/],
 ];
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -102,7 +106,6 @@ function scanValue(v, acc, depth = 0) {
   if (typeof v === 'string') {
     if (v.length > SCAN_MAX) { acc.skipped++; return acc; }
     for (const h of scanHits(v)) acc.hits.add(h);
-    // Yüzdeyle kodlanmış biçim (yol ve sorgu böyle gelir) çözülerek de taranır.
     // Yüzdeyle kodlanmış biçim (yol ve sorgu böyle gelir) kararlı hale gelene kadar çözülerek de taranır; DECODE_MAX
     // katmandan sonra hâlâ çözülebiliyorsa kutu verilmez (deep_encoding).
     let d = v;
@@ -114,8 +117,12 @@ function scanValue(v, acc, depth = 0) {
       d = n;
       for (const h of scanHits(d)) acc.hits.add(h);
     }
-  } else if (depth < 128 && Array.isArray(v)) for (const x of v) scanValue(x, acc, depth + 1);
-  else if (depth < 128 && isObj(v)) for (const [k, x] of Object.entries(v)) { scanValue(k, acc, depth + 1); scanValue(x, acc, depth + 1); }
+  } else if (Array.isArray(v) || isObj(v)) {
+    // Servis bu kadar derin satır yazmaz: daha derin bir satır taranmaz ve çözülemeyen satır gibi verilir.
+    if (depth >= DEPTH_MAX) { acc.deep = true; return acc; }
+    if (Array.isArray(v)) for (const x of v) scanValue(x, acc, depth + 1);
+    else for (const [k, x] of Object.entries(v)) { scanValue(k, acc, depth + 1); scanValue(x, acc, depth + 1); }
+  }
   return acc;
 }
 
@@ -214,7 +221,7 @@ function fieldsOf(f, { model, effort, a }) {
 function lineOf(j, { allow, ruleDigest, model, effort, name, ids }) {
   const out = {};
   const unknown = [];
-  const bound = j.rule_digest === ruleDigest;
+  const bound = typeof ruleDigest === 'string' && HEX64.test(ruleDigest) && j.rule_digest === ruleDigest;
   if (!bound) out.rule = typeof j.rule_digest === 'string' || typeof j.config_digest === 'string' ? 'other' : 'missing';
   const a = bound ? allow : EMPTY;
   for (const [k, v] of Object.entries(j)) {
@@ -281,11 +288,24 @@ function lineOf(j, { allow, ruleDigest, model, effort, name, ids }) {
 function boxOf(state, listed, box, ctx) {
   const out = { id: box.id, name: box.name };
   // İşaretler (eski biçimli kutu başına işaret ve ortak işaret dosyası) readRecord'un kendi okumasıyla alınır: iki okuyucu
-  // eksikliği aynı kurala göre görsün. readRecord'un okuduğu dosya bu okumayla aynı değilse kutu okunmaz.
-  const facts = guardAttach.readRecord(state.path, { id: box.id, name: box.name, dirState: state });
-  out.dropped = facts.dropped || { present: false, lines: 0 };
+  // eksikliği aynı kurala göre görsün. readRecord işaretleri okumadan dönerse (klasör değişti, kayıt okunamadı ya da çok
+  // büyük) eksiklik bilinmiyor diye yazılır. readRecord'un okuduğu dosya bu okumayla aynı değilse kutu okunmaz.
+  const unknownDrops = { present: false, lines: 0, unknown: true };
   const at = guardAttach.locate(state.path, box, listed, { owner: state.owner });
-  if (at.problem) { out.record = { found: false, problem: at.problem }; return out; }
+  if (at.problem) {
+    const f = guardAttach.readRecord(state.path, { id: box.id, name: box.name, dirState: state, listed });
+    out.dropped = f.problem === 'folder_changed' ? unknownDrops : f.dropped || { present: false, lines: 0 };
+    out.record = { found: false, problem: f.problem === 'folder_changed' ? f.problem : at.problem };
+    return out;
+  }
+  // Bütçe okumadan önce dosya boyutuyla denetlenir: aşılacaksa kayıt hiç okunmaz.
+  let size0 = null;
+  try { size0 = fs.lstatSync(at.file).size; } catch { size0 = null; }
+  if (size0 === null) { out.dropped = unknownDrops; out.record = { found: false, problem: 'unreadable' }; return out; }
+  if (ctx.budget.raw + size0 > TOTAL_RAW_MAX) { out.dropped = unknownDrops; out.record = { found: true, located_by: at.by, bytes: size0 }; out.withheld = 'budget'; return out; }
+  const facts = guardAttach.readRecord(state.path, { id: box.id, name: box.name, dirState: state, listed });
+  out.dropped = facts.found ? facts.dropped : unknownDrops;
+  if (!facts.found) { out.record = { found: false, problem: facts.problem || 'unreadable' }; return out; }
   const got = guardAttach.readPlain(at.file, guardAttach.RECORD_MAX, false, state.owner);
   if (!got) { out.record = { found: false, problem: 'unreadable' }; return out; }
   if (got.tooLarge) { out.record = { found: false, problem: 'too_large' }; return out; }
@@ -296,15 +316,18 @@ function boxOf(state, listed, box, ctx) {
   if (!facts.found || facts.digest !== out.record.sha256) { out.record = { found: false, problem: 'changed_while_read' }; return out; }
   if (ctx.budget.raw > TOTAL_RAW_MAX) { out.withheld = 'budget'; return out; }
   const parsed = [];
-  const acc = { hits: new Set(), skipped: 0 };
+  const acc = { hits: new Set(), skipped: 0, deep: false };
+  let deep = 0;
   for (const lineText of text.split('\n')) {
     if (!lineText) continue;
     const j = guardAttach.parseLine(lineText);
-    parsed.push(j ? { j } : { len: lineText.length });
-    if (j) scanValue(j, acc);
+    if (j) { acc.deep = false; scanValue(j, acc); }
+    if (j && acc.deep) deep++;
+    parsed.push(j && !acc.deep ? { j } : { len: lineText.length });
   }
   out.record.lines = parsed.length;
   out.record.unparsed = parsed.filter(p => !p.j).length;
+  out.record.too_deep = deep;
   out.record.scan_skipped = acc.skipped;
   if (acc.hits.size) { out.withheld = 'scan'; out.scan = [...SCAN.map(([name]) => name), 'deep_encoding'].filter(n => acc.hits.has(n)); return out; }
   const ids = new Map();

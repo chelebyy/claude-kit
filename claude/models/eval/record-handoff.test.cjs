@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { loadRules } = require('./guard-attach.cjs');
-const { handoff, main } = require('./record-handoff.cjs');
+const { handoff, main, lineOf, allowFromRule } = require('./record-handoff.cjs');
 
 const dirs = [];
 test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
@@ -167,12 +167,16 @@ test('tarama: yüzdeyle kodlanmış biçim de yakalanır; çok uzun metin taranm
 });
 
 test('tarama: adayın yazdığı kötü niyetli metin taramayı uzun süreye sokmaz', () => {
-  const bad = ['eyJ'.repeat(2700), 'a'.repeat(8000) + '@', 'a@' + 'b'.repeat(7990), 'sk-'.repeat(2700), 'Bearer '.repeat(1100)];
-  const s = setup(Array.from({ length: 300 }, (_, i) => d => ({ n: i, kind: 'request', rule_digest: d, detail: bad[i % bad.length], path: bad[(i + 1) % bad.length] })));
+  // Hiçbiri bir desenle eşleşmez: kutu kapanmaz, satırların hepsi dönüştürülür (tarama yolu baştan sona çalışır).
+  const bad = ['eyJ'.repeat(2700), 'a'.repeat(8000) + '@', 'a@' + 'b'.repeat(7990), 'sk-!'.repeat(2000), 'Bearer '.repeat(1100),
+    '%' + ('a'.repeat(63) + '@').repeat(127), '%' + 'a'.repeat(8191)];
+  // 420 satır ham kayıt bütçesinin (8 MiB) altında kalır.
+  const s = setup(Array.from({ length: 420 }, (_, i) => d => ({ n: i, kind: 'request', rule_digest: d, detail: bad[i % bad.length], path: bad[(i + 1) % bad.length] })));
   const t0 = Date.now();
   const box = go(s).boxes[0];
-  assert.ok(Date.now() - t0 < 5000, 'tarama ' + (Date.now() - t0) + ' ms sürdü');
-  assert.strictEqual(box.record.lines, 300);
+  // Sınır yeni kodun yaklaşık on katıdır; uzun yerel kısımlı e-posta deseni aynı girdide bunun iki katı sürer.
+  assert.ok(Date.now() - t0 < 600, 'tarama ' + (Date.now() - t0) + ' ms sürdü');
+  assert.deepStrictEqual([box.withheld, box.record.lines, box.lines.length], [undefined, 420, 420]);
 });
 
 test('parça başlığı: izinli parçalardan kurulan bileşik metin çıktıya girmez', () => {
@@ -249,4 +253,36 @@ test('bütçe: çok büyük kayıt ya da kat kat büyüyen çıktı kutuyu kapat
   assert.ok(fs0 < 8 * 1024 * 1024, 'ham kayıt bütçenin altında olmalı: ' + fs0);
   const g = go(grow).boxes[0];
   assert.deepStrictEqual([g.withheld, g.lines], ['budget', undefined]);
+});
+
+test('tarama: sözcük karakterinden sonra gelen anahtar ve sorgu biçimindeki Bearer da yakalanır', () => {
+  for (const [v, name] of [['token_sk-proj-' + 'Q'.repeat(25), 'openai_key'], ['key_ghp_' + 'z'.repeat(36), 'github_token'], ['auth=Bearer+' + 'A'.repeat(20), 'bearer']]) {
+    const s = setup([d => ({ n: 1, kind: 'request', rule_digest: d, query: v })]);
+    assert.deepStrictEqual(go(s).boxes[0].scan, [name], name);
+  }
+  // Bir sözcüğün içindeki 'sk-' bir anahtar başı değildir.
+  const s = setup([d => ({ n: 1, kind: 'request', rule_digest: d, detail: 'task-' + 'a'.repeat(30) })]);
+  assert.strictEqual(go(s).boxes[0].withheld, undefined);
+});
+
+test('derinlik: servisin yazmadığı kadar derin satır taranmadan verilmez ve aracı düşürmez', () => {
+  const secret = '"sk-proj-' + 'Q'.repeat(30) + '"';
+  const s = setup([], { raw: [1, 2].map(k => '{"n":1,"kind":"request","detail":' + '['.repeat(k === 1 ? 128 : 5000) + secret + ']'.repeat(k === 1 ? 128 : 5000) + '}') });
+  const out = handoff({ recordDir: s.dir, rulesFile: s.rulesFile, ...run, boxes: [{ id: ID, name: NAME }] });
+  const box = JSON.parse(out).boxes[0];
+  assert.deepStrictEqual([box.record.too_deep, box.record.unparsed, box.lines.map(l => l.unparsed)], [2, 2, [true, true]]);
+});
+
+test('işaret: kayıt okunamıyorsa eksiklik "yok" değil "bilinmiyor" diye yazılır', () => {
+  const s = setup([d => ({ n: 1, kind: 'request', rule_digest: d })], { marker: JSON.stringify({ kind: 'dropped', file: ID }) + '\n' });
+  fs.chmodSync(path.join(s.dir, ID + '.jsonl'), 0o000);
+  const box = go(s).boxes[0];
+  assert.deepStrictEqual([box.record.found, box.dropped.unknown], [false, true]);
+});
+
+test('lineOf: kural özeti verilmeden çağrılırsa hiçbir satır kurala bağlı sayılmaz', () => {
+  const s = setup([]);
+  const allow = allowFromRule(JSON.parse(fs.readFileSync(s.rulesFile, 'utf8')));
+  const l = lineOf({ n: 1, kind: 'request', host: 'chatgpt.com', route: 'responses' }, { allow, ruleDigest: undefined, model: 'gpt-fake', name: NAME, ids: new Map() });
+  assert.deepStrictEqual([l.rule, typeof l.host], ['missing', 'object']);
 });
