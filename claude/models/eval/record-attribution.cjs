@@ -293,6 +293,8 @@ function main(argv, { run, settle } = {}) {
   const usage = 'kullanım: record-attribution.cjs <sonuç-klasörü> --guard-record-dir <kayıt-klasörü> [--guard-rules <kural-dosyası>] [--guard-record-owner <kullanıcı kimliği>] [--confirm-boxes]';
   let dir, recordDir, rulesFile, ownerText, confirm = false;
   for (let i = 0; i < argv.length; i++) {
+    // Değer alan seçeneğin değeri eksikse hata: son argüman olarak değersiz verilen bir seçenek sessizce düşmesin.
+    if (['--guard-record-dir', '--guard-rules', '--guard-record-owner'].includes(argv[i]) && (argv[i + 1] === undefined || argv[i + 1].startsWith('--'))) throw new Error(usage);
     if (argv[i] === '--guard-record-dir') recordDir = argv[++i];
     else if (argv[i] === '--guard-rules') rulesFile = argv[++i];
     else if (argv[i] === '--guard-record-owner') ownerText = argv[++i];

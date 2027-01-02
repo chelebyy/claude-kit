@@ -471,6 +471,7 @@ test('komut satırı: yalnızca yerel adres; TLS ve belirteç seçenekleri, sabi
   assert.strictEqual(parseArgs(full).recordGroup, 977);
   assert.throws(() => parseArgs(full.slice(0, -2)), /--record-group is required/);
   assert.throws(() => parseArgs([...full.slice(0, -2), '--record-group', 'eval']), /numeric group id/);
+  for (const bad of ['0', '010', '-1']) assert.throws(() => parseArgs([...full.slice(0, -2), '--record-group', bad]), /numeric group id above 0/, bad);
   assert.throws(() => parseArgs([...full.slice(0, -4), '--record-group', '977']), /--rules-dir is required/);
   assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--insecure-local']).recordGroup, undefined);
   assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--record-group', '5', '--insecure-local']).recordGroup, 5);

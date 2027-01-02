@@ -13,7 +13,22 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const { untrustedPath } = require('./pins.cjs');
+
+// Genişletilmiş POSIX ACL'ler kip bitlerinde görünmez (yalnızca maske görünür): adı verilmiş bir kullanıcıya verilen
+// okuma izni kayıtları okuma grubunun dışına açar, varsayılan bir ACL grubun okumasını yeni dosyalarda kapatabilir.
+// Node ACL okuyamaz; getfacl --skip-base yalnızca genişletilmiş ACL'i (erişim ya da varsayılan) olan girdileri yazar.
+// Dönen: sorun yoksa null, varsa neden. Program kökün, yalnızca kökün yazabildiği sabit yoldadır; ortam boştur.
+const GETFACL = ['/usr/bin/getfacl', '/bin/getfacl'];
+function extendedAclProblem(dir) {
+  const bin = GETFACL.find(p => { try { const s = fs.statSync(p); return s.isFile() && s.uid === 0 && !(s.mode & 0o022); } catch { return false; } });
+  if (!bin) return 'getfacl was not found (' + GETFACL[0] + '), so POSIX ACLs cannot be checked';
+  const r = spawnSync(bin, ['--absolute-names', '--skip-base', '--recursive', '--physical', '--', dir], { encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 10000, maxBuffer: 1024 * 1024 });
+  if (r.error || r.status !== 0) return 'getfacl failed (' + (r.error ? r.error.code || r.error.message : 'exit ' + r.status) + ')';
+  if (r.stdout.trim()) return 'the record directory or a file in it has an extended POSIX ACL (getfacl --skip-base lists it)';
+  return null;
+}
 
 const MAX_LINE_BYTES = 256 * 1024;
 // Bir sandbox'ın kayıt dosyasının üst sınırı. Aşılırsa yazma hata verir ve servis o sandbox'ın isteklerini reddeder:
@@ -42,15 +57,22 @@ const MARKER_BYTES = 1024 * 1024;
 const OVERFLOW_RESERVE = 256;
 
 function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RESPONSE_LINE_BYTES, maxTotalBytes = MAX_TOTAL_BYTES,
-  maxFiles = MAX_FILES, markerBytes = MARKER_BYTES, readGroup, lstat } = {}) {
+  maxFiles = MAX_FILES, markerBytes = MARKER_BYTES, readGroup, lstat, aclCheck = extendedAclProblem } = {}) {
   if (!(responseLineBytes > 0 && responseLineBytes < maxFileBytes)) throw new Error('the response line limit must be smaller than the file limit');
   if (!(responseLineBytes < maxTotalBytes)) throw new Error('the response line limit must be smaller than the total limit');
   if (!(Number.isSafeInteger(maxFiles) && maxFiles > 0)) throw new Error('the file count limit must be a positive integer');
   if (!(markerBytes >= 4 * OVERFLOW_RESERVE)) throw new Error('the marker file limit is too small');
   if (!path.isAbsolute(dir)) throw new Error('the record directory must be an absolute path');
   if (readGroup !== undefined) {
-    if (process.platform === 'win32') throw new Error('a record read group needs a POSIX system');
-    if (!Number.isSafeInteger(readGroup) || readGroup < 0) throw new Error('the record read group must be a group id');
+    if (process.platform !== 'linux') throw new Error('a record read group needs Linux (POSIX ACLs are checked with getfacl)');
+    // 0 kök grubudur, ayrı bir okuma grubu değildir.
+    if (!Number.isSafeInteger(readGroup) || readGroup <= 0) throw new Error('the record read group must be a group id above 0');
+    // Yol normalleştirilmiş ve bağlantısız olmalıdır: sondaki ya da çift bölü lstat'a bağlantının hedefini okutur ve üst
+    // klasör denetimi bağlantının yazılı yolunu yürür, hedefin üst klasörlerini değil.
+    if (path.resolve(dir) !== dir) throw new Error('the record directory must be a normalised path (no trailing or double slash, no . or ..)');
+    let real;
+    try { real = fs.realpathSync(dir); } catch (e) { throw new Error('the record directory must already exist (set up by root with the read group; ' + (e.code || 'error') + ')'); }
+    if (real !== dir) throw new Error('the record directory has a symbolic link in its path');
     let st;
     try { st = fs.lstatSync(dir); } catch (e) { throw new Error('the record directory must already exist (set up by root with the read group; ' + (e.code || 'error') + ')'); }
     // lstat: yalnızca üst klasörlerin denetimi için, testlerde değiştirilebilir.
@@ -60,6 +82,10 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
     if (st.gid !== readGroup) throw new Error('the record directory does not have the read group');
     if (!(st.mode & 0o2000)) throw new Error('the record directory must be setgid, so new files get the read group (chmod 2750)');
     if (st.mode & 0o027) throw new Error('the record directory must not be writable by its group or open to others (chmod 2750)');
+    // Okuma grubu klasörü listeleyip dosyalarını açabilmeli; yoksa kayıt koşudan sonra okunamaz.
+    if ((st.mode & 0o050) !== 0o050) throw new Error('the record directory must be readable and searchable by the read group (chmod 2750)');
+    const acl = aclCheck(dir);
+    if (acl) throw new Error(acl);
   } else {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const st = fs.lstatSync(dir);
@@ -69,6 +95,17 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       if (st.mode & 0o077) throw new Error('the record directory must not be accessible to group or others (chmod 700)');
     }
   }
+  // Okuma grubuyla açılan dosya: bu hesabın sıradan, tek bağlı dosyası, grubu okuma grubu; grubunca ya da başkalarınca
+  // yazılabiliyorsa (ACL maskesi dahil) reddedilir: kipi sessizce düzeltmek, dosyanın yazılabilir kaldığı izini silerdi.
+  // Kip umask yüzünden ya da var olan dosyada 0640'tan dar olabilir; öyleyse 0640'a getirilir.
+  // fstat: yazma yolunda io.fstatSync (testler değiştirebilir).
+  const checkGroupFile = (fd, fstat = fs.fstatSync) => {
+    const st = fstat(fd);
+    if (!st.isFile() || st.uid !== process.getuid() || st.nlink !== 1) throw new Error('a record file is not a regular, singly linked file of this user');
+    if (st.gid !== readGroup) throw new Error('a record file does not have the read group (is the directory setgid?)');
+    if (st.mode & 0o022) throw new Error('a record file is writable by its group or by others');
+    if ((st.mode & 0o7777) !== 0o640) fs.fchmodSync(fd, 0o640);
+  };
   // Dosya adı çağıranın verdiği sandbox kimliğinden türer: güvenli karakterler değilse kimliğin özeti kullanılır.
   const fileFor = sandboxId => {
     const id = String(sandboxId || '');
@@ -84,6 +121,16 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
   // Klasördeki kayıt dosyaları ve toplam boyutları (servis başlarken bir kez sayılır, sonra yazdıkça güncellenir).
   const known = new Set();
   let total = 0;
+  // Okuma grubuyla: var olan her kayıt ve işaret dosyası açılışta da denetlenir ve 0640'a getirilir (sonradan hiç
+  // yazılmayacak bir dosya da okunabilsin); grubunca ya da başkalarınca yazılabilen bir dosya reddedilir.
+  if (readGroup !== undefined) {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.jsonl') && name !== MARKER_FILE) continue;
+      let fd;
+      try { fd = fs.openSync(path.join(dir, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); } catch (e) { throw new Error('a record file could not be opened (' + (e.code || 'error') + ')'); }
+      try { checkGroupFile(fd); } finally { fs.closeSync(fd); }
+    }
+  }
   for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith('.jsonl')) continue;
     const f = path.join(dir, name);
@@ -123,12 +170,7 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
   const open = file => {
     const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), fileMode);
     if (readGroup === undefined) return fd;
-    try {
-      const st = io.fstatSync(fd);
-      if (!st.isFile() || st.uid !== process.getuid()) throw new Error('a record file is not a regular file of this user');
-      if (st.gid !== readGroup) throw new Error('a record file does not have the read group (is the directory setgid?)');
-      if ((st.mode & 0o7777) !== fileMode) fs.fchmodSync(fd, fileMode);
-    } catch (e) { fs.closeSync(fd); throw e; }
+    try { checkGroupFile(fd, io.fstatSync); } catch (e) { fs.closeSync(fd); throw e; }
     return fd;
   };
   // Yarım kalan satırı geri alır. Windows'ta yalnızca ekleme izniyle (O_APPEND) açılan tanıtıcı dosyayı kısaltamaz;

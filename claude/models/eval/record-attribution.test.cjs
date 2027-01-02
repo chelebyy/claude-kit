@@ -587,6 +587,9 @@ test('komut satırı: --guard-record-owner bir kullanıcı kimliğidir ve kayıt
   const res = tmp();
   fs.writeFileSync(path.join(res, 'summary.json'), JSON.stringify({ model: 'gpt-fake', effort: 'low', tasks: [] }));
   for (const bad of ['0', 'eval', '-3']) assert.throws(() => main([res, '--guard-record-dir', r.dir, '--guard-record-owner', bad]), /kullanıcı kimliği/, bad);
+  // Değeri eksik seçenek (ör. tanımsız bir kabuk değişkeni) eski kipe düşmez: kullanım hatasıdır.
+  for (const tail of [['--guard-record-owner'], ['--guard-rules'], ['--guard-record-owner', '--confirm-boxes']]) assert.throws(() => main([res, '--guard-record-dir', r.dir, ...tail]), /kullanım:/, tail.join(' '));
+  assert.throws(() => main([res, '--guard-record-dir']), /kullanım:/);
   assert.throws(() => main([res, '--guard-record-dir', r.dir, '--guard-record-owner', String(process.getuid())]), /--guard-record-dir: the record owner must be another account/);
   assert.throws(() => main([res, '--guard-record-dir', r.dir, '--guard-record-owner', '2147480001']), /--guard-record-dir: must belong to the named record owner/);
 });

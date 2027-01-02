@@ -434,7 +434,7 @@ function parseArgs(argv) {
   else if (!a.rulesDir) throw new Error('--rules-dir is required with TLS and token options (the pinned rules)');
   // Okuma grubu: kaydı yöneten hesap bu grubun üyesi olarak okur (record.cjs readGroup). Ayrı hesapta (TLS kipi) zorunlu.
   if (a.recordGroup !== undefined) {
-    if (!/^[0-9]{1,10}$/.test(a.recordGroup)) throw new Error('--record-group must be a numeric group id');
+    if (!/^[1-9][0-9]{0,9}$/.test(a.recordGroup)) throw new Error('--record-group must be a numeric group id above 0');
     a.recordGroup = Number(a.recordGroup);
   } else if (!a.insecure) throw new Error('--record-group is required with TLS and token options (the record read group)');
   return a;
