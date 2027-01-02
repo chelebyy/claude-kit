@@ -150,3 +150,26 @@ test('seçenekler: eksik, yinelenen ya da biçimsiz değerler reddedilir', () =>
   assert.throws(() => main([...base, '--box', ID + '=' + NAME, '--guard-record-owner', '0']), /user id/);
   assert.throws(() => main([...base, '--box', ID + '=' + NAME, '--extra', 'x']), /kullanım/);
 });
+
+test('işaret: eski biçimli kutu başına işaret de okunur (readRecord ile aynı kural)', () => {
+  const s = setup([d => ({ n: 1, kind: 'request', rule_digest: d })]);
+  fs.writeFileSync(path.join(s.dir, ID + '.dropped'), '{"kind":"dropped"}\n', { mode: 0o600 });
+  assert.deepStrictEqual(go(s).boxes[0].dropped, { present: true, lines: 1 });
+});
+
+test('tarama: yüzdeyle kodlanmış biçim de yakalanır; çok uzun metin taranmaz ve sayılır', () => {
+  const enc = setup([d => ({ n: 1, kind: 'request', rule_digest: d, path: '/u/ali%40example.org' })]);
+  assert.deepStrictEqual(go(enc).boxes[0].scan, ['email']);
+  const long = setup([d => ({ n: 1, kind: 'request', rule_digest: d, detail: 'x'.repeat(9000) })]);
+  const box = go(long).boxes[0];
+  assert.deepStrictEqual([box.withheld, box.record.scan_skipped, box.lines[0].detail.len], [undefined, 1, 9000]);
+});
+
+test('tarama: adayın yazdığı kötü niyetli metin taramayı uzun süreye sokmaz', () => {
+  const bad = ['eyJ'.repeat(2700), 'a'.repeat(8000) + '@', 'a@' + 'b'.repeat(7990), 'sk-'.repeat(2700), 'Bearer '.repeat(1100)];
+  const s = setup(Array.from({ length: 300 }, (_, i) => d => ({ n: i, kind: 'request', rule_digest: d, detail: bad[i % bad.length], path: bad[(i + 1) % bad.length] })));
+  const t0 = Date.now();
+  const box = go(s).boxes[0];
+  assert.ok(Date.now() - t0 < 5000, 'tarama ' + (Date.now() - t0) + ' ms sürdü');
+  assert.strictEqual(box.record.lines, 300);
+});

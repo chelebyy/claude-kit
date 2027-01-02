@@ -21,16 +21,22 @@
 // özetse ya da satır uygulanmamış bir kuralın özetini taşıyorsa (config_digest) satırdaki her metin özetlenir ve satır
 // rule: 'missing' ya da 'other' taşır.
 //
-// Tarama: kayıt dosyasının ham metni kimlik bilgisi ve kişisel veri biçimleri için taranır; bir eşleşme varsa o kutunun
-// satırları verilmez (withheld: 'scan', yalnızca eşleşen biçimlerin adları). Kısa bir sır özetinden bulunabilir: tarama
-// bu yüzden özetlemeden önce ham metinde yapılır. Çıktı da aynı taramadan geçer; eşleşirse araç hata verir.
+// Tarama: çözülen her satırın bütün metinleri (anahtarlar dahil) özetlenmeden önce kimlik bilgisi ve kişisel veri
+// biçimleri için taranır; bir eşleşme varsa o kutunun satırları verilmez (withheld: 'scan', yalnızca eşleşen biçimlerin
+// adları). Kısa bir sır özetinden bulunabilir; uzun bir metnin özeti bulunamaz: SCAN_MAX karakterden uzun metin bu
+// yüzden taranmaz (sayısı scan_skipped olarak yazılır), çözülemeyen satır da taranmaz (içeriği ne özetiyle ne metniyle
+// çıktıya girer). Desenlerin tekrarları sınırlıdır: aday, taramayı karesel süreye sokan bir metin yazamasın. Çıktı da
+// aynı taramadan geçer; eşleşirse araç hata verir.
 //
 // Sınırlar: (1) Bu araç hiçbir şeye izin vermez: kayıtların başka bir modele verilmesi ayrıca kullanıcının onayını ister
 // ve sözleşmenin 0.12 şartının sağlanıp sağlanmadığına bu araç karar vermez. (2) Kayıt klasörü yöneten oturumun
 // yazabildiği yerde durduğu sürece (3b: servis kullanıcının hesabında) çıktı, kayıtların gerçek olduğunu göstermez.
 // (3) Tarama bilinen biçimleri arar; her sırrı bulmaz. Kurala sabit olarak yazılmış bir değer ve adayın o değeri taşıyan
 // isteği olduğu gibi geçer: kuralı yazan, kimlik bilgisi taşıyabilecek bir yolu sabitlemez (README, "Özet gözlenen yol
-// sır taşımamalıdır"). (4) Yanıttaki sayılar (kullanım) sağlayıcının bildirdiğidir; araç onları doğrulamaz.
+// sır taşımamalıdır"). (4) Yanıttaki sayılar (kullanım) sağlayıcının bildirdiğidir; araç onları doğrulamaz. (5) Özetler
+// anahtarsızdır (iki okuma bayt bayt karşılaştırılabilsin): kısa ve tahmin edilebilir bir değer (ör. bir araç adı ya da
+// bir kişi adı) özetinden denenerek bulunabilir. Özet adayın metnini talimat olarak taşıyamaz; uzun ve rastgele bir sır
+// özetinden bulunamaz; tarama yalnızca adı bilinen biçimleri yakalar.
 const crypto = require('node:crypto');
 const guardAttach = require('./guard-attach.cjs');
 const { safeText } = require('./guard/rules.cjs');
@@ -58,17 +64,19 @@ const USAGE_KEYS = ['input_tokens', 'output_tokens', 'total_tokens', 'cache_crea
   'cached_tokens', 'reasoning_tokens'];
 const INTS = ['n', 'port', 'status', 'bytes', 'body_bytes', 'declared_bytes'];
 const FLAGS = ['complete_body', 'line_truncated', 'paths_truncated', 'digests_truncated', 'observed_truncated', 'header_values_truncated'];
-// Adları bilinen kimlik bilgisi ve kişisel veri biçimleri (ham metinde aranır). Ad çıktıya girer, eşleşen metin girmez.
+// Adları bilinen kimlik bilgisi ve kişisel veri biçimleri. Ad çıktıya girer, eşleşen metin girmez. Her desen sabit bir
+// başla başlar ya da tekrarı sınırlıdır; eşleşme için biçimin başı yeter (sırrın tamamı gerekmez).
+const SCAN_MAX = 8192;
 const SCAN = [
-  ['private_key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
-  ['openai_key', /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}/],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/],
+  ['private_key', /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/],
+  ['openai_key', /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20}/],
+  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{30}|github_pat_[A-Za-z0-9_]{30})/],
   ['aws_key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
-  ['slack_token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
-  ['google_key', /\bAIza[0-9A-Za-z_-]{35}\b/],
-  ['jwt', /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
-  ['bearer', /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i],
-  ['email', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/],
+  ['slack_token', /\bxox[abprs]-[A-Za-z0-9-]{10}/],
+  ['google_key', /\bAIza[0-9A-Za-z_-]{35}/],
+  ['jwt', /\beyJ[A-Za-z0-9_-]{8,256}\.eyJ/],
+  ['bearer', /\bBearer\s{1,8}[A-Za-z0-9._~+/=-]{20}/i],
+  ['email', /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/],
 ];
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -78,6 +86,17 @@ const opaque = v => { const t = textOf(v); return { opaque: sha(t), len: t.lengt
 const opaqueKey = k => '~' + sha(String(k));
 const isCount = v => Number.isSafeInteger(v) && v >= 0;
 const scanHits = text => SCAN.filter(([, re]) => re.test(text)).map(([name]) => name);
+// Çözülmüş bir satırın bütün metinleri: anahtarlar ve değerler, iç içe. Dönen: { hits (ad kümesi), skipped }.
+function scanValue(v, acc, depth = 0) {
+  if (typeof v === 'string') {
+    if (v.length > SCAN_MAX) { acc.skipped++; return acc; }
+    for (const h of scanHits(v)) acc.hits.add(h);
+    // Yüzdeyle kodlanmış biçim (yol ve sorgu böyle gelir) çözülerek de taranır.
+    if (v.includes('%')) { let d = null; try { d = decodeURIComponent(v); } catch { d = v.replace(/%([0-9A-Fa-f]{2})/g, (m, x) => String.fromCharCode(parseInt(x, 16))); } for (const h of scanHits(d)) acc.hits.add(h); }
+  } else if (depth < 128 && Array.isArray(v)) for (const x of v) scanValue(x, acc, depth + 1);
+  else if (depth < 128 && isObj(v)) for (const [k, x] of Object.entries(v)) { scanValue(k, acc, depth + 1); scanValue(x, acc, depth + 1); }
+  return acc;
+}
 
 // Doldurulmuş kuraldan ad ve sabit listeleri. Kayıttaki değerler safeText'ten geçtiği için kural değerleri de aynı
 // yazımla karşılaştırılır. Başlık adları küçük harflidir (servis adları küçük harfle karşılaştırır).
@@ -218,8 +237,11 @@ function lineOf(j, { allow, ruleDigest, model, name, ids }) {
 // Bir kutunun kaydı. dir: recordDirState sonucu; listed: listRecords sonucu.
 function boxOf(state, listed, box, ctx) {
   const out = { id: box.id, name: box.name };
+  // İşaretler (eski biçimli kutu başına işaret ve ortak işaret dosyası) readRecord'un kendi okumasıyla alınır: iki okuyucu
+  // eksikliği aynı kurala göre görsün. readRecord'un okuduğu dosya bu okumayla aynı değilse kutu okunmaz.
+  const facts = guardAttach.readRecord(state.path, { id: box.id, name: box.name, dirState: state });
+  out.dropped = facts.dropped || { present: false, lines: 0 };
   const at = guardAttach.locate(state.path, box, listed, { owner: state.owner });
-  out.dropped = guardAttach.markerFacts(state.path, [guardAttach.recordBase(box.id)], state.owner);
   if (at.problem) { out.record = { found: false, problem: at.problem }; return out; }
   const got = guardAttach.readPlain(at.file, guardAttach.RECORD_MAX, false, state.owner);
   if (!got) { out.record = { found: false, problem: 'unreadable' }; return out; }
@@ -227,20 +249,21 @@ function boxOf(state, listed, box, ctx) {
   const text = got.buf.toString('utf8');
   out.record = { found: true, located_by: at.by, bytes: got.buf.length,
     sha256: crypto.createHash('sha256').update(got.buf).digest('hex') };
-  const hits = scanHits(text);
-  if (hits.length) { out.withheld = 'scan'; out.scan = hits; return out; }
-  const ids = new Map();
-  const lines = [];
-  let unparsed = 0;
+  if (!facts.found || facts.digest !== out.record.sha256) { out.record = { found: false, problem: 'changed_while_read' }; return out; }
+  const parsed = [];
+  const acc = { hits: new Set(), skipped: 0 };
   for (const lineText of text.split('\n')) {
     if (!lineText) continue;
     const j = guardAttach.parseLine(lineText);
-    if (!j) { unparsed++; lines.push({ unparsed: true, len: lineText.length }); continue; }
-    lines.push(lineOf(j, { ...ctx, name: box.name, ids }));
+    parsed.push(j ? { j } : { len: lineText.length });
+    if (j) scanValue(j, acc);
   }
-  out.record.lines = lines.length;
-  out.record.unparsed = unparsed;
-  out.lines = lines;
+  out.record.lines = parsed.length;
+  out.record.unparsed = parsed.filter(p => !p.j).length;
+  out.record.scan_skipped = acc.skipped;
+  if (acc.hits.size) { out.withheld = 'scan'; out.scan = SCAN.map(([name]) => name).filter(n => acc.hits.has(n)); return out; }
+  const ids = new Map();
+  out.lines = parsed.map(p => (p.j ? lineOf(p.j, { ...ctx, name: box.name, ids }) : { unparsed: true, len: p.len }));
   return out;
 }
 
