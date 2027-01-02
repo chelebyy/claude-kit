@@ -836,3 +836,12 @@ test('ACL (okuma grubu): klasöre ya da dosyaya verilen okuma izni ve varsayıla
     assert.throws(() => openRecord(dir, o), /extended POSIX ACL/, what);
   }
 });
+
+test('kayıt (okuma grubu): eski biçimli kutu işareti (.dropped) de açılışta denetlenir ve 0640 yapılır', linuxOnly, () => {
+  const { root, dir, gid } = groupDir();
+  fs.writeFileSync(path.join(dir, 'sb-old.dropped'), 'x\n', { mode: 0o600 });
+  openRecord(dir, { readGroup: gid, lstat: trustAbove(root) });
+  assert.strictEqual(fs.statSync(path.join(dir, 'sb-old.dropped')).mode & 0o7777, 0o640);
+  fs.chmodSync(path.join(dir, 'sb-old.dropped'), 0o660);
+  assert.throws(() => openRecord(dir, { readGroup: gid, lstat: trustAbove(root) }), /writable by its group/);
+});

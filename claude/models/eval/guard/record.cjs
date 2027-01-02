@@ -125,7 +125,8 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
   // yazılmayacak bir dosya da okunabilsin); grubunca ya da başkalarınca yazılabilen bir dosya reddedilir.
   if (readGroup !== undefined) {
     for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith('.jsonl') && name !== MARKER_FILE) continue;
+      // .dropped: eski biçimli, kutu başına işaret dosyası (okuyucu hâlâ okur).
+      if (!name.endsWith('.jsonl') && !name.endsWith('.dropped') && name !== MARKER_FILE) continue;
       let fd;
       try { fd = fs.openSync(path.join(dir, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); } catch (e) { throw new Error('a record file could not be opened (' + (e.code || 'error') + ')'); }
       try { checkGroupFile(fd); } finally { fs.closeSync(fd); }

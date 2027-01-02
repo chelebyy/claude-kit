@@ -1148,3 +1148,20 @@ test('ayrı hesabın kaydı (ACL): klasöre, üst klasöre ya da dosyaya adı ve
   grantAcl(up, 'rwx');
   assert.match(String(recordDirState(path.join(up, 'rec'), o).problem), /writable by its group or by others/);
 });
+
+test('kayıt: var olup okunamayan eski biçimli kutu işareti (.dropped) taşma sayılır, "işaret yok" diye okunmaz', { skip: !POSIX }, () => {
+  const d = tmp();
+  fs.chmodSync(d, 0o700);
+  fs.writeFileSync(path.join(d, 'id-1.jsonl'), sample());
+  assert.deepStrictEqual(readRecord(d, { id: 'id-1', name: 'mev-aa-1' }).dropped, { present: false, lines: 0 });
+  fs.writeFileSync(path.join(d, 'id-1.dropped'), '{"kind":"dropped"}\n');
+  assert.deepStrictEqual(readRecord(d, { id: 'id-1', name: 'mev-aa-1' }).dropped, { present: true, lines: 1 });
+  fs.rmSync(path.join(d, 'id-1.dropped'));
+  fs.symlinkSync(path.join(tmp(), 'yok'), path.join(d, 'id-1.dropped'));
+  assert.deepStrictEqual(readRecord(d, { id: 'id-1', name: 'mev-aa-1' }).dropped, { present: true, lines: 0, overflow: true });
+  // Ayrı hesabın kaydında grubunca yazılabilen eski işaret de okunmaz.
+  const { dir, o } = ownerDir();
+  fs.writeFileSync(path.join(dir, 'id-1.dropped'), '{"kind":"dropped"}\n', { mode: 0o660 });
+  fs.chmodSync(path.join(dir, 'id-1.dropped'), 0o660);
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: recordDirState(dir, o) }).dropped, { present: true, lines: 0, overflow: true });
+});

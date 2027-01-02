@@ -435,8 +435,14 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, own
   }
   for (const [key, n] of admitted) out.modelRequests.unanswered += key === '' ? n : Math.max(0, n - (answered.get(key) || 0));
   // Eski biçim: kutu başına işaret dosyası (<kayıt>.dropped).
-  const mark = readPlain(at.file.replace(/\.jsonl$/, '.dropped'), DROPPED_MAX, true, owner);
+  // Var olup okunamayan (bağlantı, başkasına ait, çok bağlı, grubunca yazılabilen) işaret, ortak işaret dosyası gibi
+  // taşma sayılır: "işaret yok" diye okunmaz.
+  const markFile = at.file.replace(/\.jsonl$/, '.dropped');
+  let markThere = true;
+  try { fs.lstatSync(markFile); } catch (e) { if (e.code === 'ENOENT') markThere = false; }
+  const mark = markThere ? readPlain(markFile, DROPPED_MAX, true, owner) : null;
   if (mark && mark.buf) { out.dropped.present = true; out.dropped.lines = mark.buf.toString('utf8').split('\n').filter(Boolean).length; }
+  else if (markThere) { out.dropped.present = true; out.dropped.overflow = true; }
   // Kimlik verildiyse o kimliğin adıyla yazılmış işaret her zaman okunur: dosya adla bulunduysa (başka bir dosya o
   // kutunun adını taşıyorsa) kimliğin kendi işareti yok sayılmasın.
   const bases = [path.basename(at.file, '.jsonl')];
