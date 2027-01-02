@@ -21,7 +21,7 @@
 //   Manifest tur başladıktan sonra değişirse tur durur (plan, ilk denemeden önce sabittir). Çalıştırıcının deposu
 //   başka bir commit'e geçtiyse de durur (run.cjs ortamı değişmiş bir klasöre devam etmez).
 // - Denetim servisi (isteğe bağlı): tur düzeyinde "guard" (ağ geçidine kayıtlı servis adı) ve "guardRecordDir" (servisin
-//   kayıt klasörü), koşu düzeyinde "guardRules" (o koşunun kural dosyası) run.cjs'in --guard seçeneklerine geçer. Üçü
+//   kayıt klasörü; isteğe bağlı "guardRecordOwner": kaydın sahibi olan servis hesabının kullanıcı kimliği), koşu düzeyinde "guardRules" (o koşunun kural dosyası) run.cjs'in --guard seçeneklerine geçer. Üçü
 //   birlikte verilir: bir tur ya bütün koşularıyla servislidir ya da hiç değildir. Kural dosyalarının içeriği de planın
 //   parçasıdır: özetleri tur başlarken sabitlenir; dosya sonradan değişirse tur sürmez. Kaydı bu betik okumaz ve
 //   puanlamaz (run.cjs sayıları deneme sonucuna yazar). Her koşunun doldurulmuş kuralının özeti (ruleSpecDigest) de
@@ -58,7 +58,7 @@ const testHooks = {};
 const today = () => testHooks.today || new Date().toISOString().slice(0, 10);
 
 // Manifest alanları. Tur düzeyi: bütün koşularda ortak. Koşu düzeyi: modele özgü.
-const ROUND_KEYS = ['name', 'tasks', 'results', 'split', 'repeats', 'backend', 'untrusted', 'openshellImage', 'openshellDistro', 'guard', 'guardRecordDir', 'runs'];
+const ROUND_KEYS = ['name', 'tasks', 'results', 'split', 'repeats', 'backend', 'untrusted', 'openshellImage', 'openshellDistro', 'guard', 'guardRecordDir', 'guardRecordOwner', 'runs'];
 const RUN_KEYS = ['model', 'effort', 'tier', 'cyber', 'task', 'openshellProvider', 'openshellCodexHome', 'codexWindowsSandbox', 'codexAuthStore', 'guardRules', 'reuse'];
 // Dosya yolu taşıyan koşu alanları (göreli yol manifest dosyasının klasörüne göre çözülür).
 const RUN_PATHS = new Set(['openshellCodexHome', 'guardRules']);
@@ -134,6 +134,11 @@ function loadManifest(file) {
   // değişir). Üçünün birlikte verilmesini run.cjs denetler: servisli bir turda kuralı olmayan koşu reddedilir.
   if (m.guard !== undefined) common.push('--guard', str(m.guard, 'manifest.guard'));
   if (m.guardRecordDir !== undefined) common.push('--guard-record-dir', rel(m.guardRecordDir, 'manifest.guardRecordDir'));
+  // Kaydın sahibi olan servis hesabının kullanıcı kimliği (isteğe bağlı; run.cjs --guard-record-owner).
+  if (m.guardRecordOwner !== undefined) {
+    if (!Number.isSafeInteger(m.guardRecordOwner) || m.guardRecordOwner <= 0) throw new Error('manifest.guardRecordOwner: servisin hesabının kullanıcı kimliği (0\'dan büyük bir tam sayı) olmalı');
+    common.push('--guard-record-owner', String(m.guardRecordOwner));
+  }
   if (!Array.isArray(m.runs) || !m.runs.length) throw new Error('manifest.runs: en az bir koşu olmalı');
   if (m.runs.length > 64) throw new Error('manifest.runs: en çok 64 koşu');
   // Kayıt run.cjs'in okuduğu yerden okunur (hesabın gerçek ev klasörü); okunamazsa tur başlamaz. run.cjs'in hata

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { ENTRY, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord } = require('./guard-attach.cjs');
+const { ENTRY, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, listRecords } = require('./guard-attach.cjs');
 const { specDigest } = require('./guard/rules.cjs');
 
 const POSIX = process.platform !== 'win32';
@@ -1023,4 +1023,128 @@ test('kayıt: satırlardaki kural özeti beklenenle karşılaştırılır; özet
   assert.strictEqual(read(req({})).rule, undefined);
   assert.deepStrictEqual(read(req({ rule_digest: other })).rule, { digests: { [other]: 1 }, missing: 0 });
   assert.deepStrictEqual(read(req({ rule_digest: 'kisa' }), want).rule, { digests: {}, missing: 1, expected: want, ok: false });
+});
+
+// --- Ayrı hesabın kaydı (recordDirState owner) ---
+// Testte "ayrı hesap" bu hesaptır (dosyaları gerçekten o yazar); çalıştırıcının kimliği sahte bir kimliktir. Geçici
+// klasörün üstündeki klasörler güvenilir sayılır (CI'da /tmp herkese yazılabilir); altındakiler gerçek kipleriyle okunur.
+const OWNER = POSIX ? process.getuid() : 1;
+const RUNNER = 2147480000;
+const trustedAbove = root => p => { const st = fs.lstatSync(p); return p.startsWith(root) ? st : Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0, mode: st.mode & ~0o022 }); };
+const ownerDir = () => {
+  const root = tmp();
+  fs.chmodSync(root, 0o755);
+  const dir = path.join(root, 'rec');
+  fs.mkdirSync(dir);
+  fs.chmodSync(dir, 0o750);
+  fs.writeFileSync(path.join(dir, 'id-1.jsonl'), sample(), { mode: 0o640 });
+  return { root, dir, o: { owner: OWNER, uid: RUNNER, lstat: trustedAbove(root) } };
+};
+const aclOk = (() => {
+  if (process.platform !== 'linux') return false;
+  const d = tmp();
+  const f = path.join(d, 'x');
+  fs.writeFileSync(f, '', { mode: 0o640 });
+  const r = require('node:child_process').spawnSync('setfacl', ['-m', 'u:nobody:rw', f]);
+  return r.status === 0 && (fs.statSync(f).mode & 0o020) !== 0;
+})();
+const grantAcl = (p, perms) => assert.strictEqual(require('node:child_process').spawnSync('setfacl', ['-m', 'u:nobody:' + perms, p]).status, 0);
+const SAMPLE_LINES = () => sample().split('\n').filter(Boolean).length;
+
+test('ayrı hesabın kaydı: adı verilen hesabın en çok 0750 klasörü ve 0640 dosyaları okunur; kimlik, adla bulma ve yeniden sınama aynı sahiple', { skip: !POSIX }, () => {
+  const { dir, o } = ownerDir();
+  const state = recordDirState(dir, o);
+  assert.deepStrictEqual([state.problem, state.owner, state.uid, state.path], [undefined, OWNER, RUNNER, dir]);
+  assert.ok(!Object.keys(state).includes('lstat'));
+  const r = readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: state });
+  assert.deepStrictEqual([r.found, r.locatedBy, r.lines], [true, 'id', SAMPLE_LINES()]);
+  assert.strictEqual(readRecord(dir, { name: 'mev-aa-1', dirState: state }).locatedBy, 'name');
+  assert.deepStrictEqual(listRecords(dir, { owner: OWNER }).files, [{ file: 'id-1.jsonl', sandbox: 'mev-aa-1' }]);
+  // Sahibi başka bir hesap olarak adlandırılmış okuma bu dosyaları okumaz (dosyanın sahibi o değildir).
+  assert.deepStrictEqual(listRecords(dir, { owner: RUNNER }).files, [{ file: 'id-1.jsonl', sandbox: undefined }]);
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', owner: RUNNER }), { found: false, problem: 'unreadable' });
+  fs.chmodSync(dir, 0o700);
+  assert.strictEqual(recordDirState(dir, o).problem, undefined);
+});
+
+test('ayrı hesabın kaydı: sahibi bu hesap, kök ya da geçersiz olamaz; grubu yazabilen ya da başkalarına açık klasör ve bağlantı reddedilir', { skip: !POSIX }, () => {
+  const { root, dir, o } = ownerDir();
+  assert.match(recordDirState(dir, { ...o, uid: OWNER }).problem, /another account than this one/);
+  for (const bad of [0, -1, 1.5, '1000', NaN]) assert.match(recordDirState(dir, { ...o, owner: bad }).problem, /user id above 0/, String(bad));
+  assert.match(recordDirState(dir, { ...o, owner: RUNNER + 1 }).problem, /must belong to the named record owner/);
+  for (const mode of [0o770, 0o755, 0o751, 0o720]) {
+    fs.chmodSync(dir, mode);
+    assert.match(String(recordDirState(dir, o).problem), /chmod 750 at most/, mode.toString(8));
+  }
+  fs.chmodSync(dir, 0o750);
+  fs.symlinkSync(dir, path.join(root, 'link'));
+  assert.match(recordDirState(path.join(root, 'link'), o).problem, /symbolic link/);
+  fs.symlinkSync(root, path.join(root, 'via'));
+  assert.match(recordDirState(path.join(root, 'via', 'rec'), o).problem, /symbolic link/);
+});
+
+test('ayrı hesabın kaydı: her üst klasör kök ya da o hesabın ve yazılamaz olmalı; bu hesabın 0500 klasörü, yapışkan bitli herkese açık klasör de reddedilir', { skip: !POSIX }, () => {
+  const { root, o } = ownerDir();
+  const make = (parentMode, name) => {
+    const parent = path.join(root, name);
+    fs.mkdirSync(parent);
+    const rec = path.join(parent, 'rec');
+    fs.mkdirSync(rec);
+    fs.chmodSync(rec, 0o750);
+    fs.chmodSync(parent, parentMode);
+    return { parent, rec };
+  };
+  // Bu hesaba (çalıştırıcıya) ait bir üst klasör: izni kapalı olsa da sahibi onu açıp kayıt klasörünü değiştirebilir.
+  const mine = make(0o500, 'mine');
+  const asRunner = p => (p === mine.parent ? Object.assign(Object.create(Object.getPrototypeOf(fs.lstatSync(p))), fs.lstatSync(p), { uid: RUNNER }) : o.lstat(p));
+  try {
+    assert.strictEqual(recordDirState(mine.rec, o).problem, undefined);
+    assert.match(String(recordDirState(mine.rec, { ...o, lstat: asRunner }).problem), /parent folders: one belongs to another account/);
+  } finally { fs.chmodSync(mine.parent, 0o755); }
+  // Eski kipte (sahip adı verilmeden) kabul edilen yapışkan bitli herkese açık üst klasör burada kabul edilmez.
+  const sticky = make(0o1777, 'sticky');
+  assert.match(String(recordDirState(sticky.rec, o).problem), /parent folders: one is writable by its group or by others/);
+  const group = make(0o775, 'group');
+  assert.match(String(recordDirState(group.rec, o).problem), /writable by its group or by others/);
+  assert.strictEqual(recordDirState(make(0o755, 'fine').rec, o).problem, undefined);
+});
+
+test('ayrı hesabın kaydı: grubunca yazılabilen, çok bağlı ya da bağlantı olan kayıt dosyası ve grubunca yazılabilen işaret dosyası okunmaz', { skip: !POSIX }, () => {
+  const { root, dir, o } = ownerDir();
+  const state = recordDirState(dir, o);
+  const file = path.join(dir, 'id-1.jsonl');
+  fs.chmodSync(file, 0o660);
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: state }), { found: false, problem: 'unreadable' });
+  // Aynı dosya eski kipte okunur (klasör bu hesabın 0700 klasörüyken başkası ona ulaşamaz).
+  fs.chmodSync(dir, 0o700);
+  assert.strictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1' }).found, true);
+  fs.chmodSync(dir, 0o750);
+  fs.chmodSync(file, 0o640);
+  const outside = path.join(root, 'disarda.jsonl');
+  fs.linkSync(file, outside);
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: state }), { found: false, problem: 'unreadable' });
+  fs.rmSync(outside);
+  assert.strictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: state }).found, true);
+  fs.writeFileSync(path.join(dir, 'dropped.log'), '{"kind":"dropped","file":"id-1","what":"response"}\n', { mode: 0o640 });
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: state }).dropped, { present: true, lines: 1 });
+  fs.chmodSync(path.join(dir, 'dropped.log'), 0o660);
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: state }).dropped, { present: true, lines: 0, overflow: true });
+  // Dosya bulunamadığında da işaret aynı sahiple okunur.
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-9', name: 'mev-zz-9', dirState: state }), { found: false, problem: 'not_found', dropped: { present: true, lines: 0, overflow: true } });
+});
+
+test('ayrı hesabın kaydı (ACL): klasöre, üst klasöre ya da dosyaya adı verilmiş bir kullanıcıya verilen yazma izni reddedilir', { skip: !aclOk && 'setfacl yok ya da ACL desteklenmiyor' }, () => {
+  const { root, dir, o } = ownerDir();
+  const state = recordDirState(dir, o);
+  grantAcl(path.join(dir, 'id-1.jsonl'), 'rw');
+  assert.deepStrictEqual(readRecord(dir, { id: 'id-1', name: 'mev-aa-1', dirState: state }), { found: false, problem: 'unreadable' });
+  grantAcl(dir, 'rwx');
+  assert.match(String(recordDirState(dir, o).problem), /chmod 750 at most/);
+  const up = path.join(root, 'up');
+  fs.mkdirSync(up, { mode: 0o755 });
+  fs.mkdirSync(path.join(up, 'rec'));
+  fs.chmodSync(path.join(up, 'rec'), 0o750);
+  assert.strictEqual(recordDirState(path.join(up, 'rec'), o).problem, undefined);
+  grantAcl(up, 'rwx');
+  assert.match(String(recordDirState(path.join(up, 'rec'), o).problem), /writable by its group or by others/);
 });

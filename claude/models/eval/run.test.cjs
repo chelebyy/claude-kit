@@ -1657,7 +1657,11 @@ test('çalıştırıcı kimliği: yüklediği kaynak dosyaların özeti; listede
   const own = new Set(files);
   for (const f of files) {
     const src = fs.readFileSync(path.join(__dirname, f), 'utf8');
-    for (const m of src.matchAll(/require\(\s*['"]\.\/([^'"]+)['"]\s*\)/g)) assert.ok(own.has(m[1]), f + ' requires ' + m[1]);
+    // Göreli yol, isteyen dosyanın klasörüne göre çözülür (guard/pins.cjs'teki './rules.cjs', guard/rules.cjs'tir).
+    for (const m of src.matchAll(/require\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g)) {
+      const dep = path.posix.normalize(path.posix.join(path.posix.dirname(f), m[1]));
+      assert.ok(own.has(dep), f + ' requires ' + dep);
+    }
   }
   assert.ok(own.has('run.cjs') && own.has('stats.cjs'));
   assert.ok(!files.some(f => /test|helper/.test(f)));
@@ -4918,4 +4922,91 @@ test('yazarı güvenilmeyen set: decoys anahtarları fixture/ dışına çıkama
     fs.writeFileSync(f, JSON.stringify({ ...t, decoys: { 'src/x.js': [[1, 1]] } }));
     assert.strictEqual(runModule.loadTasks(undefined, undefined, root).length, 1);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// --- Ayrı hesabın kaydı (--guard-record-owner) ---
+// Testte kaydın "ayrı hesabı" bu hesaptır: çalıştırıcının kimliği sahte bir kimlikle değiştirilir ve geçici klasörün
+// üstündeki klasörler güvenilir sayılır (CI'da /tmp herkese yazılabilir).
+const FAKE_RUNNER_UID = 2147480000;
+const ownerChecks = root => {
+  const trusted = p => { const st = fs.lstatSync(p); return p.startsWith(root) ? st : Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0, mode: st.mode & ~0o022 }); };
+  const saved = { problem: guardAttach.recordDirProblem, state: guardAttach.recordDirState };
+  guardAttach.recordDirProblem = (d, o = {}) => saved.problem(d, o.owner === undefined ? o : { ...o, uid: FAKE_RUNNER_UID, lstat: trusted });
+  guardAttach.recordDirState = (d, o = {}) => saved.state(d, o.owner === undefined ? o : { ...o, uid: FAKE_RUNNER_UID, lstat: trusted });
+  return () => { guardAttach.recordDirProblem = saved.problem; guardAttach.recordDirState = saved.state; };
+};
+
+test('ayrı hesabın kaydı: --guard-record-owner yalnızca --guard ile, bir kullanıcı kimliği olarak verilir ve kayıt klasörü onunla denetlenir', { skip: process.platform === 'win32' && 'POSIX kimlikleri' }, () => {
+  const g = guardSetup();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  try {
+    const base = ['--model', 'gpt-6.1-terra', '--effort', 'medium', '--tier', 'fast'];
+    const on = ['--backend', 'openshell', '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', home];
+    const guard = ['--guard', 'eval-guard', '--guard-rules', g.file, '--guard-record-dir', g.recordDir];
+    testHooks.platform = 'linux';
+    assert.throws(() => runModule.parseArgs([...base, ...on, '--guard-record-owner', '1234']), /yalnızca --guard ile/);
+    for (const bad of ['0', '-5', 'eval', '12a', '']) assert.throws(() => runModule.parseArgs([...base, ...on, ...guard, '--guard-record-owner', bad]), /kullanıcı kimliği|unknown|incomplete|gerekir|değer/, bad);
+    // Gerçek kimlikle: kaydın sahibi bu hesap olarak adlandırılamaz (ayrılık anlamsızdır); başka bir kimlik bu klasörün sahibi değildir.
+    assert.throws(() => runModule.parseArgs([...base, ...on, ...guard, '--guard-record-owner', String(process.getuid())]), /--guard-record-dir: the record owner must be another account/);
+    assert.throws(() => runModule.parseArgs([...base, ...on, ...guard, '--guard-record-owner', '2147480001']), /--guard-record-dir: must belong to the named record owner/);
+    const undo = ownerChecks(g.dir);
+    try {
+      const a = runModule.parseArgs([...base, ...on, ...guard, '--guard-record-owner', String(process.getuid())]);
+      assert.strictEqual(a.guardRecordOwner, process.getuid());
+      assert.strictEqual(runModule.guardFor(a).recordOwner, process.getuid());
+    } finally { undo(); }
+    assert.strictEqual(runModule.guardFor(runModule.parseArgs([...base, ...on, ...guard])).recordOwner, undefined);
+  } finally {
+    delete testHooks.platform;
+    fs.rmSync(home, { recursive: true, force: true });
+    g.cleanup();
+  }
+});
+
+test('ayrı hesabın kaydı: uçtan uca çalıştırmada kayıt adı verilen hesabın kaydı olarak okunur ve sahibi ortam kaydına yazılır', { skip: process.platform === 'win32' && 'POSIX kimlikleri' }, () => {
+  const g = guardSetup(GUARD_RULES, { model: 'gpt-fake-model', effort: 'low' });
+  fs.chmodSync(g.recordDir, 0o750);
+  const env = osEnv(GUARD_LINUX);
+  const set = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-set-'));
+  const resultsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-results-'));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eval-test-codexhome-'));
+  const argvSaved = process.argv;
+  const logSaved = console.log;
+  const undo = ownerChecks(g.dir);
+  try {
+    fs.cpSync(path.join(tasksDir, 'fix-pagination'), path.join(set, 'fix-pagination'), { recursive: true });
+    fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: FAKE_ACCOUNT } }));
+    fs.writeFileSync(path.join(codexHome, 'registry.json'), JSON.stringify({ codex: {} }));
+    testHooks.registryPath = path.join(codexHome, 'registry.json');
+    testHooks.platform = 'linux';
+    testHooks.recordSettleMs = 0;
+    let given = null;
+    testHooks.openshellSession = o => { given = o; return env.make(o); };
+    process.argv = [process.execPath, 'run.cjs', '--model', 'gpt-fake-model', '--effort', 'low', '--tier', 'fast', '--backend', 'openshell',
+      '--openshell-image', 'localhost/claude-kit-eval:test', '--openshell-codex-home', codexHome, '--tasks', set, '--results', resultsRoot,
+      '--guard', 'eval-guard', '--guard-rules', g.file, '--guard-record-dir', g.recordDir, '--guard-record-owner', String(process.getuid())];
+    console.log = () => {};
+    withEnv({ FAKE_MODE: 'fix', FAKE_OS_RECORD_DIR: g.recordDir }, () => runModule.main());
+    console.log = logSaved;
+    assert.strictEqual(given.guard.recordOwner, process.getuid());
+    const out = path.join(resultsRoot, fs.readdirSync(resultsRoot).filter(d => d !== 'runs.jsonl')[0]);
+    const s = JSON.parse(fs.readFileSync(path.join(out, 'summary.json'), 'utf8'));
+    assert.deepStrictEqual(s.environment.openshell.guard, { middleware: 'eval-guard', mode: 'enforce', rulesDigest: g.guard.rules.digest, ruleSpecDigest: given.guard.rules.specDigest, recordOwner: process.getuid() });
+    assert.deepStrictEqual([s.tasks[0].pass, s.tasks[0].requestRecord.found, s.tasks[0].requestRecord.modelRequests], [true, true, { admitted: 1, unanswered: 0 }]);
+    // Sahibi farklı (ya da adı verilmemiş) bir sonuç bugünkü ortamla aynı sayılmaz: yeniden kullanılmaz, devam edilmez.
+    const legacy = { ...s.environment, openshell: { ...s.environment.openshell, guard: { ...s.environment.openshell.guard } } };
+    delete legacy.openshell.guard.recordOwner;
+    assert.deepStrictEqual(runModule.environmentDiff(legacy, s.environment), ['openshell.guard']);
+  } finally {
+    undo();
+    console.log = logSaved;
+    process.argv = argvSaved;
+    delete testHooks.platform;
+    delete testHooks.registryPath;
+    delete testHooks.openshellSession;
+    delete testHooks.recordSettleMs;
+    for (const d of [set, resultsRoot, codexHome]) fs.rmSync(d, { recursive: true, force: true });
+    env.cleanup();
+    g.cleanup();
+  }
 });

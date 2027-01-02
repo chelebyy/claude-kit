@@ -53,7 +53,7 @@ const SPLITS = new Set(['dev', 'frozen']);
 const BACKENDS = new Set(['windows', 'openshell']);
 const OPENSHELL_FLAGS = { '--backend': 'backend', '--openshell-distro': 'openshellDistro', '--openshell-image': 'openshellImage',
   '--openshell-provider': 'openshellProvider', '--openshell-codex-home': 'openshellCodexHome',
-  '--guard': 'guard', '--guard-rules': 'guardRules', '--guard-record-dir': 'guardRecordDir' };
+  '--guard': 'guard', '--guard-rules': 'guardRules', '--guard-record-dir': 'guardRecordDir', '--guard-record-owner': 'guardRecordOwner' };
 const GUARD_KEYS = ['guard', 'guardRules', 'guardRecordDir'];
 const IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/;
 
@@ -173,9 +173,15 @@ function parseBackend(a) {
     if (guardGiven.length !== GUARD_KEYS.length) throw new Error('--guard, --guard-rules ve --guard-record-dir birlikte verilir');
     if (platform !== 'linux') throw new Error('--guard yalnızca Linux\'ta kullanılır (denetim servisinin kayıt klasörü çalıştırıcıyla aynı makinede olmalı)');
     if (!guardAttach.NAME_RE.test(a.guard)) throw new Error('--guard gateway\'e kayıtlı bir servis adı olmalı (küçük harf, rakam, "-" ve "_")');
-    const dirProblem = guardAttach.recordDirProblem(a.guardRecordDir);
+    // Kaydın sahibi (isteğe bağlı): servisin ayrı hesabının kullanıcı kimliği; verilirse kayıt o hesaba ait olmalı ve bu
+    // hesap onu okuma grubundan okur (guard-attach.cjs recordDirState owner). Verilmezse kayıt bu hesabındır (0700).
+    if (a.guardRecordOwner !== undefined) {
+      if (typeof a.guardRecordOwner === 'string' && !/^[1-9][0-9]{0,9}$/.test(a.guardRecordOwner)) throw new Error('--guard-record-owner servisin hesabının kullanıcı kimliği (0\'dan büyük bir sayı) olmalı');
+      a.guardRecordOwner = Number(a.guardRecordOwner);
+    }
+    const dirProblem = guardAttach.recordDirProblem(a.guardRecordDir, { owner: a.guardRecordOwner });
     if (dirProblem) throw new Error('--guard-record-dir: ' + dirProblem);
-  }
+  } else if (a.guardRecordOwner !== undefined) throw new Error('--guard-record-owner yalnızca --guard ile verilir');
   if (isClaude) {
     if (a.openshellCodexHome !== undefined) throw new Error('--openshell-codex-home Claude adaylarında kullanılmaz (hesap kimliği yok; giriş belirtecini gateway tutar)');
     return;
@@ -628,7 +634,7 @@ function guardFor(a) {
   if (!a.guardLoaded) {
     let rules;
     try { rules = guardAttach.loadRules(a.guardRules, { model: a.model, effort: a.effort }); } catch (e) { throw new Error('--guard-rules: ' + e.message); }
-    Object.defineProperty(a, 'guardLoaded', { value: { name: a.guard, rules, recordDir: a.guardRecordDir }, enumerable: false, configurable: true });
+    Object.defineProperty(a, 'guardLoaded', { value: { name: a.guard, rules, recordDir: a.guardRecordDir, ...(a.guardRecordOwner !== undefined ? { recordOwner: a.guardRecordOwner } : {}) }, enumerable: false, configurable: true });
   }
   return a.guardLoaded;
 }
@@ -1840,7 +1846,7 @@ const ENV_FIELDS = ['runner', 'taskSet', 'codexWindowsSandbox', 'codexAuthStore'
 
 // Çalıştırıcının yüklediği kaynak dosyalar (bu klasörde; testler ve yardımcılar hariç). run.cjs'e yeni bir yerel
 // require eklenirse buraya da eklenir (run.test.cjs denetler).
-const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs', 'guard-attach.cjs', 'guard/rules.cjs', 'stems.cjs', 'stage.cjs'];
+const RUNNER_FILES = ['run.cjs', 'stats.cjs', 'openshell.cjs', 'guard-attach.cjs', 'guard/rules.cjs', 'guard/pins.cjs', 'stems.cjs', 'stage.cjs'];
 function runnerDigest() {
   const h = crypto.createHash('sha256');
   for (const f of [...RUNNER_FILES].sort()) {

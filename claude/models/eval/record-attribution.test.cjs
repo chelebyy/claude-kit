@@ -557,3 +557,36 @@ test('ağ geçidi komutu: gerçek yol PATH\'teki adıyla çalıştırılır; ort
   process.env.OPENSHELL_TEST_GATEWAY_MARK = 'ulasti';
   try { assert.strictEqual(gatewayCli(real, { trusted: f => f })(['x']).stdout, 'ulasti'); } finally { delete process.env.OPENSHELL_TEST_GATEWAY_MARK; }
 });
+
+// --- Ayrı hesabın kaydı (recordDirState owner) ---
+test('ayrı hesabın kaydı: klasörün sahibi adı verilmişse listeleme ve bulma da onunla yapılır; grubunca yazılabilen dosya hiçbir satıra atfedilmez', { skip: process.platform === 'win32' && 'POSIX kimlikleri' }, () => {
+  const { recordDirState } = require('./guard-attach.cjs');
+  const r = recordDir();
+  fs.chmodSync(r.dir, 0o750);
+  const root = path.dirname(r.dir);
+  const trusted = p => { const st = fs.lstatSync(p); return p.startsWith(root) ? st : Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0, mode: st.mode & ~0o022 }); };
+  const b1 = box(RUN_A, 1), late = box(RUN_A, 9);
+  r.forBox(b1);
+  // Aynı çalıştırmanın adını taşıyan ama hiçbir girişime bağlı olmayan dosya: eski kipte satıra atfedilir (rowOnly).
+  r.write('x-late.jsonl', late.name);
+  fs.chmodSync(path.join(r.dir, 'x-late.jsonl'), 0o660);
+  const summary = { tasks: [{ id: 't1', run: 1, pass: true, requestRecord: rec(b1) }] };
+  fs.chmodSync(r.dir, 0o700);
+  const legacy = attribute(summary, r.dir, { ...routes, dirState: recordDirState(r.dir) });
+  assert.deepStrictEqual(legacy.rowOnly.map(x => x.file), ['x-late.jsonl']);
+  fs.chmodSync(r.dir, 0o750);
+  const state = recordDirState(r.dir, { owner: process.getuid(), uid: 2147480000, lstat: trusted });
+  assert.strictEqual(state.problem, undefined);
+  const out = attribute(summary, r.dir, { ...routes, dirState: state });
+  assert.deepStrictEqual([out.problem, out.rowOnly, out.unattributed], [null, [], [{ file: 'x-late.jsonl', sandbox: null }]]);
+  assert.deepStrictEqual(out.finished.map(x => [x.id, x.file]), [['t1', `${b1.id}.jsonl`]]);
+});
+
+test('komut satırı: --guard-record-owner bir kullanıcı kimliğidir ve kayıt klasörü onunla denetlenir', { skip: process.platform === 'win32' && 'POSIX kimlikleri' }, () => {
+  const r = recordDir();
+  const res = tmp();
+  fs.writeFileSync(path.join(res, 'summary.json'), JSON.stringify({ model: 'gpt-fake', effort: 'low', tasks: [] }));
+  for (const bad of ['0', 'eval', '-3']) assert.throws(() => main([res, '--guard-record-dir', r.dir, '--guard-record-owner', bad]), /kullanıcı kimliği/, bad);
+  assert.throws(() => main([res, '--guard-record-dir', r.dir, '--guard-record-owner', String(process.getuid())]), /--guard-record-dir: the record owner must be another account/);
+  assert.throws(() => main([res, '--guard-record-dir', r.dir, '--guard-record-owner', '2147480001']), /--guard-record-dir: must belong to the named record owner/);
+});

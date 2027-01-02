@@ -2,8 +2,8 @@
 // Denetim servisini (eval/guard/) aday sandbox'ına bağlayan parçalar: kural dosyasını okur ve koşunun modeliyle
 // doldurur, politikadaki bağlama girdisini kurar, gateway'in geri bildirdiği girdiyi istenenle karşılaştırır ve koşudan
 // sonra o sandbox'ın istek kaydını sayar. Servisi başlatmaz, durdurmaz ve gateway'e kaydetmez: bunlar kurulumun işidir
-// (claude/models/README.md, "Denetim servisi"). Burada gRPC yoktur; yalnızca guard/rules.cjs yüklenir, bu yüzden
-// çalıştırıcı ve testleri paket kurulumu istemez.
+// (claude/models/README.md, "Denetim servisi"). Burada gRPC yoktur; yalnızca guard/rules.cjs ve guard/pins.cjs
+// (üst klasör denetimi; o da yalnızca rules.cjs'i yükler) yüklenir, bu yüzden çalıştırıcı ve testleri paket kurulumu istemez.
 //
 // Kayıt hiçbir sonucu değiştirmez: sayılar denemenin sonucuna olduğu gibi yazılır, yorumlanmaz (eksik kaydın ölçümde
 // nasıl sayılacağı ölçüm kurallarının konusudur).
@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { specProblem, safeText, specDigest, canonJson } = require('./guard/rules.cjs');
+const { untrustedPath } = require('./guard/pins.cjs');
 
 // Politikadaki girdinin anahtarı ve kayıtlı servis adının biçimi ("openshell/" ile başlayan yerleşik adlar olamaz).
 const ENTRY = 'model-eval-guard';
@@ -180,30 +181,52 @@ function attachedProblem(readBack, want) {
   return null;
 }
 
-// Kayıt klasörü servisin yazdığı klasördür: mutlak, var olan, bu kullanıcıya ait ve başkasına kapalı (POSIX).
+// Kayıt klasörü servisin yazdığı klasördür: mutlak, var olan, POSIX'te bu kullanıcıya ait ve başkasına kapalı (0700).
 // Yolun hiçbir bileşeni bağlantı olamaz ve hiçbir üst klasörü başka bir kullanıcının değiştirebileceği bir klasör
 // olamaz (başkasına ait, ya da yapışkan bit olmadan gruba/herkese yazılabilir): öyle bir üst klasörde başka bir
 // kullanıcı kayıt klasörünü yeniden adlandırıp yerine kendi klasörünü koyabilir. Dönüş: { problem } ya da klasörün
-// kimliği { dev, ino }; kayıt okunurken aynı klasör olduğu bununla yeniden sınanır (readRecord dirState).
-function recordDirState(dir) {
+// kimliği { dev, ino, path }; kayıt okunurken aynı klasör olduğu bununla yeniden sınanır (readRecord dirState).
+//
+// owner (isteğe bağlı): servisin ayrı hesabının kullanıcı kimliği (sayı). Verilirse kayıt o hesabındır ve bu hesap onu
+// yalnızca okuma grubundan okur (klasör en çok 0750, dosyalar en çok 0640: guard/record.cjs, readGroup). O zaman
+// klasör o hesaba aittir, grubu yazamaz ve başkalarına kapalıdır; klasörün her üst klasörü kök ya da o hesaba aittir ve
+// grubu da başkaları da yazamaz (yapışkan bit ayrıcalık tanımaz; bu hesaba ait bir üst klasör, izni kapalı olsa da
+// sahibi tarafından açılabilir). ACL'de grup bitleri maskedir: adı verilmiş bir kullanıcıya ya da gruba verilen yazma
+// izni grup yazma biti olarak görünür ve reddedilir (Linux POSIX ACL'leri; NFSv4 ACL'leri bu denetimin dışındadır).
+// Kayıt dosyaları o hesaba ait, tek bağlı ve grubunca ya da başkalarınca yazılamayan sıradan dosyalardır (readPlain).
+// Dönüşe owner ve uid de eklenir. uid: bu hesabın kimliği, lstat: testler için değiştirilebilir.
+function recordDirState(dir, { owner, uid = typeof process.getuid === 'function' ? process.getuid() : -1, lstat = fs.lstatSync } = {}) {
   if (typeof dir !== 'string' || !path.isAbsolute(dir)) return { problem: 'must be an absolute path' };
   // "." ve ".." bileşenleri reddedilir: path.resolve "bağlantı/.." yazımını metin olarak sadeleştirir, çekirdek ise
   // yolu bağlantının içinden çözer; denetlenen yol ile okunan yol ayrışırdı.
   if (dir.split(process.platform === 'win32' ? /[\\/]+/ : /\/+/).some(part => part === '.' || part === '..')) return { problem: 'must not contain a "." or ".." component' };
+  if (owner !== undefined) {
+    if (process.platform === 'win32') return { problem: 'a named record owner needs a POSIX system' };
+    if (!Number.isSafeInteger(owner) || owner <= 0) return { problem: 'the record owner must be a user id above 0' };
+    if (owner === uid) return { problem: 'the record owner must be another account than this one' };
+  }
   // path.resolve sondaki bölüyü atar: "bağlantı/" yazımı lstat'ın bağlantıyı izlemesine yol açmasın.
   const clean = path.resolve(dir);
   let st, real;
-  try { st = fs.lstatSync(clean); } catch { return { problem: 'does not exist' }; }
+  try { st = lstat(clean); } catch { return { problem: 'does not exist' }; }
   if (st.isSymbolicLink()) return { problem: 'is a symbolic link' };
   if (!st.isDirectory()) return { problem: 'is not a directory' };
   try { real = fs.realpathSync(clean); } catch { return { problem: 'does not exist' }; }
   if (real !== clean) return { problem: 'has a symbolic link in its path' };
+  if (owner !== undefined) {
+    if (st.uid !== owner) return { problem: 'must belong to the named record owner' };
+    if (st.mode & 0o027) return { problem: 'must not be writable by its group or open to others (chmod 750 at most)' };
+    const up = untrustedPath(path.dirname(clean), { uid: owner, lstat });
+    if (up) return { problem: 'parent folders: ' + up.replace(/^a folder on the path /, 'one ').replace(/^a path component /, 'one ') };
+    // lstat sayılamaz bir alan olarak saklanır: kayıt okunurken klasör aynı denetimle yeniden sınanır (readRecord dirState).
+    return Object.defineProperty({ dev: st.dev, ino: st.ino, path: clean, owner, uid }, 'lstat', { value: lstat });
+  }
   if (process.platform !== 'win32') {
-    const me = process.getuid();
+    const me = uid;
     if (st.uid !== me || (st.mode & 0o077)) return { problem: 'must belong to this user and be closed to group and others (chmod 700)' };
     for (let p = path.dirname(clean); ; p = path.dirname(p)) {
       let up;
-      try { up = fs.lstatSync(p); } catch { return { problem: 'a parent folder could not be read' }; }
+      try { up = lstat(p); } catch { return { problem: 'a parent folder could not be read' }; }
       const othersWrite = (up.mode & 0o022) && !(up.mode & 0o1000);
       if ((up.uid !== me && up.uid !== 0) || othersWrite) return { problem: 'a parent folder can be changed by other users' };
       if (p === path.dirname(p)) break;
@@ -211,17 +234,20 @@ function recordDirState(dir) {
   }
   return { dev: st.dev, ino: st.ino, path: clean };
 }
-const recordDirProblem = dir => recordDirState(dir).problem || null;
+const recordDirProblem = (dir, o) => recordDirState(dir, o).problem || null;
 
 // Bağlantıyı izlemeden, normal ve sınırı aşmayan bir dosyayı okur; okunamazsa null. Servis dosyalarını bu kullanıcıyla
 // ve tek adla yazar: başkasına ait ya da birden çok adı olan (sabit bağlantı) bir dosya okunmaz.
-function readPlain(file, max, onlyHead) {
+// owner: kaydın sahibi olarak adı verilmiş hesap (recordDirState owner); verilmezse bu hesap. Adı verilmiş hesabın
+// dosyası grubunca ya da başkalarınca yazılabiliyorsa (ACL maskesi dahil) okunmaz.
+function readPlain(file, max, onlyHead, owner) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return null;
-    if (process.platform !== 'win32' && (st.uid !== process.getuid() || st.nlink !== 1)) return null;
+    if (process.platform !== 'win32' && (st.uid !== (owner === undefined ? process.getuid() : owner) || st.nlink !== 1)) return null;
+    if (owner !== undefined && (st.mode & 0o022)) return null;
     if (!onlyHead && st.size > max) return { tooLarge: st.size };
     const buf = Buffer.alloc(Math.min(st.size, max));
     let k = 0, n;
@@ -238,11 +264,11 @@ const recordBase = id => (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ? id : '
 // Klasörün ortak işaret dosyasından kayıt dosyası adları (bases; boşsa yalnızca taşma aranır) için: { present, lines,
 // overflow? }. Kapalı okunur: dosya var ama okunamıyor (bağlantı, başkasına ait, sınırı aşmış), boş, ya da bozuk ya da
 // tanınmayan bir satır taşıyorsa taşma sayılır; taşma satırı olan klasörde her kaydın eksik olabileceği varsayılır.
-function markerFacts(dir, bases) {
+function markerFacts(dir, bases, owner) {
   const out = { present: false, lines: 0 };
   const markerFile = path.join(dir, MARKER_FILE);
   try { fs.lstatSync(markerFile); } catch (e) { if (e.code === 'ENOENT') return out; }
-  const all = readPlain(markerFile, MARKER_MAX, false);
+  const all = readPlain(markerFile, MARKER_MAX, false, owner);
   const fail = () => { out.present = true; out.overflow = true; };
   if (!all || all.tooLarge || !all.buf.length) { fail(); return out; }
   for (const text of all.buf.toString('utf8').split('\n')) {
@@ -259,13 +285,13 @@ function markerFacts(dir, bases) {
 // bu kutunun adı olan tek dosya aranır (servisin dosya adında kullandığı kimliğin gateway'in bildirdiğiyle aynı olduğu
 // canlı görülmedi). Kutu adları koşuya özgü ve rastgeledir.
 // listed: önceden alınmış bir listRecords sonucu (verilmezse klasör burada listelenir); çok girişimi aynı klasörde arayan
-// okuyucu klasörü her girişim için yeniden taramasın.
-function locate(dir, { id, name }, listed) {
+// okuyucu klasörü her girişim için yeniden taramasın. owner: recordDirState owner (readPlain).
+function locate(dir, { id, name }, listed, { owner } = {}) {
   if (typeof id === 'string' && id) {
     const f = path.join(dir, recordBase(id) + '.jsonl');
     try { if (fs.lstatSync(f).isFile()) return { file: f, by: 'id' }; } catch { /* aşağıda adla aranır */ }
   }
-  const all = listed || listRecords(dir);
+  const all = listed || listRecords(dir, { owner });
   if (all.problem) return { problem: all.problem };
   const hits = all.files.filter(f => f.sandbox === name);
   if (hits.length === 1) return { file: path.join(dir, hits[0].file), by: 'name' };
@@ -274,8 +300,8 @@ function locate(dir, { id, name }, listed) {
 
 // Bir kayıt dosyasının sahibi: sandbox adını taşıyan ilk satırdaki ad (eski biçimli bir istek sonu satırı ad taşımaz).
 // Dosyanın yalnızca başı okunur; okunamayan ya da ad taşımayan dosyada undefined.
-function ownerOf(file) {
-  const head = readPlain(file, FIRST_LINE_MAX, true);
+function ownerOf(file, owner) {
+  const head = readPlain(file, FIRST_LINE_MAX, true, owner);
   if (!head || !head.buf) return undefined;
   const text = head.buf.toString('utf8');
   for (let from = 0; from < text.length;) {
@@ -291,11 +317,11 @@ function ownerOf(file) {
 // Kayıt klasöründeki bütün kayıt dosyaları (<ad>.jsonl) ve sahipleri: { files: [{ file, sandbox }] }; sandbox, sahibi
 // okunamayan dosyada undefined. Dosya adları sıralıdır. Klasör okunamıyorsa ya da dosya sayısı sınırı aşıyorsa
 // { problem } (unreadable, too_many_files): eksik bir liste "başka kayıt yok" diye okunmasın.
-function listRecords(dir) {
+function listRecords(dir, { owner } = {}) {
   let names;
   try { names = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl')).sort(); } catch { return { problem: 'unreadable' }; }
   if (names.length > SCAN_MAX_FILES) return { problem: 'too_many_files' };
-  return { files: names.map(n => ({ file: n, sandbox: ownerOf(path.join(dir, n)) })) };
+  return { files: names.map(n => ({ file: n, sandbox: ownerOf(path.join(dir, n), owner) })) };
 }
 
 // Sayaç anahtarı kayıttan gelen bir metindir: kısaltılır, sayısı sınırlıdır ve nesnenin kendi alanı olarak tutulur.
@@ -316,21 +342,23 @@ const bump = (map, key, cap = 32) => {
 // nesne yerel yol taşımaz. found false ise problem alanı nedenini söyler (not_found, ambiguous, unreadable, too_large, too_many_files,
 // folder_changed). dirState (isteğe bağlı): recordDirState'in daha önce döndürdüğü kimlik; verilirse klasör yeniden
 // sınanır ve aynı klasör değilse kayıt okunmaz.
-function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest }) {
+// owner: recordDirState owner; dirState verildiyse onunki kullanılır.
+function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, owner: given }) {
+  const owner = dirState ? dirState.owner : given;
   if (dirState) {
-    const now = recordDirState(dir);
+    const now = recordDirState(dir, { owner: dirState.owner, uid: dirState.uid, lstat: dirState.lstat });
     if (now.problem || now.dev !== dirState.dev || now.ino !== dirState.ino) return { found: false, problem: 'folder_changed' };
     // Bundan sonraki her okuma denetlenen yolun kendisiyle yapılır.
     dir = now.path;
   }
-  const at = locate(dir, { id, name });
+  const at = locate(dir, { id, name }, undefined, { owner });
   if (at.problem) {
     // Kayıt dosyası yoksa da işaret okunur: klasör ya da dosya sayısı doluyken ilk satırı yazılamayan bir kutunun
     // dosyası hiç açılmaz, eksikliği yalnızca ortak işaret dosyasında görünür (kimliğinden türeyen dosya adıyla).
-    const dropped = markerFacts(dir, typeof id === 'string' && id ? [recordBase(id)] : []);
+    const dropped = markerFacts(dir, typeof id === 'string' && id ? [recordBase(id)] : [], owner);
     return dropped.present ? { found: false, problem: at.problem, dropped } : { found: false, problem: at.problem };
   }
-  const got = readPlain(at.file, RECORD_MAX, false);
+  const got = readPlain(at.file, RECORD_MAX, false, owner);
   if (!got) return { found: false, problem: 'unreadable' };
   if (got.tooLarge) return { found: false, problem: 'too_large' };
   const models = new Set(modelRoutes);
@@ -407,13 +435,13 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest }) {
   }
   for (const [key, n] of admitted) out.modelRequests.unanswered += key === '' ? n : Math.max(0, n - (answered.get(key) || 0));
   // Eski biçim: kutu başına işaret dosyası (<kayıt>.dropped).
-  const mark = readPlain(at.file.replace(/\.jsonl$/, '.dropped'), DROPPED_MAX, true);
+  const mark = readPlain(at.file.replace(/\.jsonl$/, '.dropped'), DROPPED_MAX, true, owner);
   if (mark && mark.buf) { out.dropped.present = true; out.dropped.lines = mark.buf.toString('utf8').split('\n').filter(Boolean).length; }
   // Kimlik verildiyse o kimliğin adıyla yazılmış işaret her zaman okunur: dosya adla bulunduysa (başka bir dosya o
   // kutunun adını taşıyorsa) kimliğin kendi işareti yok sayılmasın.
   const bases = [path.basename(at.file, '.jsonl')];
   if (typeof id === 'string' && id && !bases.includes(recordBase(id))) bases.push(recordBase(id));
-  const shared = markerFacts(dir, bases);
+  const shared = markerFacts(dir, bases, owner);
   if (shared.present) { out.dropped.present = true; out.dropped.lines += shared.lines; }
   if (shared.overflow) out.dropped.overflow = true;
   return out;

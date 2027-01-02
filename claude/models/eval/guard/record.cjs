@@ -2,9 +2,18 @@
 // İstek kaydının yazıcısı. Sandbox başına bir JSONL dosyası; her satır tek bir olaydır ve yalnızca çıkarılmış
 // alanları taşır: gövde, başlık değeri (kuralda adı yazılı olanlar dışında) ve kimlik bilgisi kayda girmez.
 // Klasör 0700, dosyalar 0600 olmalı ve bu sürecin kullanıcısına ait olmalıdır (POSIX); değilse servis başlamaz.
+//
+// Okuma grubu (readGroup, isteğe bağlı; service.cjs --record-group): servis ayrı bir hesapta çalışırken kaydı yöneten
+// hesap yalnızca bu grubun üyesi olarak okur. O zaman klasörü kök önceden kurar ve servis onu yaratmaz: klasör var
+// olmalı, bu sürecin kullanıcısına ait olmalı, grubu readGroup olmalı, setgid biti (yeni dosyalar klasörün grubunu
+// alır) açık olmalı, grubu yazamamalı ve başkalarına kapalı olmalıdır (02750); klasör ve her üst klasörü bağlantı
+// olmayan, kök ya da bu hesaba ait ve grubunca ya da başkalarınca yazılamayan klasörlerdir (pins.cjs untrustedPath).
+// Dosyalar 0640'tır: açılış kipi umask'e bağlı olduğu ve var olan dosyada hiç uygulanmadığı için her açılışta açılan
+// dosya üzerinde yeniden ayarlanır; dosya bu hesaba ait değilse ya da grubu readGroup değilse yazılmaz.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { untrustedPath } = require('./pins.cjs');
 
 const MAX_LINE_BYTES = 256 * 1024;
 // Bir sandbox'ın kayıt dosyasının üst sınırı. Aşılırsa yazma hata verir ve servis o sandbox'ın isteklerini reddeder:
@@ -33,18 +42,32 @@ const MARKER_BYTES = 1024 * 1024;
 const OVERFLOW_RESERVE = 256;
 
 function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RESPONSE_LINE_BYTES, maxTotalBytes = MAX_TOTAL_BYTES,
-  maxFiles = MAX_FILES, markerBytes = MARKER_BYTES } = {}) {
+  maxFiles = MAX_FILES, markerBytes = MARKER_BYTES, readGroup, lstat } = {}) {
   if (!(responseLineBytes > 0 && responseLineBytes < maxFileBytes)) throw new Error('the response line limit must be smaller than the file limit');
   if (!(responseLineBytes < maxTotalBytes)) throw new Error('the response line limit must be smaller than the total limit');
   if (!(Number.isSafeInteger(maxFiles) && maxFiles > 0)) throw new Error('the file count limit must be a positive integer');
   if (!(markerBytes >= 4 * OVERFLOW_RESERVE)) throw new Error('the marker file limit is too small');
   if (!path.isAbsolute(dir)) throw new Error('the record directory must be an absolute path');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = fs.lstatSync(dir);
-  if (!st.isDirectory()) throw new Error('the record path is not a directory');
-  if (process.platform !== 'win32') {
+  if (readGroup !== undefined) {
+    if (process.platform === 'win32') throw new Error('a record read group needs a POSIX system');
+    if (!Number.isSafeInteger(readGroup) || readGroup < 0) throw new Error('the record read group must be a group id');
+    let st;
+    try { st = fs.lstatSync(dir); } catch (e) { throw new Error('the record directory must already exist (set up by root with the read group; ' + (e.code || 'error') + ')'); }
+    // lstat: yalnızca üst klasörlerin denetimi için, testlerde değiştirilebilir.
+    const bad = untrustedPath(dir, { uid: process.getuid(), lstat });
+    if (bad) throw new Error('the record directory: ' + bad);
     if (st.uid !== process.getuid()) throw new Error('the record directory belongs to another user');
-    if (st.mode & 0o077) throw new Error('the record directory must not be accessible to group or others (chmod 700)');
+    if (st.gid !== readGroup) throw new Error('the record directory does not have the read group');
+    if (!(st.mode & 0o2000)) throw new Error('the record directory must be setgid, so new files get the read group (chmod 2750)');
+    if (st.mode & 0o027) throw new Error('the record directory must not be writable by its group or open to others (chmod 2750)');
+  } else {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory()) throw new Error('the record path is not a directory');
+    if (process.platform !== 'win32') {
+      if (st.uid !== process.getuid()) throw new Error('the record directory belongs to another user');
+      if (st.mode & 0o077) throw new Error('the record directory must not be accessible to group or others (chmod 700)');
+    }
   }
   // Dosya adı çağıranın verdiği sandbox kimliğinden türer: güvenli karakterler değilse kimliğin özeti kullanılır.
   const fileFor = sandboxId => {
@@ -88,7 +111,7 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
     }
   }
   // Testler yazma ve eşitleme çağrılarını değiştirebilsin diye ayrı tutulur.
-  const io = { writeSync: fs.writeSync, fdatasyncSync: fs.fdatasyncSync, ftruncateSync: fs.ftruncateSync,
+  const io = { writeSync: fs.writeSync, fdatasyncSync: fs.fdatasyncSync, ftruncateSync: fs.ftruncateSync, fstatSync: fs.fstatSync,
     // Yeni oluşturulan dosyanın klasör girdisi de diske inmelidir; yoksa güç kesintisinde dosyanın kendisi kaybolabilir.
     // Windows'ta klasör açılıp eşitlenemez; orada bu adım atlanır.
     syncDir() {
@@ -96,7 +119,18 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       const dfd = fs.openSync(dir, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0));
       try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
     } };
-  const open = file => fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), 0o600);
+  const fileMode = readGroup !== undefined ? 0o640 : 0o600;
+  const open = file => {
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), fileMode);
+    if (readGroup === undefined) return fd;
+    try {
+      const st = io.fstatSync(fd);
+      if (!st.isFile() || st.uid !== process.getuid()) throw new Error('a record file is not a regular file of this user');
+      if (st.gid !== readGroup) throw new Error('a record file does not have the read group (is the directory setgid?)');
+      if ((st.mode & 0o7777) !== fileMode) fs.fchmodSync(fd, fileMode);
+    } catch (e) { fs.closeSync(fd); throw e; }
+    return fd;
+  };
   // Yarım kalan satırı geri alır. Windows'ta yalnızca ekleme izniyle (O_APPEND) açılan tanıtıcı dosyayı kısaltamaz;
   // kısaltma olmadıysa dosya yazma izniyle ayrıca açılıp kısaltılır. O da olmazsa hata fırlatır.
   const rollback = (fd, file, size) => {
