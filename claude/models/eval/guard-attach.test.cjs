@@ -960,3 +960,40 @@ test('reddetme kipindeki kural dosyasında gövdesi serbest yan yol hatadır; ka
   assert.strictEqual(loadRules(ruleFile(ruleSpec({ routes: [modelRoute(), { ...free, body: 'none' }] })), run).mode, 'enforce');
   assert.strictEqual(loadRules(ruleFile(ruleSpec()), run).mode, 'enforce');
 });
+
+test('kayıt: klasörün ortak işaret dosyası okunur; taşma varsa her kutunun kaydı eksik olabilir', () => {
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'x-77.jsonl'), sample());
+  fs.writeFileSync(path.join(d, 'x-88.jsonl'), line({ kind: 'request', request_id: 'q', sandbox: 'mev-bb-2', decision: 'allow' }));
+  fs.writeFileSync(path.join(d, 'dropped.log'), '{"kind":"dropped","file":"x-77","what":"response"}\n{"kind":"dropped","file":"x-99","what":"request"}\n');
+  assert.deepStrictEqual(readRecord(d, { id: 'x-77', name: 'mev-aa-1' }).dropped, { present: true, lines: 1 });
+  assert.deepStrictEqual(readRecord(d, { id: 'x-88', name: 'mev-bb-2' }).dropped, { present: false, lines: 0 });
+  fs.appendFileSync(path.join(d, 'dropped.log'), '{"kind":"overflow"}\n');
+  assert.deepStrictEqual(readRecord(d, { id: 'x-88', name: 'mev-bb-2' }).dropped, { present: true, lines: 0, overflow: true });
+  // Okunamayan (bağlantı) ya da sınırı aşan bir işaret dosyası da eksiklik sayılır: "işaret yok" diye okunmaz.
+  fs.rmSync(path.join(d, 'dropped.log'));
+  fs.writeFileSync(path.join(d, 'dropped.log'), 'x'.repeat(3 * 1024 * 1024));
+  assert.deepStrictEqual(readRecord(d, { id: 'x-88', name: 'mev-bb-2' }).dropped, { present: true, lines: 0, overflow: true });
+});
+
+test('kayıt: ortak işaret dosyası boş, bozuk ya da tanınmayan satırlıysa taşma sayılır; kayıt dosyası yoksa da işaret okunur', () => {
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'x-88.jsonl'), line({ kind: 'request', request_id: 'q', sandbox: 'mev-bb-2', decision: 'allow' }));
+  const m = path.join(d, 'dropped.log');
+  for (const text of ['', '{"kind":"dropped","file":"x-1","what":"request"}\n{"kind":"dro', '{"kind":"baska"}\n', '{"kind":"dropped"}\n']) {
+    fs.writeFileSync(m, text);
+    assert.deepStrictEqual(readRecord(d, { id: 'x-88', name: 'mev-bb-2' }).dropped, { present: true, lines: 0, overflow: true }, JSON.stringify(text));
+  }
+  // Klasör doluyken ilk satırı yazılamayan kutunun dosyası yoktur; eksikliği işaretten okunur.
+  fs.writeFileSync(m, '{"kind":"dropped","file":"yeni-1","what":"request"}\n');
+  assert.deepStrictEqual(readRecord(d, { id: 'yeni-1', name: 'mev-yeni-1' }), { found: false, problem: 'not_found', dropped: { present: true, lines: 1 } });
+  assert.deepStrictEqual(readRecord(d, { id: 'baska-2', name: 'mev-baska-2' }), { found: false, problem: 'not_found' });
+});
+
+test('kayıt: dosya adla bulunsa da kimliğin kendi işareti okunur (başka bir dosya kutunun adını taşıyabilir)', () => {
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'sahte-1.jsonl'), line({ kind: 'request', request_id: 'q', sandbox: 'mev-gercek-1', decision: 'allow' }));
+  fs.writeFileSync(path.join(d, 'dropped.log'), '{"kind":"dropped","file":"gercek-id","what":"request"}\n');
+  const r = readRecord(d, { id: 'gercek-id', name: 'mev-gercek-1' });
+  assert.deepStrictEqual([r.found, r.locatedBy, r.dropped], [true, 'name', { present: true, lines: 1 }]);
+});
