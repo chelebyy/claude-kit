@@ -5,9 +5,13 @@
 // Kimlik bilgisini hiçbir zaman görmez; gövdeleri ve yanıt içeriğini kayda yazmaz.
 //
 // Çalıştırma:
-//   node service.cjs --listen 127.0.0.1:<port> --record-dir <mutlak klasör> \
+//   node service.cjs --listen 127.0.0.1:<port> --record-dir <mutlak klasör> --rules-dir <mutlak klasör> \
 //     --tls-cert <pem> --tls-key <pem> --jwt-public-key <pem> --gateway-id <ad> --audience <aud> [--jwt-kid <kid>]
-//   node service.cjs --listen 127.0.0.1:<port> --record-dir <mutlak klasör> --insecure-local
+//   node service.cjs --listen 127.0.0.1:<port> --record-dir <mutlak klasör> [--rules-dir <mutlak klasör>] --insecure-local
+// --rules-dir: sabitlenmiş kuralların klasörü (pins.cjs). Verilince politikadan gelen kural yalnızca özeti oradaki bir
+// dosyanınkiyse kabul edilir; öteki her kural reddedilir (rule_not_pinned). Kimlik doğrulamalı kipte zorunludur.
+// Kuralı uygulanan her kayıt satırı o kuralın özetini taşır (rule_digest; rules.cjs specDigest); uygulanmayan kuralın
+// özeti config_digest olarak yazılır.
 // --insecure-local kimlik doğrulamasız düz bağlantıdır: aynı makinedeki her süreç servise istek uydurabilir. Yalnızca
 // test ve yerel deneme içindir; ölçüm turunda kullanılmaz (claude/models/README.md, "Denetim servisi").
 //
@@ -15,7 +19,8 @@
 // 4 MiB'tan büyük bir model isteği reddedilir; WebSocket bağlantısı sunulmaz (ilan edilmez).
 const fs = require('node:fs');
 const path = require('node:path');
-const { compile, specProblem, requestHead, requestBody, headerObserved, responseRoute, safeText, REASON } = require('./rules.cjs');
+const { compile, specProblem, specDigest, requestHead, requestBody, headerObserved, responseRoute, safeText, REASON } = require('./rules.cjs');
+const { loadPins } = require('./pins.cjs');
 const { reader } = require('./response.cjs');
 const { openRecord } = require('./record.cjs');
 const { verifier, bearer } = require('./jwt.cjs');
@@ -34,7 +39,7 @@ function unval(v, depth) {
   if (depth > STRUCT_DEPTH) throw new Error('config is nested too deeply');
   if (!v) return null;
   if ('stringValue' in v) return v.stringValue;
-  if ('numberValue' in v) return v.numberValue;
+  if ('numberValue' in v) { if (!Number.isFinite(v.numberValue)) throw new Error('config has a number that is not finite'); return v.numberValue; }
   if ('boolValue' in v) return v.boolValue;
   if (v.listValue) return (v.listValue.values || []).map(x => unval(x, depth + 1));
   if (v.structValue) return unstruct(v.structValue, depth + 1);
@@ -53,15 +58,25 @@ const encodingClass = v => { const t = v.trim().toLowerCase(); return !t ? undef
 const typeClass = v => { const t = v.trim().toLowerCase(); return !t ? undefined : t.startsWith('text/event-stream') ? 'sse' : t.startsWith('application/json') ? 'json' : 'other'; };
 
 // grpc: @grpc/grpc-js modülü. record: openRecord sonucu. verify: jwt.verifier sonucu ya da null (kimlik doğrulamasız).
-// log: tek satırlık tanı iletisi alan işlev (stderr). Dönen: gRPC'ye verilecek işleyiciler.
-function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
+// pins: loadPins sonucu (özet -> { spec, rules }) ya da null (sabitleme yok). log: tek satırlık tanı iletisi alan
+// işlev (stderr). Dönen: gRPC'ye verilecek işleyiciler.
+function handlers({ grpc, record, verify, pins = null, audience = '', log = () => {} }) {
   const cache = new Map();
-  // Politikadan gelen kural her istekle birlikte gelir; derlenmiş hali metnine göre saklanır.
-  const rulesFor = config => {
-    const spec = unstruct(config);
-    const key = JSON.stringify(spec);
-    let r = cache.get(key);
-    if (!r) { r = compile(spec); if (cache.size >= 32) cache.clear(); cache.set(key, r); }
+  // Politikadan gelen kuralın özeti; çözülemeyen kuralda { problem }.
+  const digestOf = config => {
+    try { const spec = unstruct(config); return { spec, digest: specDigest(spec) }; }
+    catch (e) { return { problem: safeText(e && e.message, 120) || 'config could not be read' }; }
+  };
+  // Politikadan gelen kural her istekle birlikte gelir. Sabitleme varken yalnızca özeti sabitlenmiş bir kural kabul edilir
+  // ve gelen kural hiç derlenmez: açılışta derlenmiş hali kullanılır. Sabitleme yoksa derlenmiş hali özetine göre saklanır.
+  const rulesFor = got => {
+    if (pins) {
+      const p = pins.get(got.digest);
+      if (!p) { const e = new Error('the rule is not pinned'); e.code = 'NOT_PINNED'; throw e; }
+      return p.rules;
+    }
+    let r = cache.get(got.digest);
+    if (!r) { r = compile(got.spec); if (cache.size >= 32) cache.clear(); cache.set(got.digest, r); }
     return r;
   };
   // Geçerli belirteçte claims, kimlik doğrulamasız kipte {} döner; geçersizde null.
@@ -120,8 +135,10 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
 
   function validateConfig(call, cb) {
     if (!authorize(call, ['gateway', 'supervisor'])) return cb(unauthenticated());
-    let problem;
-    try { problem = specProblem(unstruct(call.request && call.request.config)); } catch (e) { problem = safeText(e && e.message, 120) || 'config could not be read'; }
+    const got = digestOf(call.request && call.request.config);
+    let problem = got.problem;
+    if (!problem && pins && !pins.has(got.digest)) problem = 'the rule is not pinned';
+    if (!problem) { try { problem = specProblem(got.spec); } catch (e) { problem = safeText(e && e.message, 120) || 'config could not be read'; } }
     cb(null, { valid: !problem, reason: problem || '' });
   }
 
@@ -129,13 +146,20 @@ function handlers({ grpc, record, verify, audience = '', log = () => {} }) {
   function open(claims, p) {
     const ctx = p.context || {};
     const proc = ctx.originating_process || {};
+    // Uygulanan kuralın özeti (rule_digest) yalnızca kural uygulandığında satıra girer: kaydı okuyan, kuralın turun
+    // beklediği kural olup olmadığını satırdan görür. Uygulanmayan (sabitlenmemiş, derlenemeyen ya da sandbox uyuşmazlığı
+    // yüzünden bakılmayan) kuralın özeti config_digest olarak yazılır: reddedilen bir istek, beklenen kuralı göndermiş olsa
+    // da o kuralın uygulandığını göstermesin. Çözülemeyen kuralın satırı özet taşımaz.
+    const got = digestOf(p.config);
+    const sent = got.digest ? { config_digest: got.digest } : {};
     // Kayıt, belirteçteki sandbox kimliğine yazılır; bağlamdaki kimlik onunla aynı olmalıdır.
-    if (claims.sandbox_id !== undefined && claims.sandbox_id !== ctx.sandbox_id) return { sandboxId: claims.sandbox_id, deny: 'caller_mismatch' };
+    if (claims.sandbox_id !== undefined && claims.sandbox_id !== ctx.sandbox_id) return { sandboxId: claims.sandbox_id, base: sent, deny: 'caller_mismatch' };
     const base = { request_id: safeText(ctx.request_id || '', 80), sandbox: safeText(ctx.sandbox || '', 80),
       binary: safeText(proc.binary || '', 200), ancestors: (proc.ancestors || []).slice(0, 8).map(a => safeText(a, 200)) };
+    if (got.problem) return { sandboxId: ctx.sandbox_id, base, deny: 'config_invalid', detail: got.problem };
     let rules;
-    try { rules = rulesFor(p.config); } catch (e) { return { sandboxId: ctx.sandbox_id, base, deny: 'config_invalid', detail: e.message }; }
-    return { sandboxId: ctx.sandbox_id, base, rules };
+    try { rules = rulesFor(got); } catch (e) { return { sandboxId: ctx.sandbox_id, base: { ...base, ...sent }, deny: e.code === 'NOT_PINNED' ? 'rule_not_pinned' : 'config_invalid', detail: e.message }; }
+    return { sandboxId: ctx.sandbox_id, base: { ...base, rule_digest: got.digest }, rules };
   }
 
   function requestHook(stream) {
@@ -378,9 +402,9 @@ function loadPackage(grpc, loader) {
 }
 
 // Sunucuyu kurar (dinlemeye başlamaz). İlan edilmeyen çağrılar (eski tek adımlı kanca, WebSocket) UNIMPLEMENTED döner.
-function buildServer({ grpc, loader, record, verify, audience, log }) {
+function buildServer({ grpc, loader, record, verify, pins = null, audience, log }) {
   const pkg = loadPackage(grpc, loader);
-  const h = handlers({ grpc, record, verify, audience, log });
+  const h = handlers({ grpc, record, verify, pins, audience, log });
   const server = new grpc.Server({ 'grpc.max_receive_message_length': 2 * MAX_PAYLOAD, 'grpc.max_send_message_length': 2 * MAX_PAYLOAD });
   const no = name => (call, cb) => { const e = { code: grpc.status.UNIMPLEMENTED, details: name + ' is not served' }; if (typeof cb === 'function') cb(e); else call.emit('error', e); };
   server.addService(pkg.SupervisorMiddleware.service, { Describe: h.describe, ValidateConfig: h.validateConfig,
@@ -391,7 +415,7 @@ function buildServer({ grpc, loader, record, verify, audience, log }) {
 
 function parseArgs(argv) {
   const a = { insecure: false };
-  const names = { '--listen': 'listen', '--record-dir': 'recordDir', '--tls-cert': 'tlsCert', '--tls-key': 'tlsKey',
+  const names = { '--listen': 'listen', '--record-dir': 'recordDir', '--rules-dir': 'rulesDir', '--tls-cert': 'tlsCert', '--tls-key': 'tlsKey',
     '--jwt-public-key': 'jwtKey', '--gateway-id': 'gatewayId', '--audience': 'audience', '--jwt-kid': 'kid' };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--insecure-local') { a.insecure = true; continue; }
@@ -402,9 +426,12 @@ function parseArgs(argv) {
   const m = /^(127\.0\.0\.1|\[::1\]):(\d{1,5})$/.exec(a.listen || '');
   if (!m || Number(m[2]) > 65535) throw new Error('--listen must be 127.0.0.1:<port> or [::1]:<port>');
   if (!a.recordDir) throw new Error('--record-dir is required');
+  // Boş bir --rules-dir (ör. tanımsız bir kabuk değişkeni) sabitlemeyi sessizce kapatmasın.
+  if (a.rulesDir !== undefined && !a.rulesDir) throw new Error('--rules-dir must not be empty');
   const auth = ['tlsCert', 'tlsKey', 'jwtKey', 'gatewayId', 'audience'];
   if (a.insecure) { if (auth.some(k => a[k]) || a.kid) throw new Error('--insecure-local cannot be combined with TLS or token options'); }
   else if (!auth.every(k => a[k])) throw new Error('TLS and token options are all required (or pass --insecure-local for a local trial)');
+  else if (!a.rulesDir) throw new Error('--rules-dir is required with TLS and token options (the pinned rules)');
   return a;
 }
 
@@ -419,6 +446,8 @@ function main(argv) {
   const grpc = require('@grpc/grpc-js');
   const loader = require('@grpc/proto-loader');
   const log = msg => console.error(new Date().toISOString() + ' ' + NAME + ': ' + msg);
+  // Kurallar kayıttan önce okunur: sabitlenmiş kuralı okunamayan servis kayıt klasörüne hiçbir şey yazmaz.
+  const pins = a.rulesDir !== undefined ? loadPins(a.rulesDir) : null;
   const record = openRecord(a.recordDir);
   let verify = null;
   let creds;
@@ -430,7 +459,9 @@ function main(argv) {
     // İstemci sertifikası istenmez: çağıranı belirteç doğrular (OpenShell mTLS sunmaz).
     creds = grpc.ServerCredentials.createSsl(null, [{ private_key: privateFile(a.tlsKey), cert_chain: fs.readFileSync(a.tlsCert) }], false);
   }
-  const { server } = buildServer({ grpc, loader, record, verify, audience: a.audience, log });
+  if (pins) log('pinned rules: ' + [...pins.keys()].map(d => d.slice(0, 12)).join(', '));
+  else log('WARNING: no --rules-dir: any valid rule in the policy is applied; not for measurement rounds');
+  const { server } = buildServer({ grpc, loader, record, verify, pins, audience: a.audience, log });
   server.bindAsync(a.listen, creds, (err, port) => {
     if (err) { log('bind failed: ' + err.message); process.exitCode = 1; return; }
     log('listening on ' + a.listen.replace(/:\d+$/, ':' + port) + (verify ? ' (TLS, token required)' : ' (insecure-local)'));

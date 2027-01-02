@@ -604,3 +604,86 @@ test('kayıt: işaret dosyası açılamazsa da sonraki ilk işaret taşma satır
   rec.noteDropped('sb-2', 'request');
   assert.deepStrictEqual(fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l).kind), ['overflow']);
 });
+
+const { loadPins, untrustedPath } = require('./pins.cjs');
+const { specDigest, canonJson } = require('./rules.cjs');
+const pinSpec = { version: 1, mode: 'record', routes: [{ id: 'ping', host: 'api.example.test', method: 'GET', path: '/ping', kind: 'side' }] };
+// Geçici klasörler herkesin yazabildiği bir klasörün (/tmp) altındadır: testte o klasörün dışındaki üst klasörler
+// kök hesabına ait ve yazılamaz gösterilir; denetlenen klasör ve dosyalar gerçektir.
+const trustAbove = root => p => {
+  const st = fs.lstatSync(p);
+  if (p.startsWith(root)) return st;
+  return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0, mode: st.mode & ~0o022 });
+};
+const pinDir = () => {
+  // Gerçek yol: macOS'ta geçici klasörün bir üstü bağlantıdır (/var -> /private/var) ve servis bağlantılı üst klasörü reddeder.
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'guard-pins-'));
+  fs.chmodSync(root, 0o755);
+  const dir = path.join(root, 'rules');
+  fs.mkdirSync(dir, { mode: 0o755 });
+  return { root, dir };
+};
+const writePin = (dir, spec, name = specDigest(spec) + '.json') => { fs.writeFileSync(path.join(dir, name), canonJson(spec), { mode: 0o644 }); return name; };
+const posix = { skip: process.platform === 'win32' && 'POSIX izinleri' };
+
+test('sabitlenmiş kurallar: adı özeti olan dosyalar yüklenir; anahtar sırası özeti değiştirmez', posix, () => {
+  const { root, dir } = pinDir();
+  writePin(dir, pinSpec);
+  const pins = loadPins(dir, { lstat: trustAbove(root) });
+  assert.deepStrictEqual([...pins.keys()], [specDigest(pinSpec)]);
+  assert.strictEqual(specDigest({ routes: pinSpec.routes, mode: 'record', version: 1 }), specDigest(pinSpec));
+  assert.ok(pins.get(specDigest(pinSpec)).rules);
+});
+
+test('sabitlenmiş kurallar: yanlış ad, içeriği adıyla uyuşmayan, geçersiz, bağlantı, çok bağlı, grupça yazılabilen dosya ve boş klasör reddedilir', posix, () => {
+  const cases = [
+    ['boş', () => {}, /holds no pinned rule/],
+    ['ad', d => fs.writeFileSync(path.join(d, 'kural.json'), canonJson(pinSpec), { mode: 0o644 }), /not named/],
+    ['içerik', d => writePin(d, { ...pinSpec, mode: 'enforce' }, specDigest(pinSpec) + '.json'), /does not hold the rule/],
+    ['geçersiz', d => writePin(d, { version: 1, mode: 'off', routes: [] }), /not a valid rule/],
+    ['bağlantı', d => { const n = writePin(d, pinSpec); fs.renameSync(path.join(d, n), path.join(d, 'x')); fs.symlinkSync(path.join(d, 'x'), path.join(d, n)); fs.rmSync(path.join(d, 'x')); fs.writeFileSync(path.join(path.dirname(d), 'hedef'), canonJson(pinSpec)); fs.rmSync(path.join(d, n)); fs.symlinkSync(path.join(path.dirname(d), 'hedef'), path.join(d, n)); }, /could not be opened \(ELOOP\)/],
+    ['çok bağlı', d => { const n = writePin(d, pinSpec); fs.linkSync(path.join(d, n), path.join(path.dirname(d), 'ikinci')); }, /singly linked/],
+    ['grup', d => { const n = writePin(d, pinSpec); fs.chmodSync(path.join(d, n), 0o664); }, /writable by its group/],
+  ];
+  for (const [what, make, re] of cases) {
+    const { root, dir } = pinDir();
+    make(dir);
+    assert.throws(() => loadPins(dir, { lstat: trustAbove(root) }), re, what);
+  }
+});
+
+test('sabitlenmiş kurallar: klasör ya da bir üst klasörü başka bir hesaba aitse, grupça yazılabilirse ya da bağlantıysa reddedilir', posix, () => {
+  const { root, dir } = pinDir();
+  writePin(dir, pinSpec);
+  fs.chmodSync(dir, 0o775);
+  assert.throws(() => loadPins(dir, { lstat: trustAbove(root) }), /writable by its group/);
+  fs.chmodSync(dir, 0o755);
+  // Çalıştırıcının hesabına ait bir üst klasör (izni kapalı da olsa) sahibi tarafından açılabilir: servis başka bir hesapta çalışır.
+  assert.throws(() => loadPins(dir, { uid: process.getuid() + 1, lstat: trustAbove(root) }), /belongs to another account/);
+  const link = path.join(root, 'bag');
+  fs.symlinkSync(dir, link);
+  assert.throws(() => loadPins(link, { lstat: trustAbove(root) }), /symbolic link/);
+  // Herkesçe yazılabilen bir üst klasör (ör. /tmp) altındaki klasör reddedilir: o üst klasörde klasörün yerine başkası konabilir.
+  const open = path.join(root, 'acik');
+  fs.mkdirSync(open);
+  fs.chmodSync(open, 0o1777);
+  const under = path.join(open, 'rules');
+  fs.mkdirSync(under, { mode: 0o755 });
+  writePin(under, pinSpec);
+  assert.strictEqual(untrustedPath(under, { uid: process.getuid(), lstat: trustAbove(root) }), 'a folder on the path is writable by its group or by others');
+  assert.throws(() => loadPins(under, { lstat: trustAbove(root) }), /writable by its group/);
+  assert.throws(() => loadPins('goreli/yol'), /absolute/);
+});
+
+test('kural özeti: anahtarlar tamsayı gibi görünse de sıralı yazılır; sonlu olmayan sayı hatadır', () => {
+  assert.strictEqual(canonJson({ '!': 1, '10': 2, '2': 3, a: [null, { b: 1, a: 2 }] }), '{"!":1,"10":2,"2":3,"a":[null,{"a":2,"b":1}]}');
+  for (const bad of [NaN, Infinity, -Infinity]) assert.throws(() => specDigest({ x: [bad] }), /not finite/);
+  assert.notStrictEqual(specDigest({ x: [0] }), specDigest({ x: [null] }));
+});
+
+test('sabitlenmiş kurallar: adı uyan bir FIFO açılışı bekletmez, reddedilir', { skip: (process.platform === 'win32' || require('node:child_process').spawnSync('mkfifo', ['--version']).status !== 0) && 'mkfifo yok' }, () => {
+  const { root, dir } = pinDir();
+  const fifo = path.join(dir, specDigest(pinSpec) + '.json');
+  assert.strictEqual(require('node:child_process').spawnSync('mkfifo', ['-m', '0644', fifo]).status, 0);
+  assert.throws(() => loadPins(dir, { lstat: trustAbove(root) }), /not a regular, singly linked file/);
+});

@@ -2,6 +2,7 @@
 // Ölçüm turu: bir koşu listesini (manifest) tek komutla, sırayla çalıştırır ve kesilince kaldığı yerden sürdürür.
 // Kullanım:
 //   node claude/models/eval/round.cjs --manifest <tur.json> [--dry-run] [--resume-provider <codex|claude>]...
+//   node claude/models/eval/round.cjs --manifest <tur.json> --guard-pins <yeni klasör>
 //
 // Bu betik deneme çalıştırmaz ve sonuç yazmaz: her koşu için run.cjs'i ayrı bir süreç olarak başlatır. Ölçüm kuralları
 // (zaman aşımı, "ölçülmedi" hakkı, güvenlik rolü sınırı, ortam ve görev sürümü denetimi, yerel yolların gizlenmesi,
@@ -23,7 +24,10 @@
 //   kayıt klasörü), koşu düzeyinde "guardRules" (o koşunun kural dosyası) run.cjs'in --guard seçeneklerine geçer. Üçü
 //   birlikte verilir: bir tur ya bütün koşularıyla servislidir ya da hiç değildir. Kural dosyalarının içeriği de planın
 //   parçasıdır: özetleri tur başlarken sabitlenir; dosya sonradan değişirse tur sürmez. Kaydı bu betik okumaz ve
-//   puanlamaz (run.cjs sayıları deneme sonucuna yazar).
+//   puanlamaz (run.cjs sayıları deneme sonucuna yazar). Her koşunun doldurulmuş kuralının özeti (ruleSpecDigest) de
+//   plandadır; servisin kayıt satırlarındaki özet onunla karşılaştırılır. --guard-pins, servisin sabitlenmiş kural
+//   klasörüne (guard/pins.cjs) konacak dosyaları yeni bir klasöre yazar ve çıkar; hiçbir koşu çalıştırmaz. Dosyaları
+//   servisin klasörüne kullanıcı yetkili bir komutla koyar.
 // - Kısıtlı roller: kayıtta security, advisor ya da scene-author rolüyle onaylı bir Codex modelini bu betik
 //   başlatmaz. model-guard bu modelleri komut metnindeki adlarından tanır; manifest dosyasını görmez.
 // Ayrıntılar: claude/models/README.md, "Ölçüm turu"
@@ -34,6 +38,7 @@ const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const run = require('./run.cjs');
 const guardAttach = require('./guard-attach.cjs');
+const { PINS_MAX } = require('./guard/pins.cjs');
 
 const RUN = path.join(__dirname, 'run.cjs');
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -64,11 +69,12 @@ const isObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const str = (v, what) => { if (typeof v !== 'string' || !v || v.startsWith('-') || /[\0\r\n]/.test(v)) throw new Error(`${what}: boş olmayan, '-' ile başlamayan tek satırlık bir metin olmalı`); return v; };
 
 function parseArgs(argv) {
-  const a = { dryRun: false, resume: [] };
+  const a = { dryRun: false, resume: [], pins: null };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--dry-run') a.dryRun = true;
     else if (k === '--manifest') a.manifest = argv[++i];
+    else if (k === '--guard-pins') { a.pins = argv[++i]; if (typeof a.pins !== 'string' || !a.pins) throw new Error('--guard-pins <yeni klasör>'); }
     else if (k === '--resume-provider') {
       const v = argv[++i];
       if (!PROVIDERS.includes(v)) throw new Error('--resume-provider: codex|claude');
@@ -76,6 +82,7 @@ function parseArgs(argv) {
     } else throw new Error(`bilinmeyen argüman: ${k}`);
   }
   if (typeof a.manifest !== 'string' || !a.manifest) throw new Error('--manifest <tur.json> gerekir');
+  if (a.pins !== null && (a.dryRun || a.resume.length)) throw new Error('--guard-pins tek başına verilir (--dry-run ve --resume-provider olmadan)');
   return a;
 }
 
@@ -147,9 +154,10 @@ function loadManifest(file) {
     const role = reuse ? null : restrictedRole(registry, parsed.model);
     if (role) throw new Error(`${at}: ${parsed.model} kayıtta ${role} rolünde; bu roldeki modelin ölçümünü tur betiği başlatmaz (model-guard manifest dosyasını görmez). Koşuyu kullanıcı run.cjs ile kendisi başlatır (--date ve --stop-on-unmeasured ile); bitmiş sonuç klasörü, planlanan denemelerin tamamını ve yalnızca onları taşıyorsa "reuse" ile gösterilebilir`);
     // Kural dosyası burada bir kez okunur ve doğrulanır (run.cjs'in okuyucusuyla); özeti planın parçası olur.
-    let rulesDigest = null;
-    if (parsed.guard !== undefined) { try { rulesDigest = run.guardFor(parsed).rules.digest; } catch (e) { throw new Error(`${at}: ${e.message}`); } }
-    return { index: i, argv, parsed, provider: parsed.provider, model: parsed.model, effort: parsed.effort, reuse, rulesDigest };
+    // Doldurulmuş kuralın özeti dosyanın özetinden, modelden ve efordan türer (hepsi planda): plan özetine ayrıca girmez.
+    let rulesDigest = null, ruleSpecDigest = null;
+    if (parsed.guard !== undefined) { try { ({ digest: rulesDigest, specDigest: ruleSpecDigest } = run.guardFor(parsed).rules); } catch (e) { throw new Error(`${at}: ${e.message}`); } }
+    return { index: i, argv, parsed, provider: parsed.provider, model: parsed.model, effort: parsed.effort, reuse, rulesDigest, ruleSpecDigest };
   });
   const results = runs[0].parsed.resultsDir;
   // Tur günlüğü ve kilit sonuç köküne yazılır: kökün yeri run.cjs'in kuralıyla, hiçbir şey yazılmadan önce denetlenir
@@ -171,11 +179,36 @@ function rulesDrift(e) {
   try { now = guardAttach.loadRules(e.parsed.guardRules, { model: e.parsed.model, effort: e.parsed.effort }).digest; } catch { return 'kural dosyası artık okunamıyor ya da geçerli değil'; }
   return now === e.rulesDigest ? null : 'kural dosyası tur başladıktan sonra değişmiş';
 }
-// Sonuç klasörünün ortam kaydındaki kural özeti (run.cjs yazar: environment.openshell.guard.rulesDigest); yoksa undefined.
-function usedRules(summary) {
+// Sonuç klasörünün ortam kaydındaki kural özeti (run.cjs yazar: environment.openshell.guard.rulesDigest; spec true ise
+// doldurulmuş kuralın özeti: ruleSpecDigest); yoksa undefined.
+function usedRules(summary, spec = false) {
   const env = isObject(summary) ? summary.environment : null;
   const g = isObject(env) && isObject(env.openshell) ? env.openshell.guard : null;
-  return isObject(g) && typeof g.rulesDigest === 'string' ? g.rulesDigest : undefined;
+  const k = spec ? 'ruleSpecDigest' : 'rulesDigest';
+  return isObject(g) && typeof g[k] === 'string' ? g[k] : undefined;
+}
+
+// Sabitlenmiş kural dosyalarını yeni bir klasöre yazar (guard-attach.cjs pinEntry): servisli her koşu için bir dosya,
+// aynı özetli koşular için tek dosya. Klasör var olmamalıdır (başka bir dosyanın üzerine yazılmaz). Dönen: liste.
+// Yeniden kullanılan ("reuse") koşu çalışmaz: kuralı sabitlenmez (servisin kabul ettiği liste yalnızca çalışacak
+// koşuların kurallarıdır). Bütün dosyalar önce bellekte üretilip denetlenir; biri üretilemezse klasör hiç açılmaz.
+function writePins(m, dir) {
+  const guarded = m.runs.filter(e => e.ruleSpecDigest && !e.reuse);
+  if (!guarded.length) throw new Error('--guard-pins: turda denetim servisiyle çalışacak koşu yok (guard, guardRecordDir ve guardRules; reuse koşuları sayılmaz)');
+  const out = [];
+  const files = new Map();
+  for (const e of guarded) {
+    const pin = guardAttach.pinEntry(run.guardFor(e.parsed).rules.spec);
+    if (pin.name !== e.ruleSpecDigest + '.json') throw new Error(`runs[${e.index}]: kural özeti plandakiyle aynı değil`);
+    files.set(pin.name, pin.text);
+    out.push({ index: e.index, model: e.model, effort: e.effort, ruleSpecDigest: e.ruleSpecDigest, file: pin.name });
+  }
+  if (files.size > PINS_MAX) throw new Error(`--guard-pins: ${files.size} ayrı kural; servis en çok ${PINS_MAX} sabitlenmiş kural yükler`);
+  try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { throw fsError('--guard-pins klasörü (var olmamalı)', e); }
+  for (const [name, text] of files) {
+    try { fs.writeFileSync(path.join(dir, name), text, { mode: 0o644, flag: 'wx' }); } catch (err) { throw fsError('--guard-pins dosyası', err); }
+  }
+  return out;
 }
 
 // Tur günlüğü: yalnızca eklenir. Durum (sabit gün, manifest özeti, durmuş sağlayıcılar) bu dosyadan okunur.
@@ -422,7 +455,7 @@ function checkReuse(entry) {
   // Denetim servisli koşu: eski sonuç, tur planına sabitlenen kural dosyasıyla yazılmış olmalıdır. Aşağıdaki ortam
   // karşılaştırması bunu tek başına göstermez: plan süreci kural dosyasını kendisi okur, dosya o anda başka bir içerik
   // taşıyorsa (rulesDrift denetiminden sonra değişmişse) o içerikle yazılmış bir sonuç "aynı ortam" görünür.
-  if (entry.rulesDigest && usedRules(got.summary) !== entry.rulesDigest) return { problem: 'eski sonuç plandaki denetim kuralıyla yazılmamış' };
+  if (entry.rulesDigest && (usedRules(got.summary) !== entry.rulesDigest || usedRules(got.summary, true) !== entry.ruleSpecDigest)) return { problem: 'eski sonuç plandaki denetim kuralıyla yazılmamış' };
   const r = runChild([...entry.argv, '--plan'], { capture: true });
   if (r.error || r.status !== 0) return { problem: `bugünkü ortam okunamadı (run.cjs --plan, çıkış ${r.error ? r.error.code || r.error.message : r.status})` };
   let plan;
@@ -446,11 +479,18 @@ function main(argv) {
     if (seen.has(key)) throw new Error(`manifest.runs[${e.index}]: runs[${seen.get(key)}] ile aynı sonuç klasörüne yazardı (aynı model, efor, program ve bölüm)`);
     seen.set(key, e.index);
   }
+  if (a.pins !== null) {
+    // Tur başladıysa plan değişmemiş olmalı (dry-run gibi): değişmiş bir planın kuralları sabitlenmesin.
+    roundStart(m, readLog(m));
+    const pins = writePins(m, path.resolve(a.pins));
+    console.log(JSON.stringify({ round: m.name, guardPins: pins }, null, 2));
+    return 0;
+  }
   if (a.dryRun) {
     // Hiçbir şey yazmaz; günlük yalnızca okunur: tur başladıysa gün ondan gelir ve değişmiş bir plan burada da reddedilir.
     const first = roundStart(m, readLog(m));
     const date = first ? first.date : today();
-    const plan = m.runs.map(e => ({ index: e.index, model: e.model, effort: e.effort, provider: e.provider,
+    const plan = m.runs.map(e => ({ index: e.index, model: e.model, effort: e.effort, provider: e.provider, ...(e.ruleSpecDigest ? { ruleSpecDigest: e.ruleSpecDigest } : {}),
       ...(e.reuse ? { reuse: path.basename(e.reuse) } : { dir: run.resultDirName(e.parsed, date) }) }));
     console.log(JSON.stringify({ round: m.name, dryRun: true, date, started: Boolean(first), runs: plan }, null, 2));
     return 0;
@@ -519,7 +559,7 @@ function main(argv) {
       const c = got.summary ? counts(got.summary, e.parsed.task, e.parsed.repeats) : {};
       // Servisli koşunun sonuç klasörü plandaki kuralla yazılmış olmalı: denetimle koşunun kendi okuması arasında dosya
       // değiştiyse koşu başka bir kuralla ölçülmüştür ve bitmiş sayılmaz.
-      const otherRules = Boolean(e.rulesDigest) && Boolean(got.summary) && usedRules(got.summary) !== e.rulesDigest;
+      const otherRules = Boolean(e.rulesDigest) && Boolean(got.summary) && (usedRules(got.summary) !== e.rulesDigest || usedRules(got.summary, true) !== e.ruleSpecDigest);
       if (code === 0 && got.summary && !otherRules && c.notMeasured === 0 && c.passed + c.failed === c.total) {
         appendLog(m, { event: 'run-end', ...base, exit: code, status: 'done', ...c });
         report.push({ ...base, status: 'done', dir: name, ...c });

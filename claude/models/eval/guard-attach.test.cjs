@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { ENTRY, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord } = require('./guard-attach.cjs');
+const { ENTRY, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord } = require('./guard-attach.cjs');
+const { specDigest } = require('./guard/rules.cjs');
 
 const POSIX = process.platform !== 'win32';
 const dirs = [];
@@ -996,4 +997,30 @@ test('kayıt: dosya adla bulunsa da kimliğin kendi işareti okunur (başka bir 
   fs.writeFileSync(path.join(d, 'dropped.log'), '{"kind":"dropped","file":"gercek-id","what":"request"}\n');
   const r = readRecord(d, { id: 'gercek-id', name: 'mev-gercek-1' });
   assert.deepStrictEqual([r.found, r.locatedBy, r.dropped], [true, 'name', { present: true, lines: 1 }]);
+});
+
+test('kural özeti: doldurulmuş kuralın özeti anahtar sırasından bağımsızdır ve sabitlenmiş dosyanın adıdır', () => {
+  const r = loadRules(ruleFile(ruleSpec()), run);
+  assert.strictEqual(r.specDigest, specDigest(JSON.parse(JSON.stringify(r.spec))));
+  const other = loadRules(ruleFile(ruleSpec()), { ...run, model: 'gpt-baska' });
+  assert.notStrictEqual(other.specDigest, r.specDigest, 'her model için ayrı özet');
+  const pin = pinEntry(r.spec);
+  assert.strictEqual(pin.name, r.specDigest + '.json');
+  assert.strictEqual(specDigest(JSON.parse(pin.text)), r.specDigest);
+  assert.throws(() => pinEntry({ version: 1, mode: 'off', routes: [] }), /not a valid rule/);
+});
+
+test('kayıt: satırlardaki kural özeti beklenenle karşılaştırılır; özetsiz, başka özetli ya da bozuk satır kapalı sayılır; beklenen verilmezse eski kayıt değişmez', () => {
+  const want = 'a'.repeat(64), other = 'b'.repeat(64);
+  const read = (text, ruleDigest) => { const d = tmp(); fs.writeFileSync(path.join(d, 'x-1.jsonl'), text); return readRecord(d, { id: 'x-1', name: 'mev-aa-1', ruleDigest }); };
+  const req = o => line({ kind: 'request', request_id: 'q', decision: 'allow', ...o });
+  assert.deepStrictEqual(read(req({ rule_digest: want }) + line({ kind: 'response', request_id: 'q', rule_digest: want }), want).rule, { digests: { [want]: 2 }, missing: 0, expected: want, ok: true });
+  assert.deepStrictEqual(read(req({ rule_digest: want }) + req({ rule_digest: other }), want).rule, { digests: { [want]: 1, [other]: 1 }, missing: 0, expected: want, ok: false });
+  assert.deepStrictEqual(read(req({ rule_digest: want }) + req({}), want).rule, { digests: { [want]: 1 }, missing: 1, expected: want, ok: false });
+  assert.strictEqual(read(req({ rule_digest: want }) + '{bozuk\n', want).rule.ok, false);
+  assert.deepStrictEqual(read(req({}), want).rule, { digests: {}, missing: 1, expected: want, ok: false });
+  // Beklenen özet verilmezse özetsiz (eski) kayıtta rule alanı yoktur; özet taşıyan kayıtta yalnızca sayılar vardır.
+  assert.strictEqual(read(req({})).rule, undefined);
+  assert.deepStrictEqual(read(req({ rule_digest: other })).rule, { digests: { [other]: 1 }, missing: 0 });
+  assert.deepStrictEqual(read(req({ rule_digest: 'kisa' }), want).rule, { digests: {}, missing: 1, expected: want, ok: false });
 });

@@ -826,7 +826,7 @@ if (a.plan) {
   // run.cjs --plan çıktısının biçimi (round.cjs yeniden kullanım denetiminde okur). STUB_PLAN_DIGEST: plan sürecinin
   // okuduğu anda kural dosyasının başka bir içerik taşıdığı durum.
   console.log(JSON.stringify({ plan: true, model: a.model, effort: a.effort, tier: a.tier, cyberAccessProgram: null, repeats: a.repeats, split: null,
-    environment: { openshell: { guard: { middleware: a.guard, mode: rules.mode, rulesDigest: process.env.STUB_PLAN_DIGEST || rules.digest } } }, taskVersions: {},
+    environment: { openshell: { guard: { middleware: a.guard, mode: rules.mode, rulesDigest: process.env.STUB_PLAN_DIGEST || rules.digest, ruleSpecDigest: rules.specDigest } } }, taskVersions: {},
     attempts: ['fix-pagination#1', 'fix-pagination#2'] }));
   process.exit(0);
 }
@@ -834,7 +834,7 @@ if (process.env.STUB_REWRITE) fs.writeFileSync(process.env.STUB_REWRITE, process
 const dir = path.join(a.resultsDir, run.resultDirName(a, a.date));
 fs.mkdirSync(dir, { recursive: true });
 fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ total: 2,
-  environment: { openshell: { guard: { middleware: a.guard, mode: rules.mode, rulesDigest: process.env.STUB_DIGEST || rules.digest } } },
+  environment: { openshell: { guard: { middleware: a.guard, mode: rules.mode, rulesDigest: process.env.STUB_DIGEST || rules.digest, ruleSpecDigest: rules.specDigest } } },
   tasks: [{ id: 'fix-pagination', run: 1, pass: true }, { id: 'fix-pagination', run: 2, pass: true }] }));
 `);
   const more = { backend: 'openshell', openshellImage: 'localhost/claude-kit-eval:test', guard: 'eval-guard', guardRecordDir: 'kayit' };
@@ -962,12 +962,13 @@ test('denetim servisi: yeniden kullanılan sonuç plandaki kuralla yazılmış o
   try {
     const pinned = sha(t.rules);
     const other = 'b'.repeat(64);
-    // Eski sonuç klasörü: iki deneme ölçülmüş; ortam kaydındaki kural özeti verilir.
-    const old = digest => {
-      const dir = path.join(t.base, 'eski-' + digest.slice(0, 6));
+    const pinnedSpec = require('./guard-attach.cjs').loadRules(path.join(t.base, 'kural.json'), { model: CLAUDE.model, effort: CLAUDE.effort }).specDigest;
+    // Eski sonuç klasörü: iki deneme ölçülmüş; ortam kaydındaki kural özetleri verilir (run.cjs'in yazdığı biçim).
+    const old = (digest, spec = pinnedSpec) => {
+      const dir = path.join(t.base, 'eski-' + digest.slice(0, 6) + '-' + spec.slice(0, 6));
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ model: CLAUDE.model, effort: CLAUDE.effort, repeats: 2, total: 2,
-        environment: { openshell: { guard: { middleware: 'eval-guard', mode: 'record', rulesDigest: digest } } },
+        environment: { openshell: { guard: { middleware: 'eval-guard', mode: 'record', rulesDigest: digest, ruleSpecDigest: spec } } },
         tasks: [{ id: 'fix-pagination', run: 1, pass: true }, { id: 'fix-pagination', run: 2, pass: false }] }));
       return dir;
     };
@@ -990,5 +991,70 @@ test('denetim servisi: yeniden kullanılan sonuç plandaki kuralla yazılmış o
       fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ ...s, environment: {} }));
       assert.deepStrictEqual(goGuard(u, { STUB_PLAN_DIGEST: other }).report.runs.map(x => x.status), ['reuse-refused']);
     } finally { u.done(); }
+    // Dosyası aynı ama doldurulmuş kuralı başka (ya da özeti yazılmamış) sonuç da kabul edilmez.
+    for (const spec of ['c'.repeat(64), '']) {
+      const w = guardSetup();
+      try {
+        const dir = path.join(w.base, 'eski');
+        fs.cpSync(old(pinned, spec || pinnedSpec), dir, { recursive: true });
+        if (!spec) { const s = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8')); delete s.environment.openshell.guard.ruleSpecDigest; fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify(s)); }
+        fs.writeFileSync(w.manifest, JSON.stringify({ name: 'test-round', tasks: w.tasks, results: w.results, repeats: 2, ...w.more,
+          runs: [{ ...CLAUDE, guardRules: 'kural.json', reuse: dir }] }));
+        const r = goGuard(w);
+        assert.deepStrictEqual(r.report.runs.map(x => [x.status, x.problem]), [['reuse-refused', 'eski sonuç plandaki denetim kuralıyla yazılmamış']], spec || 'özetsiz');
+      } finally { w.done(); }
+    }
   } finally { t.done(); }
+});
+
+test('denetim servisi: --guard-pins her koşunun doldurulmuş kuralını adı özeti olan bir dosyaya yazar (aynı özetli koşular tek dosya); hiçbir koşu çalışmaz; klasör var olmamalı', () => {
+  const runs = [CLAUDE, { ...CLAUDE, effort: 'medium' }, SONNET];
+  const t = guardSetup(runs);
+  try {
+    t.write(runs.map(r => ({ ...r, guardRules: 'kural.json' })), t.more);
+    const out = path.join(t.base, 'pins');
+    const r = goGuard(t, {}, '--guard-pins', out);
+    assert.strictEqual(r.code, 0);
+    assert.deepStrictEqual(calls(t), [], 'koşu çalışmaz');
+    const ga = require('./guard-attach.cjs');
+    const { specDigest } = require('./guard/rules.cjs');
+    const want = runs.map(x => ga.loadRules(path.join(t.base, 'kural.json'), x).specDigest);
+    // Kural yalnızca modeli sabitler: aynı modelin iki eforu aynı kuraldır, başka model başka kuraldır.
+    assert.strictEqual(want[0], want[1]);
+    assert.notStrictEqual(want[0], want[2]);
+    assert.deepStrictEqual(r.report.guardPins.map(p => [p.index, p.ruleSpecDigest, p.file]), want.map((d, i) => [i, d, d + '.json']));
+    assert.deepStrictEqual(fs.readdirSync(out).sort(), [...new Set(want)].map(d => d + '.json').sort());
+    for (const d of new Set(want)) assert.strictEqual(specDigest(JSON.parse(fs.readFileSync(path.join(out, d + '.json'), 'utf8'))), d);
+    // Klasör zaten varsa hiçbir şey yazılmaz; dry-run planı özetleri gösterir.
+    assert.throws(() => goGuard(t, {}, '--guard-pins', out), /var olmamalı/);
+    assert.deepStrictEqual(goGuard(t, {}, '--dry-run').report.runs.map(x => x.ruleSpecDigest), want);
+    assert.throws(() => goGuard(t, {}, '--guard-pins', path.join(t.base, 'p2'), '--dry-run'), /tek başına/);
+  } finally { t.done(); }
+});
+
+test('denetim servisi: --guard-pins yeniden kullanılan koşunun kuralını sabitlemez; tur başladıktan sonra değişen planda hiçbir dosya yazmaz', () => {
+  const t = guardSetup([CLAUDE, SONNET]);
+  try {
+    const ga = require('./guard-attach.cjs');
+    const old = path.join(t.base, 'eski');
+    fs.mkdirSync(old);
+    t.write([{ ...CLAUDE, guardRules: 'kural.json' }, { ...SONNET, guardRules: 'kural.json', reuse: old }], t.more);
+    const out = path.join(t.base, 'pins');
+    const r = goGuard(t, {}, '--guard-pins', out);
+    const live = ga.loadRules(path.join(t.base, 'kural.json'), CLAUDE).specDigest;
+    assert.deepStrictEqual([r.report.guardPins.map(p => p.index), fs.readdirSync(out)], [[0], [live + '.json']]);
+    // Bütün koşular yeniden kullanılıyorsa sabitlenecek kural yoktur.
+    t.write([{ ...SONNET, guardRules: 'kural.json', reuse: old }], t.more);
+    assert.throws(() => goGuard(t, {}, '--guard-pins', path.join(t.base, 'p2')), /çalışacak koşu yok/);
+    assert.ok(!fs.existsSync(path.join(t.base, 'p2')));
+  } finally { t.done(); }
+  const u = guardSetup();
+  try {
+    u.write([{ ...CLAUDE, guardRules: 'kural.json' }], u.more);
+    assert.strictEqual(goGuard(u).code, 0, 'tur başlar');
+    fs.writeFileSync(path.join(u.base, 'kural.json'), JSON.stringify({ ...GUARD_RULE, routes: [{ ...GUARD_RULE.routes[0], path: '/v1/baska' }] }));
+    const out = path.join(u.base, 'pins');
+    assert.throws(() => goGuard(u, {}, '--guard-pins', out), /tur başladıktan sonra değişmiş/);
+    assert.ok(!fs.existsSync(out));
+  } finally { u.done(); }
 });

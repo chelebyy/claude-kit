@@ -120,6 +120,10 @@ test('bağ yoksa kayıt okunmamış sayılır: eski işaret, kutusu yazılmamı�
     [`id-${RUN_A}-1.jsonl`, `mev-${RUN_A}-1`, RUN_A, true, 0],
     [`id-${RUN_A}-2.jsonl`, `mev-${RUN_A}-2`, RUN_A, true, 1],
   ]);
+  // Beklenen kural özeti verilince girişime bağlanamayan kayıtlar da onunla karşılaştırılır (bu satırlar özet taşımaz: kapalı).
+  const want = 'd'.repeat(64);
+  const withRule = attribute(summary, r.dir, { ...routes, ruleDigest: want });
+  assert.deepStrictEqual(withRule.rowOnly.map(x => [x.facts.rule.expected, x.facts.rule.ok]), [[want, false], [want, false]]);
   // Başka bir çalıştırmanın ve sahibi okunamayan dosyanın kaydı hiçbir satıra yazılmaz, ama listelenir.
   assert.deepStrictEqual(out.unattributed, [{ file: `id-${RUN_C}-1.jsonl`, sandbox: `mev-${RUN_C}-1` }, { file: 'sahipsiz.jsonl', sandbox: null }]);
 });
@@ -259,6 +263,10 @@ test('komut satırı: özet ve kayıt klasöründen JSON yazar; eksik seçenek v
   assert.deepStrictEqual([withRules.model, withRules.effort, withRules.rules, withRules.unreadInterrupted], ['gpt-fake', 'low', true, 0]);
   assert.deepStrictEqual(withRules.interrupted[0].facts.modelRequests, { admitted: 1, unanswered: 1 });
   assert.deepStrictEqual([without.rules, without.interrupted[0].facts.modelRequests], [false, { admitted: 0, unanswered: 0 }]);
+  // Kural dosyası verilince doldurulmuş kuralın özeti beklenir (satırlar özet taşımıyor: kapalı); verilmeyince beklenmez.
+  const want = require('./guard-attach.cjs').loadRules(rules, { model: 'gpt-fake', effort: 'low' }).specDigest;
+  assert.deepStrictEqual([withRules.interrupted[0].facts.rule.expected, withRules.interrupted[0].facts.rule.ok], [want, false]);
+  assert.strictEqual(without.interrupted[0].facts.rule, undefined);
   assert.ok(!printed.join('').includes(r.dir) && !printed.join('').includes(out));
   assert.throws(() => main([out]), /kullanım/);
   assert.throws(() => main([out, '--guard-record-dir']), /kullanım/);
