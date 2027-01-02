@@ -163,9 +163,14 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       if (overflowed) return;
       const name = path.basename(fileFor(sandboxId), '.jsonl');
       const line = JSON.stringify({ t: new Date().toISOString(), kind: 'dropped', file: name, what: String(what || '').replace(/[^a-z_]/g, '').slice(0, 40) }) + '\n';
-      const fd = open(markerFile);
+      // Açılamayan ya da boyutu okunamayan işaret dosyası da yazılamamış bir işarettir.
+      let fd, size;
+      try { fd = open(markerFile); size = fs.fstatSync(fd).size; } catch (e) {
+        markerFailed = true;
+        if (fd !== undefined) fs.closeSync(fd);
+        throw e;
+      }
       try {
-        const size = fs.fstatSync(fd).size;
         const last = markerFailed || size + Buffer.byteLength(line) > markerBytes - OVERFLOW_RESERVE;
         const buf = Buffer.from(last ? JSON.stringify({ t: new Date().toISOString(), kind: 'overflow' }) + '\n' : line, 'utf8');
         // Satır ya bütünüyle yazılır ya hiç: yarım kalan satır geri alınır (write() gibi). Taşma durumu ancak taşma satırı

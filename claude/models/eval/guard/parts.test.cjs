@@ -593,3 +593,14 @@ test('kayıt: yazılamayan bir işaretten sonra ilk işaret taşma satırıdır;
   rec.noteDropped('sb-2', 'request');
   assert.deepStrictEqual(fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l).kind), ['overflow']);
 });
+
+test('kayıt: işaret dosyası açılamazsa da sonraki ilk işaret taşma satırıdır', { skip: process.platform === 'win32' }, () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { markerBytes: 2000 });
+  const marker = path.join(dir, 'dropped.log');
+  fs.mkdirSync(marker);
+  assert.throws(() => rec.noteDropped('sb-1', 'request'));
+  fs.rmdirSync(marker);
+  rec.noteDropped('sb-2', 'request');
+  assert.deepStrictEqual(fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l).kind), ['overflow']);
+});
