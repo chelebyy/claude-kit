@@ -960,3 +960,18 @@ test('reddetme kipindeki kural dosyasında gövdesi serbest yan yol hatadır; ka
   assert.strictEqual(loadRules(ruleFile(ruleSpec({ routes: [modelRoute(), { ...free, body: 'none' }] })), run).mode, 'enforce');
   assert.strictEqual(loadRules(ruleFile(ruleSpec()), run).mode, 'enforce');
 });
+
+test('kayıt: klasörün ortak işaret dosyası okunur; taşma varsa her kutunun kaydı eksik olabilir', () => {
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'x-77.jsonl'), sample());
+  fs.writeFileSync(path.join(d, 'x-88.jsonl'), line({ kind: 'request', request_id: 'q', sandbox: 'mev-bb-2', decision: 'allow' }));
+  fs.writeFileSync(path.join(d, 'dropped.log'), '{"kind":"dropped","file":"x-77","what":"response"}\n{"kind":"dropped","file":"x-99","what":"request"}\n');
+  assert.deepStrictEqual(readRecord(d, { id: 'x-77', name: 'mev-aa-1' }).dropped, { present: true, lines: 1 });
+  assert.deepStrictEqual(readRecord(d, { id: 'x-88', name: 'mev-bb-2' }).dropped, { present: false, lines: 0 });
+  fs.appendFileSync(path.join(d, 'dropped.log'), '{"kind":"overflow"}\n');
+  assert.deepStrictEqual(readRecord(d, { id: 'x-88', name: 'mev-bb-2' }).dropped, { present: true, lines: 0, overflow: true });
+  // Okunamayan (bağlantı) ya da sınırı aşan bir işaret dosyası da eksiklik sayılır: "işaret yok" diye okunmaz.
+  fs.rmSync(path.join(d, 'dropped.log'));
+  fs.writeFileSync(path.join(d, 'dropped.log'), 'x'.repeat(3 * 1024 * 1024));
+  assert.deepStrictEqual(readRecord(d, { id: 'x-88', name: 'mev-bb-2' }).dropped, { present: true, lines: 0, overflow: true });
+});

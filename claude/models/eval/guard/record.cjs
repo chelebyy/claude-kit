@@ -16,10 +16,28 @@ const MAX_FILE_BYTES = 64 * 1024 * 1024;
 // bellektedir: yanıtı hiç gelmeyen bir istek (sağlayıcıya ulaşamadı, aday bağlantıyı kesti ve oturum sonu gelmedi)
 // ayrılan yeri servis yeniden başlayana kadar geri vermez; bu, o sandbox'ın sınırına daha erken dayanması demektir.
 const RESPONSE_LINE_BYTES = 32 * 1024;
-const MAX_MARKER_BYTES = 64 * 1024;
+// Klasörün tamamı için sınırlar. Yöneten hesap ağ geçidinin imzalama anahtarına eriştiği için belirteç üretip sahte
+// kutu kimlikleriyle istek gönderebilir; kutu başına sınır tek başına klasörü (ve diski) korumaz. Toplam sınır ve dosya
+// sayısı sınırı bütün kayıt dosyalarını kapsar; dolunca yeni satır yazılmaz ve istek reddedilir. Sayaçlar servis
+// başlarken klasördeki dosyalardan yeniden hesaplanır.
+const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const MAX_FILES = 10000;
+// Yazılamayan satırların işaretleri klasörde tek bir dosyadadır (dropped.log) ve kayıt dosyalarının toplam sınırının
+// dışında ayrı bir payı vardır: kayıt dosyalarını dolduran istekler işaretlerin yerini tüketemez. İşaret dosyası da
+// sınırlıdır; dolmak üzereyken bir kez "taşma" satırı yazılır (OVERFLOW_RESERVE onun yeridir) ve ondan sonra işaret
+// yazılmaz: taşmadan sonra her kutunun kaydı eksik olabilir ve okuyucu bunu öyle sayar (guard-attach.cjs readRecord).
+// Bu güvence servisin kendi sınırlarıyla ilgilidir: dosya sisteminin kendisi dolarsa (başka bir yazar, ya da yazma
+// sırasında yer isteyen bir dosya sistemi) işaret de yazılamayabilir ve eksiklik yalnızca servis günlüğüne düşer.
+const MARKER_FILE = 'dropped.log';
+const MARKER_BYTES = 1024 * 1024;
+const OVERFLOW_RESERVE = 256;
 
-function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RESPONSE_LINE_BYTES } = {}) {
+function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RESPONSE_LINE_BYTES, maxTotalBytes = MAX_TOTAL_BYTES,
+  maxFiles = MAX_FILES, markerBytes = MARKER_BYTES } = {}) {
   if (!(responseLineBytes > 0 && responseLineBytes < maxFileBytes)) throw new Error('the response line limit must be smaller than the file limit');
+  if (!(responseLineBytes < maxTotalBytes)) throw new Error('the response line limit must be smaller than the total limit');
+  if (!(Number.isSafeInteger(maxFiles) && maxFiles > 0)) throw new Error('the file count limit must be a positive integer');
+  if (!(markerBytes >= 4 * OVERFLOW_RESERVE)) throw new Error('the marker file limit is too small');
   if (!path.isAbsolute(dir)) throw new Error('the record directory must be an absolute path');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = fs.lstatSync(dir);
@@ -37,6 +55,25 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
   let seq = 0;
   // dosya -> yanıt satırı beklenen (kabul edilmiş) istek sayısı
   const pending = new Map();
+  let pendingTotal = 0;
+  // Klasördeki kayıt dosyaları ve toplam boyutları (servis başlarken bir kez sayılır, sonra yazdıkça güncellenir).
+  const known = new Set();
+  let total = 0;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith('.jsonl')) continue;
+    const f = path.join(dir, name);
+    let s;
+    try { s = fs.lstatSync(f); } catch { continue; }
+    known.add(f);
+    if (s.isFile()) total += s.size;
+  }
+  const markerFile = path.join(dir, MARKER_FILE);
+  // Taşma yazılmış mı? Dosya okunamıyor ya da sınırı aşmışsa da taşmış sayılır: yeni işaret yazılmaz.
+  let overflowed = false;
+  try {
+    const s = fs.lstatSync(markerFile);
+    overflowed = !s.isFile() || s.size > markerBytes || fs.readFileSync(markerFile, 'utf8').includes('"kind":"overflow"');
+  } catch (e) { if (e.code !== 'ENOENT') overflowed = true; }
   // Testler yazma ve eşitleme çağrılarını değiştirebilsin diye ayrı tutulur.
   const io = { writeSync: fs.writeSync, fdatasyncSync: fs.fdatasyncSync, ftruncateSync: fs.ftruncateSync,
     // Yeni oluşturulan dosyanın klasör girdisi de diske inmelidir; yoksa güç kesintisinde dosyanın kendisi kaybolabilir.
@@ -65,12 +102,18 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
       if (buf.length > (isResponse ? responseLineBytes : MAX_LINE_BYTES)) throw Object.assign(new Error('record line too large'), { code: 'LINE_TOO_LARGE' });
       const file = fileFor(sandboxId);
       const waiting = pending.get(file) || 0;
+      const full = what => Object.assign(new Error(what), { code: 'RECORD_FULL' });
+      // Yanıt satırının yeri istek kabul edilirken ayrılmıştır; öteki satırlar bekleyen bütün yanıtların yerini bırakır.
+      const totalLimit = isResponse ? maxTotalBytes : maxTotalBytes - (pendingTotal + (admits ? 1 : 0)) * responseLineBytes;
+      if (total + buf.length > totalLimit) throw full('record directory is full');
+      if (!known.has(file) && known.size >= maxFiles) throw full('record directory has too many files');
       // O_NOFOLLOW: kayıt klasörüne konmuş bir bağlantının hedefine yazılmaz.
       const fd = open(file);
+      known.add(file);
       try {
         const before = fs.fstatSync(fd).size;
         const limit = isResponse ? maxFileBytes : maxFileBytes - (waiting + (admits ? 1 : 0)) * responseLineBytes;
-        if (before + buf.length > limit) throw Object.assign(new Error('record file is full'), { code: 'RECORD_FULL' });
+        if (before + buf.length > limit) throw full('record file is full');
         // writeSync istenenden az bayt yazabilir (disk dolarken): satırın tamamı yazılmadıkça başarı sayılmaz. Yarım
         // kalan satır geri alınır ki sonraki satır ona yapışmasın.
         try {
@@ -87,24 +130,30 @@ function openRecord(dir, { maxFileBytes = MAX_FILE_BYTES, responseLineBytes = RE
           throw e;
         }
       } finally { fs.closeSync(fd); }
-      if (admits) pending.set(file, waiting + 1);
-      else if (isResponse && waiting > 1) pending.set(file, waiting - 1);
-      else if (isResponse) pending.delete(file);
+      total += buf.length;
+      if (admits) { pending.set(file, waiting + 1); pendingTotal++; }
+      else if (isResponse && waiting > 0) { if (waiting > 1) pending.set(file, waiting - 1); else pending.delete(file); pendingTotal--; }
     },
-    // Bir satır yazılamadığında (dosya dolu, disk hatası) bunu kalıcı olarak söyleyen küçük işaret dosyası:
-    // <sandbox>.dropped. Koşunun kaydının eksik olduğu buradan anlaşılır. Kendisi de yazılamazsa hata fırlatır.
+    // Bir satır yazılamadığında (dosya ya da klasör dolu, disk hatası) bunu kalıcı olarak söyleyen işaret: klasörün
+    // ortak işaret dosyasına (dropped.log) kutunun kayıt dosyasının adıyla bir satır. Koşunun kaydının eksik olduğu
+    // buradan anlaşılır. Dosya dolmak üzereyken bir kez taşma satırı yazılır ve sonrası sessizce atlanır (eksiklik
+    // taşmadan okunur). Kendisi de yazılamazsa hata fırlatır.
     noteDropped(sandboxId, what) {
-      const file = fileFor(sandboxId).replace(/\.jsonl$/, '.dropped');
-      const fd = open(file);
+      if (overflowed) return;
+      const name = path.basename(fileFor(sandboxId), '.jsonl');
+      const line = JSON.stringify({ t: new Date().toISOString(), kind: 'dropped', file: name, what: String(what || '').replace(/[^a-z_]/g, '').slice(0, 40) }) + '\n';
+      const fd = open(markerFile);
       try {
         const size = fs.fstatSync(fd).size;
-        if (size >= MAX_MARKER_BYTES) return;
-        fs.writeSync(fd, JSON.stringify({ t: new Date().toISOString(), kind: 'dropped', what: String(what || '').replace(/[^a-z_]/g, '').slice(0, 40) }) + '\n');
+        const last = size + Buffer.byteLength(line) > markerBytes - OVERFLOW_RESERVE;
+        const text = last ? JSON.stringify({ t: new Date().toISOString(), kind: 'overflow' }) + '\n' : line;
+        fs.writeSync(fd, text);
         io.fdatasyncSync(fd);
         if (size === 0) io.syncDir();
+        if (last) overflowed = true;
       } finally { fs.closeSync(fd); }
     },
   };
 }
 
-module.exports = { openRecord, MAX_LINE_BYTES, MAX_FILE_BYTES, RESPONSE_LINE_BYTES };
+module.exports = { openRecord, MAX_LINE_BYTES, MAX_FILE_BYTES, RESPONSE_LINE_BYTES, MAX_TOTAL_BYTES, MAX_FILES, MARKER_FILE, MARKER_BYTES };

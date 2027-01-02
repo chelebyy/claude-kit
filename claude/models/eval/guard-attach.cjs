@@ -20,6 +20,9 @@ const RULES_FILE_MAX = 256 * 1024;
 // Kayıt dosyası servisin sınırını (64 MiB) aşamaz; pay, sınırdaki son satır içindir.
 const RECORD_MAX = 65 * 1024 * 1024;
 const DROPPED_MAX = 128 * 1024;
+// Servisin ortak işaret dosyası (guard/record.cjs, MARKER_FILE) ve okunacak en büyük boyutu (servisin sınırı 1 MiB).
+const MARKER_FILE = 'dropped.log';
+const MARKER_MAX = 2 * 1024 * 1024;
 const SCAN_MAX_FILES = 20000;
 const FIRST_LINE_MAX = 300 * 1024;
 const PLACEHOLDER = /^\$\{([^}]*)\}$/;
@@ -348,8 +351,27 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   out.responses.models.sort();
   out.modelRequests.admitted = admittedTotal;
   for (const [key, n] of admitted) out.modelRequests.unanswered += key === '' ? n : Math.max(0, n - (answered.get(key) || 0));
+  // Eski biçim: kutu başına işaret dosyası (<kayıt>.dropped).
   const mark = readPlain(at.file.replace(/\.jsonl$/, '.dropped'), DROPPED_MAX, true);
   if (mark && mark.buf) { out.dropped.present = true; out.dropped.lines = mark.buf.toString('utf8').split('\n').filter(Boolean).length; }
+  // Klasörün ortak işaret dosyası: bu kaydın adını taşıyan satırlar sayılır. Taşma satırı varsa, ya da dosya var ama
+  // okunamıyor (bağlantı, başkasına ait, sınırı aşmış), klasördeki her kaydın eksik olabileceği varsayılır.
+  const markerFile = path.join(dir, MARKER_FILE);
+  let markerExists = true;
+  try { fs.lstatSync(markerFile); } catch (e) { markerExists = e.code !== 'ENOENT'; }
+  if (markerExists) {
+    const all = readPlain(markerFile, MARKER_MAX, false);
+    const base = path.basename(at.file, '.jsonl');
+    if (!all || all.tooLarge) { out.dropped.present = true; out.dropped.overflow = true; }
+    else {
+      for (const text of all.buf.toString('utf8').split('\n')) {
+        const j = text ? parseLine(text) : null;
+        if (!j) continue;
+        if (j.kind === 'overflow') { out.dropped.present = true; out.dropped.overflow = true; }
+        else if (j.kind === 'dropped' && j.file === base) { out.dropped.present = true; out.dropped.lines++; }
+      }
+    }
+  }
   return out;
 }
 

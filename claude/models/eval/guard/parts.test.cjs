@@ -440,20 +440,6 @@ test('kayıt: bir yanıt satırı yalnızca bir yer geri verir; araya giren redd
   assert.strictEqual(fs.readFileSync(file, 'utf8').trim().split('\n').filter(l => JSON.parse(l).kind === 'response').length, 5);
 });
 
-test('kayıt: yazılamayan satır için kalıcı bir işaret dosyası bırakılır', () => {
-  const dir = path.join(tmp(), 'rec');
-  const rec = openRecord(dir);
-  rec.noteDropped('sb-1', 'response');
-  rec.noteDropped('sb-1', 'request_end"\n{"sahte":1}');
-  const marker = path.join(dir, 'sb-1.dropped');
-  const lines = fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.deepStrictEqual(lines.map(l => [l.kind, l.what]), [['dropped', 'response'], ['dropped', 'request_endsahte']]);
-  if (process.platform !== 'win32') assert.strictEqual(fs.statSync(marker).mode & 0o777, 0o600);
-  // İşaret dosyası da sınırlıdır.
-  for (let i = 0; i < 3000; i++) rec.noteDropped('sb-1', 'response');
-  assert.ok(fs.statSync(marker).size <= 64 * 1024 + 200);
-});
-
 test('kayıt: yeni oluşturulan dosyanın klasörü de diske eşitlenir; eşitlenemezse yazma başarı sayılmaz', { skip: process.platform === 'win32' }, () => {
   const dir = path.join(tmp(), 'rec');
   const rec = openRecord(dir);
@@ -492,4 +478,55 @@ test('SSE: parça sınırında bölünen CRLF tek satır sonu sayılır; respons
   }
   const inc = feed(reader('openai-responses', 'text/event-stream'), sse([['response.incomplete', { response: { model: 'model-x', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }]]), 20);
   assert.deepStrictEqual([inc.models, inc.complete, inc.status, inc.error_type], [['model-x'], false, 'incomplete', 'error']);
+});
+
+// Sahte kutu kimlikleri (yöneten hesap belirteç üretebilir: BACKLOG, 3b, 2. faz, "Sahte satır") kaydı ve işaretleri
+// doldurabilir. Toplam sınır ve dosya sayısı sınırı klasörün tamamı içindir; işaretler tek bir dosyadadır ve o dosyanın
+// sınırı dolunca bir kez "taşma" satırı yazılır, böylece sonraki eksiklikler de kayıtta görünür.
+test('kayıt: toplam sınır bütün kutuların dosyalarını kapsar; dosya sayısı da sınırlıdır', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { maxFileBytes: 4000, responseLineBytes: 300, maxTotalBytes: 6000, maxFiles: 50 });
+  let written = 0;
+  for (let i = 0; i < 40; i++) {
+    try { rec.write('sahte-' + i, { kind: 'request', decision: 'deny', pad: 'x'.repeat(200) }); written++; } catch (e) { assert.strictEqual(e.code, 'RECORD_FULL'); }
+  }
+  const total = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl')).reduce((s, n) => s + fs.statSync(path.join(dir, n)).size, 0);
+  assert.ok(total <= 6000, 'toplam ' + total);
+  assert.ok(written > 0 && written < 40);
+  const few = openRecord(path.join(tmp(), 'rec'), { maxTotalBytes: 1 << 20, maxFiles: 3 });
+  for (let i = 0; i < 3; i++) few.write('k-' + i, { kind: 'request', decision: 'deny' });
+  assert.throws(() => few.write('k-3', { kind: 'request', decision: 'deny' }), e => e.code === 'RECORD_FULL');
+  // Var olan bir kutunun dosyasına yazmak yeni dosya açmaz.
+  few.write('k-0', { kind: 'request', decision: 'deny' });
+});
+
+test('kayıt: toplam sınır servis yeniden başlayınca klasördeki dosyalardan yeniden hesaplanır', () => {
+  const dir = path.join(tmp(), 'rec');
+  const first = openRecord(dir, { maxFileBytes: 4000, responseLineBytes: 300, maxTotalBytes: 3000 });
+  for (let i = 0; i < 20; i++) { try { first.write('a-' + i, { kind: 'request', decision: 'deny', pad: 'x'.repeat(200) }); } catch { /* dolu */ } }
+  const again = openRecord(dir, { maxFileBytes: 4000, responseLineBytes: 300, maxTotalBytes: 3000 });
+  assert.throws(() => again.write('yeni', { kind: 'request', decision: 'deny', pad: 'x'.repeat(200) }), e => e.code === 'RECORD_FULL');
+});
+
+test('kayıt: işaretler tek dosyadadır; dolunca bir kez taşma yazılır ve sonra hiçbir işaret kaybolmuş sayılmaz', () => {
+  const dir = path.join(tmp(), 'rec');
+  const rec = openRecord(dir, { markerBytes: 2000 });
+  rec.noteDropped('sb-1', 'response');
+  rec.noteDropped('sb-1', 'request_end"\n{"sahte":1}');
+  const marker = path.join(dir, 'dropped.log');
+  const read = () => fs.readFileSync(marker, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepStrictEqual(read().map(l => [l.kind, l.file, l.what]), [['dropped', 'sb-1', 'response'], ['dropped', 'sb-1', 'request_endsahte']]);
+  if (process.platform !== 'win32') assert.strictEqual(fs.statSync(marker).mode & 0o777, 0o600);
+  // Kutu başına işaret dosyası açılmaz: sahte kimlikler dosya sayısını işaretlerle büyütemez.
+  assert.ok(!fs.readdirSync(dir).some(n => n.endsWith('.dropped')));
+  for (let i = 0; i < 500; i++) rec.noteDropped('sahte-' + i, 'request');
+  const lines = read();
+  assert.ok(fs.statSync(marker).size <= 2000, 'boyut ' + fs.statSync(marker).size);
+  assert.deepStrictEqual(lines.filter(l => l.kind === 'overflow').length, 1);
+  assert.strictEqual(lines[lines.length - 1].kind, 'overflow');
+  // Taşmadan sonra da çağrı hata vermez (eksiklik zaten görünür) ve dosya büyümez; yeniden açılan yazıcı da taşmayı bilir.
+  const size = fs.statSync(marker).size;
+  rec.noteDropped('gercek', 'request');
+  openRecord(dir, { markerBytes: 2000 }).noteDropped('gercek', 'request');
+  assert.strictEqual(fs.statSync(marker).size, size);
 });
