@@ -82,7 +82,7 @@ test('kurala bağlı satırda kuraldaki adlar ve sabitler olduğu gibi geçer', 
   const [a, b, c] = go(s).boxes[0].lines;
   assert.deepStrictEqual([a.host, a.method, a.path, a.query, a.route, a.sandbox, a.request_id], ['chatgpt.com', 'POST', '/backend-api/codex/responses', '', 'responses', NAME, 'q1']);
   // Servis başlık başına değer listesi yazar. Parça başlığında adayın dizdiği metin değil, kuralın parçaları geçer.
-  assert.deepStrictEqual(a.header_values, { version: ['0.172.0'], 'x-beta': [{ tokens: ['a', 'b'], parts: 3 }, { tokens: ['a'], parts: 1 }], 'x-hint': ['model=gpt-fake'] });
+  assert.deepStrictEqual(a.header_values, { version: ['0.172.0'], 'x-beta': [{ tokens: ['a'], parts: 1 }, { tokens: ['a', 'b'], parts: 3 }], 'x-hint': ['model=gpt-fake'] });
   // Kuralda sabit olmayan gözlenen metin (araç adı) özetlenir; sabitler, sayılar ve doğru/yanlış geçer.
   assert.deepStrictEqual([a.observed.model, a.observed.stream], [['gpt-fake'], [true]]);
   assert.ok(a.observed['tools[].name'][0].opaque);
@@ -285,4 +285,31 @@ test('lineOf: kural özeti verilmeden çağrılırsa hiçbir satır kurala bağl
   const allow = allowFromRule(JSON.parse(fs.readFileSync(s.rulesFile, 'utf8')));
   const l = lineOf({ n: 1, kind: 'request', host: 'chatgpt.com', route: 'responses' }, { allow, ruleDigest: undefined, model: 'gpt-fake', name: NAME, ids: new Map() });
   assert.deepStrictEqual([l.rule, typeof l.host], ['missing', 'object']);
+});
+
+test('sıra: adayın seçtiği liste sırası çıktıda kalmaz (başlık değerleri, alan adları, gözlenen değerler)', () => {
+  const words = ['ignore', 'all', 'previous', 'instructions'];
+  const base = tmp();
+  const dir = path.join(base, 'records'); fs.mkdirSync(dir, { mode: 0o700 });
+  const rulesFile = path.join(base, 'r.json');
+  const sp = spec(); sp.routes[0].headers.tokens = { 'x-beta': words }; sp.routes[0].body.paths.push(...words);
+  fs.writeFileSync(rulesFile, JSON.stringify(sp));
+  const d = loadRules(rulesFile, run).specDigest;
+  const mk = order => JSON.stringify({ n: 1, kind: 'request', rule_digest: d, header_values: { 'x-beta': order }, paths: order, header_names: ['accept', 'content-type'] });
+  fs.writeFileSync(path.join(dir, ID + '.jsonl'), mk(words) + '\n' + mk([...words].reverse()) + '\n', { mode: 0o600 });
+  const [x, y] = JSON.parse(handoff({ recordDir: dir, rulesFile, ...run, boxes: [{ id: ID, name: NAME }] })).boxes[0].lines;
+  assert.deepStrictEqual(x, y);
+  assert.deepStrictEqual(x.paths, [...words].sort());
+});
+
+test('bütçe: adla bulma için klasör listesinin okuyacağı baytlar da sayılır', () => {
+  // Kimliğiyle bulunan kutu için liste hiç çıkarılmaz.
+  const s = setup([d => ({ n: 1, kind: 'request', rule_digest: d, sandbox: NAME })]);
+  const pad = JSON.stringify({ n: 1, kind: 'request', sandbox: 'mev-0123456789-9', detail: 'x'.repeat(300 * 1024) }) + '\n';
+  for (let i = 0; i < 30; i++) fs.writeFileSync(path.join(s.dir, 'other-' + i + '.jsonl'), pad, { mode: 0o600 });
+  assert.strictEqual(go(s).boxes[0].record.found, true);
+  // Adla aranan kutu: 30 dosyanın başı (30 x 300 KiB) bütçeyi aşar, liste çıkarılmaz.
+  fs.renameSync(path.join(s.dir, ID + '.jsonl'), path.join(s.dir, 'named.jsonl'));
+  const box = go(s).boxes[0];
+  assert.deepStrictEqual([box.record.found, box.record.problem], [false, 'budget']);
 });

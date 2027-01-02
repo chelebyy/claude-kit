@@ -39,6 +39,7 @@
 // özetinden bulunamaz; tarama yalnızca adı bilinen biçimleri yakalar.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const path = require('node:path');
 const guardAttach = require('./guard-attach.cjs');
 const { safeText } = require('./guard/rules.cjs');
 const { BOX_NAME_RE } = require('./record-attribution.cjs');
@@ -281,7 +282,20 @@ function lineOf(j, { allow, ruleDigest, model, effort, name, ids }) {
     else unknown.push({ key: opaqueKey(k), value: opaque(v) });
   }
   if (unknown.length) out.unknown_keys = unknown.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
-  return out;
+  return sortLists(out);
+}
+
+// Satırdaki listelerin sırası adayındır (başlık ve gövde alanlarının, gözlenen değerlerin geliş sırası): her öğe tek bir
+// kural adı ya da sabiti olsa da aday sırayla bir cümle kurabilir. Bu yüzden her liste kurallı biçimine göre sıralanır;
+// tekrarlar kalır. Yalnızca ancestors sırasını korur (her öğesi özettir, metin taşımaz).
+function sortLists(v, key) {
+  if (Array.isArray(v)) {
+    const items = v.map(x => sortLists(x));
+    if (key === 'ancestors') return items;
+    return items.map(x => [guardAttach.canon(x), x]).sort((p, q) => (p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : 0)).map(p => p[1]);
+  }
+  if (isObj(v)) { for (const k of Object.keys(v)) put(v, k, sortLists(v[k], k)); }
+  return v;
 }
 
 // Bir kutunun kaydı. dir: recordDirState sonucu; listed: listRecords sonucu.
@@ -344,6 +358,25 @@ function boxOf(state, listed, box, ctx) {
   return out;
 }
 
+// Klasör listesi (adla bulma için) her kayıt dosyasının başını okur: yalnızca kimliğiyle bulunamayan bir kutu varsa
+// çıkarılır ve okuyacağı bayt bütçeden düşülür; sığmazsa liste çıkarılmaz (adla aranan kutular 'budget' ile bulunmaz).
+function listingFor(state, boxes, budget) {
+  const byId = b => { try { return fs.lstatSync(path.join(state.path, guardAttach.recordBase(b.id) + '.jsonl')).isFile(); } catch { return false; } };
+  if (boxes.every(byId)) return { files: [] };
+  let names;
+  try { names = fs.readdirSync(state.path).filter(n => n.endsWith('.jsonl')); } catch { return { problem: 'unreadable' }; }
+  if (names.length > guardAttach.SCAN_MAX_FILES) return { problem: 'too_many_files' };
+  let cost = 0;
+  for (const n of names) {
+    let size = guardAttach.FIRST_LINE_MAX;
+    try { size = Math.min(fs.lstatSync(path.join(state.path, n)).size, guardAttach.FIRST_LINE_MAX); } catch { /* en kötüsü sayılır */ }
+    cost += size;
+  }
+  if (budget.raw + cost > TOTAL_RAW_MAX) return { problem: 'budget' };
+  budget.raw += cost;
+  return guardAttach.listRecords(state.path, { owner: state.owner });
+}
+
 // Dönen: kurallı JSON metni. Hata iletileri kaydın içeriğini taşımaz.
 function handoff({ recordDir, rulesFile, model, effort, boxes, owner }) {
   if (!ARG_RE.test(model || '') || !ARG_RE.test(effort || '')) throw new Error('--model and --effort must be plain names');
@@ -353,8 +386,8 @@ function handoff({ recordDir, rulesFile, model, effort, boxes, owner }) {
   const rules = guardAttach.loadRules(rulesFile, { model, effort });
   const state = guardAttach.recordDirState(recordDir, { owner });
   if (state.problem) throw new Error('--guard-record-dir: ' + state.problem);
-  const listed = guardAttach.listRecords(state.path, { owner: state.owner });
   const ctx = { allow: allowFromRule(rules.spec), ruleDigest: rules.specDigest, model, effort, budget: { raw: 0, out: 0 } };
+  const listed = listingFor(state, boxes, ctx.budget);
   const out = { format: FORMAT, rule: { spec_digest: rules.specDigest, file_sha256: rules.digest, mode: inList(['record', 'enforce'], rules.mode), model, effort },
     boxes: [...boxes].sort((x, y) => (x.name < y.name ? -1 : 1)).map(b => boxOf(state, listed, b, ctx)) };
   const json = guardAttach.canon(out);
