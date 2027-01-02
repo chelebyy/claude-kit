@@ -453,4 +453,5 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest, own
   return out;
 }
 
-module.exports = { ENTRY, NAME_RE, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, locate, listRecords, canon };
+module.exports = { ENTRY, NAME_RE, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, locate, listRecords, canon,
+  readPlain, parseLine, markerFacts, recordBase, RECORD_MAX };

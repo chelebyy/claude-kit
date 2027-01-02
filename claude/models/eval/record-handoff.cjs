@@ -1,0 +1,290 @@
+'use strict';
+// İstek kaydının başka bir aileye verilecek biçimi (3b, faz 3; kural README'si, "Başka bir ailenin doğrulaması" ve "Kayıt,
+// adayın yazdığı metni taşır"). Kayıt satırları adayın yazdığı metni taşır: yol ve sorgu, başlık adları ve değerleri,
+// gövde alanlarının adları ve gözlenen değerler, isteği yapan ikilinin yolu, ret ayrıntısı, yanıttaki model adları.
+// Bu araç satırları, o metni bir modele talimat olarak okutmadan verilebilecek bir biçime çevirir.
+//
+// Kullanım: node claude/models/eval/record-handoff.cjs --guard-record-dir <kayıt-klasörü> --guard-rules <kural-dosyası>
+//           --model <model> --effort <efor> --box <kutu-kimliği>=<kutu-adı> [--box ...] [--guard-record-owner <kimlik>]
+// Çıktı tek satırlık, anahtarları sıralı (kurallı) JSON'dur: aynı kayıtların iki okuması bayt bayt karşılaştırılabilir.
+// Yerel yol taşımaz. Hiçbir dosya yazılmaz; ağ, alt süreç ve model çağrısı yoktur.
+//
+// Kural (yapısıyla, süzmeyle değil): çıktıdaki her metin, nesne anahtarları dahil, şunlardan biridir: doldurulmuş kural
+// dosyasının kendi listelerindeki bir ad ya da sabit değer (yol kimliği, makine, yöntem, yol, sorgu, başlık adı, başlık
+// sabiti, gövde yolu, gövde sabiti; düz metin eşitliğiyle, kural motoruyla değil), bu dosyadaki sabit bir kod listesinin
+// üyesi, 64 haneli bir özet, biçimi denetlenmiş bir zaman ya da kutu adı, ya da bu aracın verdiği sıra numarası. Öteki her
+// değer { opaque: sha256, len } olur (nesne anahtarıysa '~' + sha256); bilinmeyen anahtar yalnızca özetiyle listelenir.
+// Sayılar ve doğru/yanlış değerleri olduğu gibi geçer. İstek kimlikleri kutu başına sıra numarasına çevrilir.
+//
+// Kurala bağ: ad ve sabit listeleri yalnızca satırın rule_digest'i, verilen kural dosyasının --model ve --effort ile
+// doldurulmuş halinin özetine (loadRules specDigest) eşitse kullanılır. Özet yoksa (2a'dan önceki kayıtlar), başka bir
+// özetse ya da satır uygulanmamış bir kuralın özetini taşıyorsa (config_digest) satırdaki her metin özetlenir ve satır
+// rule: 'missing' ya da 'other' taşır.
+//
+// Tarama: kayıt dosyasının ham metni kimlik bilgisi ve kişisel veri biçimleri için taranır; bir eşleşme varsa o kutunun
+// satırları verilmez (withheld: 'scan', yalnızca eşleşen biçimlerin adları). Kısa bir sır özetinden bulunabilir: tarama
+// bu yüzden özetlemeden önce ham metinde yapılır. Çıktı da aynı taramadan geçer; eşleşirse araç hata verir.
+//
+// Sınırlar: (1) Bu araç hiçbir şeye izin vermez: kayıtların başka bir modele verilmesi ayrıca kullanıcının onayını ister
+// ve sözleşmenin 0.12 şartının sağlanıp sağlanmadığına bu araç karar vermez. (2) Kayıt klasörü yöneten oturumun
+// yazabildiği yerde durduğu sürece (3b: servis kullanıcının hesabında) çıktı, kayıtların gerçek olduğunu göstermez.
+// (3) Tarama bilinen biçimleri arar; her sırrı bulmaz. Kurala sabit olarak yazılmış bir değer ve adayın o değeri taşıyan
+// isteği olduğu gibi geçer: kuralı yazan, kimlik bilgisi taşıyabilecek bir yolu sabitlemez (README, "Özet gözlenen yol
+// sır taşımamalıdır"). (4) Yanıttaki sayılar (kullanım) sağlayıcının bildirdiğidir; araç onları doğrulamaz.
+const crypto = require('node:crypto');
+const guardAttach = require('./guard-attach.cjs');
+const { safeText } = require('./guard/rules.cjs');
+const { BOX_NAME_RE } = require('./record-attribution.cjs');
+
+const FORMAT = 'record-handoff/1';
+const MAX_BOXES = 64;
+const ARG_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const BOX_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const KINDS = ['request', 'response', 'request_end'];
+// Servisin ve kural motorunun yazdığı kodlar (guard/service.cjs, guard/rules.cjs). Listede olmayan kod özetlenir.
+const CODES = ['body_not_allowed', 'body_not_json', 'body_too_deep', 'body_too_large', 'body_unreadable', 'caller_mismatch',
+  'cancelled', 'complete', 'config_invalid', 'denied', 'digest_not_allowed', 'element_field_missing', 'element_not_allowed',
+  'field_missing', 'field_not_allowed', 'guard_error', 'header_missing', 'header_not_allowed', 'header_value_not_allowed',
+  'not_inspected', 'number_not_exact', 'protocol_error', 'query_not_allowed', 'record_failed', 'route_not_allowed',
+  'rule_not_pinned', 'stream_cancelled', 'stream_closed', 'stream_end', 'stream_error', 'too_many_headers',
+  'trailers_not_allowed', 'unauthenticated', 'value_not_allowed'];
+const BODY_MODES = ['whole', 'duplex', 'none'];
+const CONTENT_TYPES = ['sse', 'json', 'other'];
+const ENCODINGS = ['identity', 'gzip', 'deflate', 'br', 'zstd', 'other'];
+const FORMATS = ['sse', 'json', 'unread'];
+const USAGE_KEYS = ['input_tokens', 'output_tokens', 'total_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens',
+  'cached_tokens', 'reasoning_tokens'];
+const INTS = ['n', 'port', 'status', 'bytes', 'body_bytes', 'declared_bytes'];
+const FLAGS = ['complete_body', 'line_truncated', 'paths_truncated', 'digests_truncated', 'observed_truncated', 'header_values_truncated'];
+// Adları bilinen kimlik bilgisi ve kişisel veri biçimleri (ham metinde aranır). Ad çıktıya girer, eşleşen metin girmez.
+const SCAN = [
+  ['private_key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+  ['openai_key', /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}/],
+  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/],
+  ['aws_key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
+  ['slack_token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
+  ['google_key', /\bAIza[0-9A-Za-z_-]{35}\b/],
+  ['jwt', /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
+  ['bearer', /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i],
+  ['email', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/],
+];
+
+const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const sha = s => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+const textOf = v => (typeof v === 'string' ? v : guardAttach.canon(v));
+const opaque = v => { const t = textOf(v); return { opaque: sha(t), len: t.length }; };
+const opaqueKey = k => '~' + sha(String(k));
+const isCount = v => Number.isSafeInteger(v) && v >= 0;
+const scanHits = text => SCAN.filter(([, re]) => re.test(text)).map(([name]) => name);
+
+// Doldurulmuş kuraldan ad ve sabit listeleri. Kayıttaki değerler safeText'ten geçtiği için kural değerleri de aynı
+// yazımla karşılaştırılır. Başlık adları küçük harflidir (servis adları küçük harfle karşılaştırır).
+function allowFromRule(spec) {
+  const a = { routes: new Set(), hosts: new Set(), methods: new Set(), paths: new Set(), queries: new Set(['']),
+    headerNames: new Set(), headerValues: new Map(), headerTokens: new Map(), responseHeaders: new Set(),
+    bodyPaths: new Set(), bodyValues: new Map() };
+  const addAll = (set, list) => { for (const x of Array.isArray(list) ? list : []) if (typeof x === 'string') set.add(x); };
+  const addValues = (map, key, list) => {
+    const set = map.get(key) || new Set();
+    for (const x of Array.isArray(list) ? list : []) if (typeof x === 'string') set.add(safeText(x));
+    map.set(key, set);
+  };
+  for (const r of spec.routes) {
+    if (!isObj(r)) continue;
+    for (const [set, v] of [[a.routes, r.id], [a.hosts, r.host], [a.methods, r.method], [a.paths, r.path]]) if (typeof v === 'string') set.add(safeText(v));
+    if (Array.isArray(r.query)) for (const q of r.query) if (typeof q === 'string') a.queries.add(safeText(q, 80));
+    addAll(a.responseHeaders, r.response_headers);
+    const h = isObj(r.headers) ? r.headers : {};
+    for (const k of ['allow', 'require', 'observe']) addAll(a.headerNames, h[k]);
+    for (const [k, list] of Object.entries(isObj(h.pins) ? h.pins : {})) { a.headerNames.add(k); addValues(a.headerValues, k, list); }
+    for (const [k, list] of Object.entries(isObj(h.tokens) ? h.tokens : {})) { a.headerNames.add(k); addValues(a.headerTokens, k, list); }
+    const b = isObj(r.body) ? r.body : {};
+    for (const k of ['paths', 'require', 'observe', 'observe_digests', 'string_or', 'opaque']) addAll(a.bodyPaths, b[k]);
+    for (const k of Object.keys(isObj(b.digests) ? b.digests : {})) a.bodyPaths.add(k);
+    for (const k of Object.keys(isObj(b.elements) ? b.elements : {})) a.bodyPaths.add(k);
+    for (const [k, list] of Object.entries(isObj(b.pins) ? b.pins : {})) { a.bodyPaths.add(k); addValues(a.bodyValues, k, list); }
+  }
+  return a;
+}
+
+const EMPTY = allowFromRule({ routes: [] });
+
+// Bir başlık değeri: sabitlenmiş tam değerlerden biriyse ya da virgülle ayrılmış her parçası o başlığın parça listesindeyse
+// geçer.
+function headerValue(a, name, v) {
+  if (typeof v !== 'string') return opaque(v);
+  if ((a.headerValues.get(name) || new Set()).has(v)) return v;
+  const tokens = a.headerTokens.get(name);
+  if (tokens && v.split(',').every(t => tokens.has(t.trim()))) return v;
+  return opaque(v);
+}
+
+// Kayıttaki bir değer, kuraldaki izinli kümedeyse olduğu gibi, değilse özetiyle.
+const inSet = (set, v) => (typeof v === 'string' && set.has(v) ? v : opaque(v));
+const inList = (list, v) => (typeof v === 'string' && list.includes(v) ? v : opaque(v));
+const names = (set, v) => (Array.isArray(v) ? v.map(x => inSet(set, x)) : opaque(v));
+const keyIn = (set, k) => (set.has(k) ? k : opaqueKey(k));
+
+function fieldsOf(f, model) {
+  if (!isObj(f)) return opaque(f);
+  const out = {};
+  const unknown = [];
+  for (const [k, v] of Object.entries(f)) {
+    if (k === 'complete' || k === 'json_oversized' || k === 'reader_failed') out[k] = typeof v === 'boolean' ? v : opaque(v);
+    else if (k === 'oversized_events') out[k] = isCount(v) ? v : opaque(v);
+    else if (k === 'format') out[k] = inList(FORMATS, v);
+    else if (k === 'format_from') out[k] = inList(['body'], v);
+    else if (k === 'models') out[k] = Array.isArray(v) ? v.map(m => (m === model ? m : opaque(m))) : opaque(v);
+    else if (k === 'usage') {
+      if (!isObj(v)) { out[k] = opaque(v); continue; }
+      out[k] = {};
+      for (const [u, n] of Object.entries(v)) out[k][USAGE_KEYS.includes(u) ? u : opaqueKey(u)] = isCount(n) ? n : opaque(n);
+    } else if (k === 'tool_usage') {
+      if (!isObj(v)) { out[k] = opaque(v); continue; }
+      out[k] = {};
+      for (const [u, n] of Object.entries(v)) out[k][opaqueKey(u)] = isCount(n) ? n : opaque(n);
+    } else if (k === 'error_type' || k === 'stop_reason') out[k] = opaque(v);
+    else unknown.push(opaqueKey(k));
+  }
+  if (unknown.length) out.unknown_keys = unknown.sort();
+  return out;
+}
+
+// Tek bir kayıt satırı. ids: kutunun istek kimliği -> sıra numarası eşlemi. name: kutunun adı.
+function lineOf(j, { allow, ruleDigest, model, name, ids }) {
+  const out = {};
+  const unknown = [];
+  const bound = j.rule_digest === ruleDigest;
+  if (!bound) out.rule = typeof j.rule_digest === 'string' || typeof j.config_digest === 'string' ? 'other' : 'missing';
+  const a = bound ? allow : EMPTY;
+  for (const [k, v] of Object.entries(j)) {
+    if (k === 'kind') out[k] = inList(KINDS, v);
+    else if (k === 't') out[k] = typeof v === 'string' && TIME_RE.test(v) ? v : opaque(v);
+    else if (INTS.includes(k)) out[k] = isCount(v) ? v : opaque(v);
+    else if (FLAGS.includes(k)) out[k] = typeof v === 'boolean' ? v : opaque(v);
+    else if (k === 'decision') out[k] = inList(['allow', 'deny'], v);
+    else if (k === 'reason' || k === 'would_deny' || k === 'end' || k === 'problem') out[k] = inList(CODES, v);
+    else if (k === 'body') out[k] = inList(BODY_MODES, v);
+    else if (k === 'content_type') out[k] = inList(CONTENT_TYPES, v);
+    else if (k === 'content_encoding') out[k] = inList(ENCODINGS, v);
+    else if (k === 'rule_digest' || k === 'config_digest') out[k] = typeof v === 'string' && HEX64.test(v) ? v : opaque(v);
+    else if (k === 'sandbox') out[k] = v === name ? v : opaque(v);
+    else if (k === 'request_id') {
+      if (typeof v !== 'string' || !v) { out[k] = opaque(v); continue; }
+      if (!ids.has(v)) ids.set(v, 'q' + (ids.size + 1));
+      out[k] = ids.get(v);
+    } else if (k === 'route') out[k] = inSet(a.routes, v);
+    else if (k === 'host') out[k] = inSet(a.hosts, v);
+    else if (k === 'method') out[k] = inSet(a.methods, v);
+    else if (k === 'path') out[k] = inSet(a.paths, v);
+    else if (k === 'query') out[k] = inSet(a.queries, v);
+    else if (k === 'header_names' || k === 'trailer_names') out[k] = names(a.headerNames, v);
+    else if (k === 'paths' || k === 'string_forms') out[k] = names(a.bodyPaths, v);
+    else if (k === 'binary' || k === 'detail' || k === 'unavailable') out[k] = opaque(v);
+    else if (k === 'ancestors') out[k] = Array.isArray(v) ? v.map(opaque) : opaque(v);
+    else if (k === 'header_values') {
+      if (!isObj(v)) { out[k] = opaque(v); continue; }
+      out[k] = {};
+      for (const [h, x] of Object.entries(v)) out[k][keyIn(a.headerNames, h)] = a.headerNames.has(h) ? headerValue(a, h, x) : opaque(x);
+    } else if (k === 'headers') {
+      if (!isObj(v)) { out[k] = opaque(v); continue; }
+      out[k] = {};
+      for (const [h, x] of Object.entries(v)) out[k][keyIn(a.responseHeaders, h)] = opaque(x);
+    } else if (k === 'observed') {
+      if (!isObj(v)) { out[k] = opaque(v); continue; }
+      out[k] = {};
+      for (const [p, list] of Object.entries(v)) {
+        const known = a.bodyPaths.has(p);
+        const values = known ? a.bodyValues.get(p) || new Set() : new Set();
+        const one = x => (typeof x === 'string' ? (values.has(x) ? x : opaque(x))
+          : (x === null || typeof x === 'boolean' || (typeof x === 'number' && Number.isFinite(x))) ? x : opaque(x));
+        out[k][keyIn(a.bodyPaths, p)] = Array.isArray(list) ? list.map(one) : opaque(list);
+      }
+    } else if (k === 'digests') {
+      if (!isObj(v)) { out[k] = opaque(v); continue; }
+      out[k] = {};
+      for (const [p, list] of Object.entries(v)) {
+        out[k][keyIn(a.bodyPaths, p)] = Array.isArray(list) ? list.map(x => (typeof x === 'string' && HEX64.test(x) ? x : opaque(x))) : opaque(list);
+      }
+    } else if (k === 'fields') out[k] = fieldsOf(v, bound ? model : undefined);
+    else unknown.push(opaqueKey(k));
+  }
+  if (unknown.length) out.unknown_keys = unknown.sort();
+  return out;
+}
+
+// Bir kutunun kaydı. dir: recordDirState sonucu; listed: listRecords sonucu.
+function boxOf(state, listed, box, ctx) {
+  const out = { id: box.id, name: box.name };
+  const at = guardAttach.locate(state.path, box, listed, { owner: state.owner });
+  out.dropped = guardAttach.markerFacts(state.path, [guardAttach.recordBase(box.id)], state.owner);
+  if (at.problem) { out.record = { found: false, problem: at.problem }; return out; }
+  const got = guardAttach.readPlain(at.file, guardAttach.RECORD_MAX, false, state.owner);
+  if (!got) { out.record = { found: false, problem: 'unreadable' }; return out; }
+  if (got.tooLarge) { out.record = { found: false, problem: 'too_large' }; return out; }
+  const text = got.buf.toString('utf8');
+  out.record = { found: true, located_by: at.by, bytes: got.buf.length,
+    sha256: crypto.createHash('sha256').update(got.buf).digest('hex') };
+  const hits = scanHits(text);
+  if (hits.length) { out.withheld = 'scan'; out.scan = hits; return out; }
+  const ids = new Map();
+  const lines = [];
+  let unparsed = 0;
+  for (const lineText of text.split('\n')) {
+    if (!lineText) continue;
+    const j = guardAttach.parseLine(lineText);
+    if (!j) { unparsed++; lines.push({ unparsed: true, len: lineText.length }); continue; }
+    lines.push(lineOf(j, { ...ctx, name: box.name, ids }));
+  }
+  out.record.lines = lines.length;
+  out.record.unparsed = unparsed;
+  out.lines = lines;
+  return out;
+}
+
+// Dönen: kurallı JSON metni. Hata iletileri kaydın içeriğini taşımaz.
+function handoff({ recordDir, rulesFile, model, effort, boxes, owner }) {
+  if (!ARG_RE.test(model || '') || !ARG_RE.test(effort || '')) throw new Error('--model and --effort must be plain names');
+  if (!Array.isArray(boxes) || !boxes.length || boxes.length > MAX_BOXES) throw new Error('give 1 to ' + MAX_BOXES + ' --box values');
+  for (const b of boxes) if (!BOX_ID_RE.test(b.id) || !BOX_NAME_RE.test(b.name)) throw new Error('--box must be <sandbox id>=<mev-… sandbox name>');
+  if (new Set(boxes.map(b => b.id)).size !== boxes.length || new Set(boxes.map(b => b.name)).size !== boxes.length) throw new Error('each --box must be given once');
+  const rules = guardAttach.loadRules(rulesFile, { model, effort });
+  const state = guardAttach.recordDirState(recordDir, { owner });
+  if (state.problem) throw new Error('--guard-record-dir: ' + state.problem);
+  const listed = guardAttach.listRecords(state.path, { owner: state.owner });
+  const ctx = { allow: allowFromRule(rules.spec), ruleDigest: rules.specDigest, model };
+  const out = { format: FORMAT, rule: { spec_digest: rules.specDigest, file_sha256: rules.digest, mode: inList(['record', 'enforce'], rules.mode), model, effort },
+    boxes: [...boxes].sort((x, y) => (x.name < y.name ? -1 : 1)).map(b => boxOf(state, listed, b, ctx)) };
+  const json = guardAttach.canon(out);
+  const leaked = scanHits(json);
+  if (leaked.length) throw new Error('the output matched the scan (' + leaked.join(', ') + '); nothing is printed');
+  return json;
+}
+
+function main(argv) {
+  const usage = 'kullanım: record-handoff.cjs --guard-record-dir <kayıt-klasörü> --guard-rules <kural-dosyası> --model <model> --effort <efor> --box <kimlik>=<ad> [--box ...] [--guard-record-owner <kimlik>]';
+  const o = { boxes: [] };
+  let ownerText;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (!['--guard-record-dir', '--guard-rules', '--model', '--effort', '--box', '--guard-record-owner'].includes(a)) throw new Error(usage);
+    const v = argv[++i];
+    if (v === undefined || v.startsWith('--')) throw new Error(usage);
+    if (a === '--box') { const m = /^([^=]+)=(.+)$/.exec(v); if (!m) throw new Error(usage); o.boxes.push({ id: m[1], name: m[2] }); continue; }
+    const key = { '--guard-record-dir': 'recordDir', '--guard-rules': 'rulesFile', '--model': 'model', '--effort': 'effort' }[a];
+    if (a === '--guard-record-owner') { if (ownerText !== undefined) throw new Error(usage); ownerText = v; continue; }
+    if (o[key] !== undefined) throw new Error(usage);
+    o[key] = v;
+  }
+  if (!o.recordDir || !o.rulesFile) throw new Error(usage);
+  if (ownerText !== undefined && !/^[1-9][0-9]{0,9}$/.test(ownerText)) throw new Error('--guard-record-owner must be a user id above 0');
+  return handoff({ ...o, owner: ownerText === undefined ? undefined : Number(ownerText) });
+}
+
+if (require.main === module) {
+  try { process.stdout.write(main(process.argv.slice(2)) + '\n'); } catch (e) { process.stderr.write('record-handoff: ' + e.message + '\n'); process.exit(1); }
+}
+
+module.exports = { FORMAT, CODES, SCAN, allowFromRule, lineOf, handoff, main };
