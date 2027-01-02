@@ -317,10 +317,11 @@ function ownerOf(file, owner) {
 // Kayıt klasöründeki bütün kayıt dosyaları (<ad>.jsonl) ve sahipleri: { files: [{ file, sandbox }] }; sandbox, sahibi
 // okunamayan dosyada undefined. Dosya adları sıralıdır. Klasör okunamıyorsa ya da dosya sayısı sınırı aşıyorsa
 // { problem } (unreadable, too_many_files): eksik bir liste "başka kayıt yok" diye okunmasın.
-function listRecords(dir, { owner } = {}) {
+// maxFiles (isteğe bağlı): SCAN_MAX_FILES'tan küçük bir dosya sayısı sınırı (okuyanın bayt bütçesi için).
+function listRecords(dir, { owner, maxFiles = SCAN_MAX_FILES } = {}) {
   let names;
   try { names = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl')).sort(); } catch { return { problem: 'unreadable' }; }
-  if (names.length > SCAN_MAX_FILES) return { problem: 'too_many_files' };
+  if (names.length > Math.min(SCAN_MAX_FILES, maxFiles)) return { problem: 'too_many_files' };
   return { files: names.map(n => ({ file: n, sandbox: ownerOf(path.join(dir, n), owner) })) };
 }
 

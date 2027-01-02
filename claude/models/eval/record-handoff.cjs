@@ -282,19 +282,20 @@ function lineOf(j, { allow, ruleDigest, model, effort, name, ids }) {
     else unknown.push({ key: opaqueKey(k), value: opaque(v) });
   }
   if (unknown.length) out.unknown_keys = unknown.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
-  return sortLists(out);
+  return sortLists(out, undefined, 'root');
 }
 
 // Satırdaki listelerin sırası adayındır (başlık ve gövde alanlarının, gözlenen değerlerin geliş sırası): her öğe tek bir
 // kural adı ya da sabiti olsa da aday sırayla bir cümle kurabilir. Bu yüzden her liste kurallı biçimine göre sıralanır;
-// tekrarlar kalır. Yalnızca ancestors sırasını korur (her öğesi özettir, metin taşımaz).
-function sortLists(v, key) {
+// tekrarlar kalır. Yalnızca satırın kendi ancestors alanı sırasını korur (her öğesi özettir, metin taşımaz); iç içe bir
+// nesnedeki aynı adlı alan (ör. ancestors adlı bir başlık) sıralanır.
+function sortLists(v, key, top = false) {
   if (Array.isArray(v)) {
     const items = v.map(x => sortLists(x));
-    if (key === 'ancestors') return items;
+    if (top && key === 'ancestors') return items;
     return items.map(x => [guardAttach.canon(x), x]).sort((p, q) => (p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : 0)).map(p => p[1]);
   }
-  if (isObj(v)) { for (const k of Object.keys(v)) put(v, k, sortLists(v[k], k)); }
+  if (isObj(v)) { for (const k of Object.keys(v)) put(v, k, sortLists(v[k], k, top === 'root')); }
   return v;
 }
 
@@ -358,23 +359,18 @@ function boxOf(state, listed, box, ctx) {
   return out;
 }
 
-// Klasör listesi (adla bulma için) her kayıt dosyasının başını okur: yalnızca kimliğiyle bulunamayan bir kutu varsa
-// çıkarılır ve okuyacağı bayt bütçeden düşülür; sığmazsa liste çıkarılmaz (adla aranan kutular 'budget' ile bulunmaz).
+// Klasör listesi (adla bulma için) her kayıt dosyasının başını (en çok FIRST_LINE_MAX bayt) okur: yalnızca kimliğiyle
+// bulunamayan bir kutu varsa çıkarılır. Bütçe dosya başına en kötü okumayla sayılır ve listeye dosya sayısı sınırı olarak
+// verilir: dosyalar okunurken büyüse ya da klasöre dosya eklense de okuma bütçeyi aşamaz; sığmazsa liste çıkarılmaz
+// (adla aranan kutular 'budget' ile bulunmaz).
 function listingFor(state, boxes, budget) {
   const byId = b => { try { return fs.lstatSync(path.join(state.path, guardAttach.recordBase(b.id) + '.jsonl')).isFile(); } catch { return false; } };
   if (boxes.every(byId)) return { files: [] };
-  let names;
-  try { names = fs.readdirSync(state.path).filter(n => n.endsWith('.jsonl')); } catch { return { problem: 'unreadable' }; }
-  if (names.length > guardAttach.SCAN_MAX_FILES) return { problem: 'too_many_files' };
-  let cost = 0;
-  for (const n of names) {
-    let size = guardAttach.FIRST_LINE_MAX;
-    try { size = Math.min(fs.lstatSync(path.join(state.path, n)).size, guardAttach.FIRST_LINE_MAX); } catch { /* en kötüsü sayılır */ }
-    cost += size;
-  }
-  if (budget.raw + cost > TOTAL_RAW_MAX) return { problem: 'budget' };
-  budget.raw += cost;
-  return guardAttach.listRecords(state.path, { owner: state.owner });
+  const maxFiles = Math.floor((TOTAL_RAW_MAX - budget.raw) / guardAttach.FIRST_LINE_MAX);
+  const listed = guardAttach.listRecords(state.path, { owner: state.owner, maxFiles });
+  if (listed.problem === 'too_many_files' && maxFiles < guardAttach.SCAN_MAX_FILES) return { problem: 'budget' };
+  if (listed.files) budget.raw += listed.files.length * guardAttach.FIRST_LINE_MAX;
+  return listed;
 }
 
 // Dönen: kurallı JSON metni. Hata iletileri kaydın içeriğini taşımaz.

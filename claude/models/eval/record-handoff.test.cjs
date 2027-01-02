@@ -300,6 +300,15 @@ test('sıra: adayın seçtiği liste sırası çıktıda kalmaz (başlık değer
   const [x, y] = JSON.parse(handoff({ recordDir: dir, rulesFile, ...run, boxes: [{ id: ID, name: NAME }] })).boxes[0].lines;
   assert.deepStrictEqual(x, y);
   assert.deepStrictEqual(x.paths, [...words].sort());
+  // ancestors adlı bir başlık da sıralanır; sırası korunan yalnızca satırın kendi ancestors alanıdır.
+  const sp2 = spec(); sp2.routes[0].headers.observe.push('ancestors'); sp2.routes[0].headers.pins.ancestors = ['a', 'b'];
+  fs.writeFileSync(rulesFile, JSON.stringify(sp2));
+  const d2 = loadRules(rulesFile, run).specDigest;
+  const mk2 = order => JSON.stringify({ n: 1, kind: 'request', rule_digest: d2, header_values: { ancestors: order }, ancestors: order });
+  fs.writeFileSync(path.join(dir, ID + '.jsonl'), mk2(['b', 'a']) + '\n' + mk2(['a', 'b']) + '\n', { mode: 0o600 });
+  const [u, w] = JSON.parse(handoff({ recordDir: dir, rulesFile, ...run, boxes: [{ id: ID, name: NAME }] })).boxes[0].lines;
+  assert.deepStrictEqual([u.header_values.ancestors, w.header_values.ancestors], [['a', 'b'], ['a', 'b']]);
+  assert.notDeepStrictEqual(u.ancestors, w.ancestors);
 });
 
 test('bütçe: adla bulma için klasör listesinin okuyacağı baytlar da sayılır', () => {
@@ -312,4 +321,11 @@ test('bütçe: adla bulma için klasör listesinin okuyacağı baytlar da sayıl
   fs.renameSync(path.join(s.dir, ID + '.jsonl'), path.join(s.dir, 'named.jsonl'));
   const box = go(s).boxes[0];
   assert.deepStrictEqual([box.record.found, box.record.problem], [false, 'budget']);
+  // Bütçe dosyaların o anki boyutuna değil, dosya başına en kötü okumaya göre sayılır: küçük dosyalar okunurken büyüse de
+  // sınır aşılamaz. 30 küçük dosya da listeyi kapatır.
+  for (let i = 0; i < 30; i++) fs.writeFileSync(path.join(s.dir, 'other-' + i + '.jsonl'), '{"n":1}\n', { mode: 0o600 });
+  assert.deepStrictEqual(go(s).boxes[0].record.problem, 'budget');
+  // Az sayıda dosyada adla bulma çalışır.
+  for (let i = 0; i < 30; i++) fs.rmSync(path.join(s.dir, 'other-' + i + '.jsonl'));
+  assert.deepStrictEqual([go(s).boxes[0].record.found, go(s).boxes[0].record.located_by], [true, 'name']);
 });
