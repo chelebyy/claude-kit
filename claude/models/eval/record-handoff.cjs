@@ -60,6 +60,8 @@ const BODY_MODES = ['whole', 'duplex', 'none'];
 const CONTENT_TYPES = ['sse', 'json', 'other'];
 const ENCODINGS = ['identity', 'gzip', 'deflate', 'br', 'zstd', 'other'];
 const FORMATS = ['sse', 'json', 'unread'];
+const TIERS = ['auto', 'default', 'flex', 'priority', 'scale'];
+const STATUSES = ['completed', 'failed', 'incomplete', 'in_progress', 'queued', 'cancelled'];
 const USAGE_KEYS = ['input_tokens', 'output_tokens', 'total_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens',
   'cached_tokens', 'reasoning_tokens'];
 const INTS = ['n', 'port', 'status', 'bytes', 'body_bytes', 'declared_bytes'];
@@ -67,6 +69,12 @@ const FLAGS = ['complete_body', 'line_truncated', 'paths_truncated', 'digests_tr
 // Adları bilinen kimlik bilgisi ve kişisel veri biçimleri. Ad çıktıya girer, eşleşen metin girmez. Her desen sabit bir
 // başla başlar ya da tekrarı sınırlıdır; eşleşme için biçimin başı yeter (sırrın tamamı gerekmez).
 const SCAN_MAX = 8192;
+const PCT = /%[0-9A-Fa-f]{2}/;
+const DECODE_MAX = 8;
+// Bütün kutular için toplam bütçe: ham kayıt baytları ve çıktı baytları. Aday, kısa ve listelenmemiş adlar yazarak çıktıyı
+// kayıttan kat kat büyütebilir; bütçe aşılınca o kutunun satırları verilmez (withheld: 'budget').
+const TOTAL_RAW_MAX = 8 * 1024 * 1024;
+const TOTAL_OUT_MAX = 32 * 1024 * 1024;
 const SCAN = [
   ['private_key', /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/],
   ['openai_key', /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20}/],
@@ -85,6 +93,9 @@ const textOf = v => (typeof v === 'string' ? v : guardAttach.canon(v));
 const opaque = v => { const t = textOf(v); return { opaque: sha(t), len: t.length }; };
 const opaqueKey = k => '~' + sha(String(k));
 const isCount = v => Number.isSafeInteger(v) && v >= 0;
+// Çıktı nesnesine kendi alanı olarak yazar: '__proto__' gibi bir ad (servis bu adları Object.fromEntries ile kendi alanı
+// olarak yazar) prototipi değiştirip kaybolmasın.
+const put = (o, k, v) => Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
 const scanHits = text => SCAN.filter(([, re]) => re.test(text)).map(([name]) => name);
 // Çözülmüş bir satırın bütün metinleri: anahtarlar ve değerler, iç içe. Dönen: { hits (ad kümesi), skipped }.
 function scanValue(v, acc, depth = 0) {
@@ -92,7 +103,17 @@ function scanValue(v, acc, depth = 0) {
     if (v.length > SCAN_MAX) { acc.skipped++; return acc; }
     for (const h of scanHits(v)) acc.hits.add(h);
     // Yüzdeyle kodlanmış biçim (yol ve sorgu böyle gelir) çözülerek de taranır.
-    if (v.includes('%')) { let d = null; try { d = decodeURIComponent(v); } catch { d = v.replace(/%([0-9A-Fa-f]{2})/g, (m, x) => String.fromCharCode(parseInt(x, 16))); } for (const h of scanHits(d)) acc.hits.add(h); }
+    // Yüzdeyle kodlanmış biçim (yol ve sorgu böyle gelir) kararlı hale gelene kadar çözülerek de taranır; DECODE_MAX
+    // katmandan sonra hâlâ çözülebiliyorsa kutu verilmez (deep_encoding).
+    let d = v;
+    for (let i = 0; PCT.test(d); i++) {
+      if (i === DECODE_MAX) { acc.hits.add('deep_encoding'); break; }
+      let n;
+      try { n = decodeURIComponent(d); } catch { n = d.replace(/%([0-9A-Fa-f]{2})/g, (m, x) => String.fromCharCode(parseInt(x, 16))); }
+      if (n === d) break;
+      d = n;
+      for (const h of scanHits(d)) acc.hits.add(h);
+    }
   } else if (depth < 128 && Array.isArray(v)) for (const x of v) scanValue(x, acc, depth + 1);
   else if (depth < 128 && isObj(v)) for (const [k, x] of Object.entries(v)) { scanValue(k, acc, depth + 1); scanValue(x, acc, depth + 1); }
   return acc;
@@ -103,7 +124,7 @@ function scanValue(v, acc, depth = 0) {
 function allowFromRule(spec) {
   const a = { routes: new Set(), hosts: new Set(), methods: new Set(), paths: new Set(), queries: new Set(['']),
     headerNames: new Set(), headerValues: new Map(), headerTokens: new Map(), responseHeaders: new Set(),
-    bodyPaths: new Set(), bodyValues: new Map() };
+    bodyPaths: new Set(), bodyValues: new Map(), toolTypes: new Set() };
   const addAll = (set, list) => { for (const x of Array.isArray(list) ? list : []) if (typeof x === 'string') set.add(x); };
   const addValues = (map, key, list) => {
     const set = map.get(key) || new Set();
@@ -123,20 +144,25 @@ function allowFromRule(spec) {
     for (const k of ['paths', 'require', 'observe', 'observe_digests', 'string_or', 'opaque']) addAll(a.bodyPaths, b[k]);
     for (const k of Object.keys(isObj(b.digests) ? b.digests : {})) a.bodyPaths.add(k);
     for (const k of Object.keys(isObj(b.elements) ? b.elements : {})) a.bodyPaths.add(k);
-    for (const [k, list] of Object.entries(isObj(b.pins) ? b.pins : {})) { a.bodyPaths.add(k); addValues(a.bodyValues, k, list); }
+    for (const [k, list] of Object.entries(isObj(b.pins) ? b.pins : {})) {
+      a.bodyPaths.add(k); addValues(a.bodyValues, k, list);
+      if (/(^|\.)tools\[\]\.type$/.test(k)) for (const x of Array.isArray(list) ? list : []) if (typeof x === 'string') a.toolTypes.add(safeText(x));
+    }
   }
   return a;
 }
 
 const EMPTY = allowFromRule({ routes: [] });
 
-// Bir başlık değeri: sabitlenmiş tam değerlerden biriyse ya da virgülle ayrılmış her parçası o başlığın parça listesindeyse
-// geçer.
+// Bir başlık değeri: sabitlenmiş tam değerlerden biriyse olduğu gibi geçer. Virgülle ayrılmış her parçası o başlığın parça
+// listesindeyse adayın yazdığı bileşik metin değil, parçaların sıralanmış ve tekilleştirilmiş listesi ile parça sayısı
+// geçer: aday izinli parçaları dizerek bir cümle kuramasın (sıra, tekrar ve boşluklar onundur).
 function headerValue(a, name, v) {
   if (typeof v !== 'string') return opaque(v);
   if ((a.headerValues.get(name) || new Set()).has(v)) return v;
   const tokens = a.headerTokens.get(name);
-  if (tokens && v.split(',').every(t => tokens.has(t.trim()))) return v;
+  const parts = v.split(',').map(t => t.trim());
+  if (tokens && parts.every(t => tokens.has(t))) return { tokens: [...new Set(parts)].sort(), parts: parts.length };
   return opaque(v);
 }
 
@@ -146,33 +172,46 @@ const inList = (list, v) => (typeof v === 'string' && list.includes(v) ? v : opa
 const names = (set, v) => (Array.isArray(v) ? v.map(x => inSet(set, x)) : opaque(v));
 const keyIn = (set, k) => (set.has(k) ? k : opaqueKey(k));
 
-function fieldsOf(f, model) {
+function fieldsOf(f, { model, effort, a }) {
   if (!isObj(f)) return opaque(f);
   const out = {};
   const unknown = [];
   for (const [k, v] of Object.entries(f)) {
     if (k === 'complete' || k === 'json_oversized' || k === 'reader_failed') out[k] = typeof v === 'boolean' ? v : opaque(v);
-    else if (k === 'oversized_events') out[k] = isCount(v) ? v : opaque(v);
+    else if (k === 'oversized_events' || k === 'events') out[k] = isCount(v) ? v : opaque(v);
+    else if (k === 'effort') out[k] = v === effort ? v : opaque(v);
+    else if (k === 'service_tier') out[k] = inList(TIERS, v);
+    else if (k === 'status') out[k] = inList(STATUSES, v);
+    else if (k === 'tool_types') out[k] = Array.isArray(v) ? v.map(x => inSet(a.toolTypes, x)) : opaque(v);
+    else if (k === 'access_programs') {
+      if (!isObj(v)) { out[k] = opaque(v); continue; }
+      out[k] = {};
+      for (const [u, x] of Object.entries(v)) {
+        const at = 'access_programs.' + u;
+        if (a.bodyPaths.has(at)) put(out[k], u, (a.bodyValues.get(at) || new Set()).has(x) ? x : opaque(x));
+        else put(out[k], opaqueKey(u), opaque(x));
+      }
+    }
     else if (k === 'format') out[k] = inList(FORMATS, v);
     else if (k === 'format_from') out[k] = inList(['body'], v);
     else if (k === 'models') out[k] = Array.isArray(v) ? v.map(m => (m === model ? m : opaque(m))) : opaque(v);
     else if (k === 'usage') {
       if (!isObj(v)) { out[k] = opaque(v); continue; }
       out[k] = {};
-      for (const [u, n] of Object.entries(v)) out[k][USAGE_KEYS.includes(u) ? u : opaqueKey(u)] = isCount(n) ? n : opaque(n);
+      for (const [u, n] of Object.entries(v)) put(out[k], USAGE_KEYS.includes(u) ? u : opaqueKey(u), isCount(n) ? n : opaque(n));
     } else if (k === 'tool_usage') {
       if (!isObj(v)) { out[k] = opaque(v); continue; }
       out[k] = {};
-      for (const [u, n] of Object.entries(v)) out[k][opaqueKey(u)] = isCount(n) ? n : opaque(n);
+      for (const [u, n] of Object.entries(v)) put(out[k], opaqueKey(u), isCount(n) ? n : opaque(n));
     } else if (k === 'error_type' || k === 'stop_reason') out[k] = opaque(v);
-    else unknown.push(opaqueKey(k));
+    else unknown.push({ key: opaqueKey(k), value: opaque(v) });
   }
-  if (unknown.length) out.unknown_keys = unknown.sort();
+  if (unknown.length) out.unknown_keys = unknown.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   return out;
 }
 
 // Tek bir kayıt satırı. ids: kutunun istek kimliği -> sıra numarası eşlemi. name: kutunun adı.
-function lineOf(j, { allow, ruleDigest, model, name, ids }) {
+function lineOf(j, { allow, ruleDigest, model, effort, name, ids }) {
   const out = {};
   const unknown = [];
   const bound = j.rule_digest === ruleDigest;
@@ -206,11 +245,15 @@ function lineOf(j, { allow, ruleDigest, model, name, ids }) {
     else if (k === 'header_values') {
       if (!isObj(v)) { out[k] = opaque(v); continue; }
       out[k] = {};
-      for (const [h, x] of Object.entries(v)) out[k][keyIn(a.headerNames, h)] = a.headerNames.has(h) ? headerValue(a, h, x) : opaque(x);
+      // Servis başlık başına gözlenen değerlerin listesini yazar (rules.cjs headerObserved).
+      for (const [h, x] of Object.entries(v)) {
+        const one = y => (a.headerNames.has(h) ? headerValue(a, h, y) : opaque(y));
+        put(out[k], keyIn(a.headerNames, h), Array.isArray(x) ? x.map(one) : one(x));
+      }
     } else if (k === 'headers') {
       if (!isObj(v)) { out[k] = opaque(v); continue; }
       out[k] = {};
-      for (const [h, x] of Object.entries(v)) out[k][keyIn(a.responseHeaders, h)] = opaque(x);
+      for (const [h, x] of Object.entries(v)) put(out[k], keyIn(a.responseHeaders, h), opaque(x));
     } else if (k === 'observed') {
       if (!isObj(v)) { out[k] = opaque(v); continue; }
       out[k] = {};
@@ -219,18 +262,18 @@ function lineOf(j, { allow, ruleDigest, model, name, ids }) {
         const values = known ? a.bodyValues.get(p) || new Set() : new Set();
         const one = x => (typeof x === 'string' ? (values.has(x) ? x : opaque(x))
           : (x === null || typeof x === 'boolean' || (typeof x === 'number' && Number.isFinite(x))) ? x : opaque(x));
-        out[k][keyIn(a.bodyPaths, p)] = Array.isArray(list) ? list.map(one) : opaque(list);
+        put(out[k], keyIn(a.bodyPaths, p), Array.isArray(list) ? list.map(one) : opaque(list));
       }
     } else if (k === 'digests') {
       if (!isObj(v)) { out[k] = opaque(v); continue; }
       out[k] = {};
       for (const [p, list] of Object.entries(v)) {
-        out[k][keyIn(a.bodyPaths, p)] = Array.isArray(list) ? list.map(x => (typeof x === 'string' && HEX64.test(x) ? x : opaque(x))) : opaque(list);
+        put(out[k], keyIn(a.bodyPaths, p), Array.isArray(list) ? list.map(x => (typeof x === 'string' && HEX64.test(x) ? x : opaque(x))) : opaque(list));
       }
-    } else if (k === 'fields') out[k] = fieldsOf(v, bound ? model : undefined);
-    else unknown.push(opaqueKey(k));
+    } else if (k === 'fields') out[k] = fieldsOf(v, bound ? { model, effort, a } : { a });
+    else unknown.push({ key: opaqueKey(k), value: opaque(v) });
   }
-  if (unknown.length) out.unknown_keys = unknown.sort();
+  if (unknown.length) out.unknown_keys = unknown.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   return out;
 }
 
@@ -246,10 +289,12 @@ function boxOf(state, listed, box, ctx) {
   const got = guardAttach.readPlain(at.file, guardAttach.RECORD_MAX, false, state.owner);
   if (!got) { out.record = { found: false, problem: 'unreadable' }; return out; }
   if (got.tooLarge) { out.record = { found: false, problem: 'too_large' }; return out; }
+  ctx.budget.raw += got.buf.length;
   const text = got.buf.toString('utf8');
   out.record = { found: true, located_by: at.by, bytes: got.buf.length,
     sha256: crypto.createHash('sha256').update(got.buf).digest('hex') };
   if (!facts.found || facts.digest !== out.record.sha256) { out.record = { found: false, problem: 'changed_while_read' }; return out; }
+  if (ctx.budget.raw > TOTAL_RAW_MAX) { out.withheld = 'budget'; return out; }
   const parsed = [];
   const acc = { hits: new Set(), skipped: 0 };
   for (const lineText of text.split('\n')) {
@@ -261,9 +306,18 @@ function boxOf(state, listed, box, ctx) {
   out.record.lines = parsed.length;
   out.record.unparsed = parsed.filter(p => !p.j).length;
   out.record.scan_skipped = acc.skipped;
-  if (acc.hits.size) { out.withheld = 'scan'; out.scan = SCAN.map(([name]) => name).filter(n => acc.hits.has(n)); return out; }
+  if (acc.hits.size) { out.withheld = 'scan'; out.scan = [...SCAN.map(([name]) => name), 'deep_encoding'].filter(n => acc.hits.has(n)); return out; }
   const ids = new Map();
-  out.lines = parsed.map(p => (p.j ? lineOf(p.j, { ...ctx, name: box.name, ids }) : { unparsed: true, len: p.len }));
+  const lines = [];
+  let size = 0;
+  for (const p of parsed) {
+    const l = p.j ? lineOf(p.j, { ...ctx, name: box.name, ids }) : { unparsed: true, len: p.len };
+    size += guardAttach.canon(l).length + 1;
+    if (ctx.budget.out + size > TOTAL_OUT_MAX) { out.withheld = 'budget'; return out; }
+    lines.push(l);
+  }
+  ctx.budget.out += size;
+  out.lines = lines;
   return out;
 }
 
@@ -277,7 +331,7 @@ function handoff({ recordDir, rulesFile, model, effort, boxes, owner }) {
   const state = guardAttach.recordDirState(recordDir, { owner });
   if (state.problem) throw new Error('--guard-record-dir: ' + state.problem);
   const listed = guardAttach.listRecords(state.path, { owner: state.owner });
-  const ctx = { allow: allowFromRule(rules.spec), ruleDigest: rules.specDigest, model };
+  const ctx = { allow: allowFromRule(rules.spec), ruleDigest: rules.specDigest, model, effort, budget: { raw: 0, out: 0 } };
   const out = { format: FORMAT, rule: { spec_digest: rules.specDigest, file_sha256: rules.digest, mode: inList(['record', 'enforce'], rules.mode), model, effort },
     boxes: [...boxes].sort((x, y) => (x.name < y.name ? -1 : 1)).map(b => boxOf(state, listed, b, ctx)) };
   const json = guardAttach.canon(out);
