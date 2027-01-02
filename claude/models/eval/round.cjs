@@ -38,6 +38,7 @@ const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const run = require('./run.cjs');
 const guardAttach = require('./guard-attach.cjs');
+const { PINS_MAX } = require('./guard/pins.cjs');
 
 const RUN = path.join(__dirname, 'run.cjs');
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -189,20 +190,23 @@ function usedRules(summary, spec = false) {
 
 // Sabitlenmiş kural dosyalarını yeni bir klasöre yazar (guard-attach.cjs pinEntry): servisli her koşu için bir dosya,
 // aynı özetli koşular için tek dosya. Klasör var olmamalıdır (başka bir dosyanın üzerine yazılmaz). Dönen: liste.
+// Yeniden kullanılan ("reuse") koşu çalışmaz: kuralı sabitlenmez (servisin kabul ettiği liste yalnızca çalışacak
+// koşuların kurallarıdır). Bütün dosyalar önce bellekte üretilip denetlenir; biri üretilemezse klasör hiç açılmaz.
 function writePins(m, dir) {
-  const guarded = m.runs.filter(e => e.ruleSpecDigest);
-  if (!guarded.length) throw new Error('--guard-pins: turda denetim servisi yok (guard, guardRecordDir ve guardRules)');
-  try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { throw fsError('--guard-pins klasörü (var olmamalı)', e); }
+  const guarded = m.runs.filter(e => e.ruleSpecDigest && !e.reuse);
+  if (!guarded.length) throw new Error('--guard-pins: turda denetim servisiyle çalışacak koşu yok (guard, guardRecordDir ve guardRules; reuse koşuları sayılmaz)');
   const out = [];
-  const written = new Set();
+  const files = new Map();
   for (const e of guarded) {
     const pin = guardAttach.pinEntry(run.guardFor(e.parsed).rules.spec);
     if (pin.name !== e.ruleSpecDigest + '.json') throw new Error(`runs[${e.index}]: kural özeti plandakiyle aynı değil`);
-    if (!written.has(pin.name)) {
-      try { fs.writeFileSync(path.join(dir, pin.name), pin.text, { mode: 0o644, flag: 'wx' }); } catch (err) { throw fsError('--guard-pins dosyası', err); }
-      written.add(pin.name);
-    }
+    files.set(pin.name, pin.text);
     out.push({ index: e.index, model: e.model, effort: e.effort, ruleSpecDigest: e.ruleSpecDigest, file: pin.name });
+  }
+  if (files.size > PINS_MAX) throw new Error(`--guard-pins: ${files.size} ayrı kural; servis en çok ${PINS_MAX} sabitlenmiş kural yükler`);
+  try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { throw fsError('--guard-pins klasörü (var olmamalı)', e); }
+  for (const [name, text] of files) {
+    try { fs.writeFileSync(path.join(dir, name), text, { mode: 0o644, flag: 'wx' }); } catch (err) { throw fsError('--guard-pins dosyası', err); }
   }
   return out;
 }
@@ -476,6 +480,8 @@ function main(argv) {
     seen.set(key, e.index);
   }
   if (a.pins !== null) {
+    // Tur başladıysa plan değişmemiş olmalı (dry-run gibi): değişmiş bir planın kuralları sabitlenmesin.
+    roundStart(m, readLog(m));
     const pins = writePins(m, path.resolve(a.pins));
     console.log(JSON.stringify({ round: m.name, guardPins: pins }, null, 2));
     return 0;

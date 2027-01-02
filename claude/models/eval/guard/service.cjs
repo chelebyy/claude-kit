@@ -10,7 +10,8 @@
 //   node service.cjs --listen 127.0.0.1:<port> --record-dir <mutlak klasör> [--rules-dir <mutlak klasör>] --insecure-local
 // --rules-dir: sabitlenmiş kuralların klasörü (pins.cjs). Verilince politikadan gelen kural yalnızca özeti oradaki bir
 // dosyanınkiyse kabul edilir; öteki her kural reddedilir (rule_not_pinned). Kimlik doğrulamalı kipte zorunludur.
-// Her kayıt satırı uygulanan kuralın özetini taşır (rule_digest; rules.cjs specDigest).
+// Kuralı uygulanan her kayıt satırı o kuralın özetini taşır (rule_digest; rules.cjs specDigest); uygulanmayan kuralın
+// özeti config_digest olarak yazılır.
 // --insecure-local kimlik doğrulamasız düz bağlantıdır: aynı makinedeki her süreç servise istek uydurabilir. Yalnızca
 // test ve yerel deneme içindir; ölçüm turunda kullanılmaz (claude/models/README.md, "Denetim servisi").
 //
@@ -38,7 +39,7 @@ function unval(v, depth) {
   if (depth > STRUCT_DEPTH) throw new Error('config is nested too deeply');
   if (!v) return null;
   if ('stringValue' in v) return v.stringValue;
-  if ('numberValue' in v) return v.numberValue;
+  if ('numberValue' in v) { if (!Number.isFinite(v.numberValue)) throw new Error('config has a number that is not finite'); return v.numberValue; }
   if ('boolValue' in v) return v.boolValue;
   if (v.listValue) return (v.listValue.values || []).map(x => unval(x, depth + 1));
   if (v.structValue) return unstruct(v.structValue, depth + 1);
@@ -145,18 +146,20 @@ function handlers({ grpc, record, verify, pins = null, audience = '', log = () =
   function open(claims, p) {
     const ctx = p.context || {};
     const proc = ctx.originating_process || {};
-    // Her satır gelen kuralın özetini taşır (çözülemeyen kuralda taşımaz): kaydı okuyan, kuralın turun beklediği kural
-    // olup olmadığını satırdan görür.
+    // Uygulanan kuralın özeti (rule_digest) yalnızca kural uygulandığında satıra girer: kaydı okuyan, kuralın turun
+    // beklediği kural olup olmadığını satırdan görür. Uygulanmayan (sabitlenmemiş, derlenemeyen ya da sandbox uyuşmazlığı
+    // yüzünden bakılmayan) kuralın özeti config_digest olarak yazılır: reddedilen bir istek, beklenen kuralı göndermiş olsa
+    // da o kuralın uygulandığını göstermesin. Çözülemeyen kuralın satırı özet taşımaz.
     const got = digestOf(p.config);
-    const digest = got.digest ? { rule_digest: got.digest } : {};
+    const sent = got.digest ? { config_digest: got.digest } : {};
     // Kayıt, belirteçteki sandbox kimliğine yazılır; bağlamdaki kimlik onunla aynı olmalıdır.
-    if (claims.sandbox_id !== undefined && claims.sandbox_id !== ctx.sandbox_id) return { sandboxId: claims.sandbox_id, base: digest, deny: 'caller_mismatch' };
+    if (claims.sandbox_id !== undefined && claims.sandbox_id !== ctx.sandbox_id) return { sandboxId: claims.sandbox_id, base: sent, deny: 'caller_mismatch' };
     const base = { request_id: safeText(ctx.request_id || '', 80), sandbox: safeText(ctx.sandbox || '', 80),
-      binary: safeText(proc.binary || '', 200), ancestors: (proc.ancestors || []).slice(0, 8).map(a => safeText(a, 200)), ...digest };
+      binary: safeText(proc.binary || '', 200), ancestors: (proc.ancestors || []).slice(0, 8).map(a => safeText(a, 200)) };
     if (got.problem) return { sandboxId: ctx.sandbox_id, base, deny: 'config_invalid', detail: got.problem };
     let rules;
-    try { rules = rulesFor(got); } catch (e) { return { sandboxId: ctx.sandbox_id, base, deny: e.code === 'NOT_PINNED' ? 'rule_not_pinned' : 'config_invalid', detail: e.message }; }
-    return { sandboxId: ctx.sandbox_id, base, rules };
+    try { rules = rulesFor(got); } catch (e) { return { sandboxId: ctx.sandbox_id, base: { ...base, ...sent }, deny: e.code === 'NOT_PINNED' ? 'rule_not_pinned' : 'config_invalid', detail: e.message }; }
+    return { sandboxId: ctx.sandbox_id, base: { ...base, rule_digest: got.digest }, rules };
   }
 
   function requestHook(stream) {
@@ -423,6 +426,8 @@ function parseArgs(argv) {
   const m = /^(127\.0\.0\.1|\[::1\]):(\d{1,5})$/.exec(a.listen || '');
   if (!m || Number(m[2]) > 65535) throw new Error('--listen must be 127.0.0.1:<port> or [::1]:<port>');
   if (!a.recordDir) throw new Error('--record-dir is required');
+  // Boş bir --rules-dir (ör. tanımsız bir kabuk değişkeni) sabitlemeyi sessizce kapatmasın.
+  if (a.rulesDir !== undefined && !a.rulesDir) throw new Error('--rules-dir must not be empty');
   const auth = ['tlsCert', 'tlsKey', 'jwtKey', 'gatewayId', 'audience'];
   if (a.insecure) { if (auth.some(k => a[k]) || a.kid) throw new Error('--insecure-local cannot be combined with TLS or token options'); }
   else if (!auth.every(k => a[k])) throw new Error('TLS and token options are all required (or pass --insecure-local for a local trial)');
@@ -442,7 +447,7 @@ function main(argv) {
   const loader = require('@grpc/proto-loader');
   const log = msg => console.error(new Date().toISOString() + ' ' + NAME + ': ' + msg);
   // Kurallar kayıttan önce okunur: sabitlenmiş kuralı okunamayan servis kayıt klasörüne hiçbir şey yazmaz.
-  const pins = a.rulesDir ? loadPins(a.rulesDir) : null;
+  const pins = a.rulesDir !== undefined ? loadPins(a.rulesDir) : null;
   const record = openRecord(a.recordDir);
   let verify = null;
   let creds;

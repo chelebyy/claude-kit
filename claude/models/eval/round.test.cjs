@@ -1031,3 +1031,30 @@ test('denetim servisi: --guard-pins her koşunun doldurulmuş kuralını adı ö
     assert.throws(() => goGuard(t, {}, '--guard-pins', path.join(t.base, 'p2'), '--dry-run'), /tek başına/);
   } finally { t.done(); }
 });
+
+test('denetim servisi: --guard-pins yeniden kullanılan koşunun kuralını sabitlemez; tur başladıktan sonra değişen planda hiçbir dosya yazmaz', () => {
+  const t = guardSetup([CLAUDE, SONNET]);
+  try {
+    const ga = require('./guard-attach.cjs');
+    const old = path.join(t.base, 'eski');
+    fs.mkdirSync(old);
+    t.write([{ ...CLAUDE, guardRules: 'kural.json' }, { ...SONNET, guardRules: 'kural.json', reuse: old }], t.more);
+    const out = path.join(t.base, 'pins');
+    const r = goGuard(t, {}, '--guard-pins', out);
+    const live = ga.loadRules(path.join(t.base, 'kural.json'), CLAUDE).specDigest;
+    assert.deepStrictEqual([r.report.guardPins.map(p => p.index), fs.readdirSync(out)], [[0], [live + '.json']]);
+    // Bütün koşular yeniden kullanılıyorsa sabitlenecek kural yoktur.
+    t.write([{ ...SONNET, guardRules: 'kural.json', reuse: old }], t.more);
+    assert.throws(() => goGuard(t, {}, '--guard-pins', path.join(t.base, 'p2')), /çalışacak koşu yok/);
+    assert.ok(!fs.existsSync(path.join(t.base, 'p2')));
+  } finally { t.done(); }
+  const u = guardSetup();
+  try {
+    u.write([{ ...CLAUDE, guardRules: 'kural.json' }], u.more);
+    assert.strictEqual(goGuard(u).code, 0, 'tur başlar');
+    fs.writeFileSync(path.join(u.base, 'kural.json'), JSON.stringify({ ...GUARD_RULE, routes: [{ ...GUARD_RULE.routes[0], path: '/v1/baska' }] }));
+    const out = path.join(u.base, 'pins');
+    assert.throws(() => goGuard(u, {}, '--guard-pins', out), /tur başladıktan sonra değişmiş/);
+    assert.ok(!fs.existsSync(out));
+  } finally { u.done(); }
+});

@@ -626,9 +626,17 @@ const responseRoute = (rules, target) => routeFor(rules, target);
 
 // Kuralın özeti: anahtarları her düzeyde sıralanmış JSON metninin SHA-256 özeti. Servis bunu politikadan gelen kural
 // üzerinden (google.protobuf.Struct'tan çözülmüş hali), çalıştırıcı kutuya bağladığı doldurulmuş kural üzerinden alır;
-// Struct alanları bir eşlemdir (sırası yoktur), bu yüzden özet anahtar sırasına bağlı olamaz.
-const canonJson = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x)
-  ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x));
+// Struct alanları bir eşlemdir (sırası yoktur), bu yüzden özet anahtar sırasına bağlı olamaz. Metin doğrudan yazılır
+// (JSON.stringify'ın nesne sırasına bırakılmaz: tamsayı gibi görünen anahtarları önce ve sayı sırasıyla yazardı);
+// anahtarlar UTF-16 kod birimi sırasıyladır, boşluk yoktur. Sonlu olmayan sayı (NaN, sonsuz) hatadır: JSON'da yazılamaz
+// ve null'a dönüşürse başka bir kuralla aynı özeti verirdi.
+function canonJson(v) {
+  if (v === undefined || v === null) return 'null';
+  if (typeof v === 'number') { if (!Number.isFinite(v)) throw new Error('the rule has a number that is not finite'); return JSON.stringify(v); }
+  if (typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(canonJson).join(',') + ']';
+  return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + canonJson(v[k])).join(',') + '}';
+}
 const specDigest = spec => crypto.createHash('sha256').update(canonJson(spec), 'utf8').digest('hex');
 
 module.exports = { LIMITS, REASON, specProblem, compile, requestHead, requestBody, headerObserved, responseRoute, safeText, valueDigest, canonJson, specDigest };

@@ -279,7 +279,7 @@ function attribute(summary, recordDir, { modelRoutes = [], ruleDigest, dirState,
     const rid = runIdOf(f.sandbox);
     if (rid && runIds.includes(rid)) {
       rowOnly.push({ file: f.file, sandbox: f.sandbox, runId: rid,
-        facts: guardAttach.readRecord(recordDir, { id: f.file.slice(0, -'.jsonl'.length), name: f.sandbox, modelRoutes, dirState }) });
+        facts: guardAttach.readRecord(recordDir, { id: f.file.slice(0, -'.jsonl'.length), name: f.sandbox, modelRoutes, dirState, ruleDigest }) });
     } else unattributed.push({ file: f.file, sandbox: typeof f.sandbox === 'string' ? f.sandbox.slice(0, 80) : null });
   }
   return { problem: null, runIds, interrupted, finished, rowOnly, unattributed, unreadInterrupted: interrupted.filter(x => !x.read).length,

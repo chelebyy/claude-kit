@@ -49,7 +49,8 @@ function loadPins(dir, { uid = typeof process.getuid === 'function' ? process.ge
     const m = PIN_NAME.exec(name);
     if (!m) throw new Error('--rules-dir: an entry is not named <digest>.json');
     let fd;
-    try { fd = fs.openSync(path.join(dir, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (e) { throw new Error('--rules-dir: ' + name + ' could not be opened (' + (e.code || 'error') + ')'); }
+    // O_NONBLOCK: adı uyan bir FIFO açılışı bekletmesin (fstat onu sıradan dosya değil diye reddeder).
+    try { fd = fs.openSync(path.join(dir, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK || 0)); } catch (e) { throw new Error('--rules-dir: ' + name + ' could not be opened (' + (e.code || 'error') + ')'); }
     let raw;
     try {
       const st = fs.fstatSync(fd);

@@ -673,3 +673,16 @@ test('sabitlenmiş kurallar: klasör ya da bir üst klasörü başka bir hesaba 
   assert.throws(() => loadPins(under, { lstat: trustAbove(root) }), /writable by its group/);
   assert.throws(() => loadPins('goreli/yol'), /absolute/);
 });
+
+test('kural özeti: anahtarlar tamsayı gibi görünse de sıralı yazılır; sonlu olmayan sayı hatadır', () => {
+  assert.strictEqual(canonJson({ '!': 1, '10': 2, '2': 3, a: [null, { b: 1, a: 2 }] }), '{"!":1,"10":2,"2":3,"a":[null,{"a":2,"b":1}]}');
+  for (const bad of [NaN, Infinity, -Infinity]) assert.throws(() => specDigest({ x: [bad] }), /not finite/);
+  assert.notStrictEqual(specDigest({ x: [0] }), specDigest({ x: [null] }));
+});
+
+test('sabitlenmiş kurallar: adı uyan bir FIFO açılışı bekletmez, reddedilir', { skip: (process.platform === 'win32' || require('node:child_process').spawnSync('mkfifo', ['--version']).status !== 0) && 'mkfifo yok' }, () => {
+  const { root, dir } = pinDir();
+  const fifo = path.join(dir, specDigest(pinSpec) + '.json');
+  assert.strictEqual(require('node:child_process').spawnSync('mkfifo', ['-m', '0644', fifo]).status, 0);
+  assert.throws(() => loadPins(dir, { lstat: trustAbove(root) }), /not a regular, singly linked file/);
+});
