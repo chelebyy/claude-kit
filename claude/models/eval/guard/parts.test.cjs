@@ -616,7 +616,8 @@ const trustAbove = root => p => {
   return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0, mode: st.mode & ~0o022 });
 };
 const pinDir = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-pins-'));
+  // Gerçek yol: macOS'ta geçici klasörün bir üstü bağlantıdır (/var -> /private/var) ve servis bağlantılı üst klasörü reddeder.
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'guard-pins-'));
   fs.chmodSync(root, 0o755);
   const dir = path.join(root, 'rules');
   fs.mkdirSync(dir, { mode: 0o755 });
