@@ -190,11 +190,11 @@ function gatewayBoxGone(name, run) {
 // kayıt okunur: tersi, okumadan sonra ve kutu silinmeden önce düşen bir satırı kaçırırdı.
 // settle: { reads, waitMs }: yokluğu doğrulanan kutunun kaydı, iki okuma aynı kalana kadar en çok reads kez yeniden okunur
 // (openshell.cjs recordFacts ile aynı kural: servis yanıt satırını akış kapanırken yazar).
-function attribute(summary, recordDir, { modelRoutes = [], dirState, boxGone, settle = {} } = {}) {
+function attribute(summary, recordDir, { modelRoutes = [], ruleDigest, dirState, boxGone, settle = {} } = {}) {
   const reads = Number.isInteger(settle.reads) && settle.reads >= 1 ? settle.reads : SETTLE_READS;
   const waitMs = Number.isInteger(settle.waitMs) && settle.waitMs >= 0 ? settle.waitMs : SETTLE_WAIT_MS;
   const readOnce = b => {
-    try { return guardAttach.readRecord(recordDir, { id: b.id || undefined, name: b.name, modelRoutes, dirState }); }
+    try { return guardAttach.readRecord(recordDir, { id: b.id || undefined, name: b.name, modelRoutes, dirState, ruleDigest }); }
     catch { return { found: false, problem: 'unreadable' }; }
   };
   // Dönüş: { facts, extra }; extra çıktıya eklenen alanlardır (final ve, denetim istendiyse, boxGone ve settled).
@@ -304,8 +304,10 @@ function main(argv, { run, settle } = {}) {
   let summary;
   try { summary = JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8')); } catch (e) { throw new Error('summary.json okunamadı (' + (e.code || 'JSON') + ')'); }
   if (!isObj(summary)) throw new Error('summary.json bir nesne değil');
-  const modelRoutes = rulesFile === undefined ? [] : guardAttach.loadRules(rulesFile, { model: summary.model, effort: summary.effort }).modelRoutes;
-  const out = attribute(summary, state.path, { modelRoutes, dirState: state, ...(confirm ? { boxGone: (cli => name => gatewayBoxGone(name, cli))(run || gatewayCli()), settle } : {}) });
+  // Kural dosyası verildiyse doldurulmuş kuralın özeti de beklenir: her satırın özeti onunla karşılaştırılır (readRecord rule).
+  const loaded = rulesFile === undefined ? null : guardAttach.loadRules(rulesFile, { model: summary.model, effort: summary.effort });
+  const modelRoutes = loaded ? loaded.modelRoutes : [];
+  const out = attribute(summary, state.path, { modelRoutes, ruleDigest: loaded ? loaded.specDigest : undefined, dirState: state, ...(confirm ? { boxGone: (cli => name => gatewayBoxGone(name, cli))(run || gatewayCli()), settle } : {}) });
   console.log(JSON.stringify({ model: summary.model, effort: summary.effort, rules: rulesFile !== undefined, confirmBoxes: confirm, ...out }, null, 2));
 }
 

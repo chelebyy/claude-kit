@@ -624,4 +624,11 @@ function inexactNumber(root) {
 // Yanıtın hangi kurala ait olduğunu bulur. Yanıt başında sorgu gizlenmiş gelir; eşleşme makine, yöntem ve yolladır.
 const responseRoute = (rules, target) => routeFor(rules, target);
 
-module.exports = { LIMITS, REASON, specProblem, compile, requestHead, requestBody, headerObserved, responseRoute, safeText, valueDigest };
+// Kuralın özeti: anahtarları her düzeyde sıralanmış JSON metninin SHA-256 özeti. Servis bunu politikadan gelen kural
+// üzerinden (google.protobuf.Struct'tan çözülmüş hali), çalıştırıcı kutuya bağladığı doldurulmuş kural üzerinden alır;
+// Struct alanları bir eşlemdir (sırası yoktur), bu yüzden özet anahtar sırasına bağlı olamaz.
+const canonJson = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x)
+  ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x));
+const specDigest = spec => crypto.createHash('sha256').update(canonJson(spec), 'utf8').digest('hex');
+
+module.exports = { LIMITS, REASON, specProblem, compile, requestHead, requestBody, headerObserved, responseRoute, safeText, valueDigest, canonJson, specDigest };

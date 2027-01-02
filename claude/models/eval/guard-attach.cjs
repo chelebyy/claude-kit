@@ -10,7 +10,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { specProblem, safeText } = require('./guard/rules.cjs');
+const { specProblem, safeText, specDigest, canonJson } = require('./guard/rules.cjs');
 
 // Politikadaki girdinin anahtarı ve kayıtlı servis adının biçimi ("openshell/" ile başlayan yerleşik adlar olamaz).
 const ENTRY = 'model-eval-guard';
@@ -51,7 +51,9 @@ const canon = v => JSON.stringify(v === undefined ? null : v, (k, x) => (isObj(x
 // ulaşmak). Kayıt kipinde yüklenir: orada hiçbir istek reddedilmez. Aynı şartı servisin kural doğrulaması da uygular
 // (guard/rules.cjs, specProblem): bu okuyucudan geçmeyen bir kuralı servis de yüklemez. Model sabiti denetimi yalnızca
 // bu okuyucudan geçen dosyaları kapsar. Hata iletileri dosyanın içeriğini taşımaz.
-// Dönüş: { spec (doldurulmuş), mode, digest (dosyanın özeti), modelRoutes (model yollarının kimlikleri), hosts }.
+// Dönüş: { spec (doldurulmuş), mode, digest (dosyanın özeti), specDigest (doldurulmuş kuralın özeti: servisin kayıt
+// satırlarına yazdığı ve sabitlenmiş kural dosyasının adı olan özet; guard/rules.cjs specDigest), modelRoutes (model
+// yollarının kimlikleri), hosts }.
 function loadRules(file, { model, effort }) {
   // Yol bir dizgedir: bir URL nesnesi ya da Buffer, aşağıdaki ad denetiminin gördüğü addan başka bir dosyayı okutabilir.
   if (typeof file !== 'string') throw new Error('the rule file path must be a string');
@@ -99,7 +101,7 @@ function loadRules(file, { model, effort }) {
   const freeBody = spec.mode === 'enforce' ? spec.routes.find(r => r.kind === 'side' && r.body === 'any') : null;
   if (freeBody) throw new Error('route ' + safeText(freeBody.id, 40) + ': an enforcing rule cannot have a side route with a free body (body "any"); side routes are body-less');
   const hosts = [...new Set(spec.routes.map(r => r.host))].sort();
-  return { spec, mode: spec.mode, digest: sha256(raw), modelRoutes, hosts };
+  return { spec, mode: spec.mode, digest: sha256(raw), specDigest: specDigest(spec), modelRoutes, hosts };
 }
 
 // Bir yolun başlık sabitlerindeki ve parça listesindeki yer tutucular (loadRules'un başındaki açıklama). Biçimi bozuk
@@ -140,6 +142,14 @@ function profileHosts(profile) {
 }
 
 // Aday politikasına eklenen bölüm. on_error açıkça fail_closed: servis yanıt vermezse istek geçmez.
+// Sabitlenmiş kural dosyası (guard/pins.cjs): adı doldurulmuş kuralın özeti, içeriği anahtarları sıralanmış kuralın
+// kendisidir; okuyan kişi neyi kurduğunu görebilir. Dönen: { name, text }.
+function pinEntry(spec) {
+  const problem = specProblem(spec);
+  if (problem) throw new Error('not a valid rule: ' + problem);
+  return { name: specDigest(spec) + '.json', text: canonJson(spec) + '\n' };
+}
+
 function policyEntry({ name, spec, hosts }) {
   if (!NAME_RE.test(String(name))) throw new Error('the guard name must be a registered service name (lowercase letters, digits, "-" and "_")');
   return { [ENTRY]: { middleware: name, order: 10, on_error: 'fail_closed', config: spec, endpoints: { include: [...hosts] } } };
@@ -297,11 +307,16 @@ const bump = (map, key, cap = 32) => {
   map[k] = (Object.hasOwn(map, k) ? map[k] : 0) + 1;
 };
 
-// Bir sandbox'ın istek kaydından sayılar. modelRoutes: kuraldaki model yollarının kimlikleri. Dönen nesne yerel yol
-// taşımaz. found false ise problem alanı nedenini söyler (not_found, ambiguous, unreadable, too_large, too_many_files,
+// Bir sandbox'ın istek kaydından sayılar. modelRoutes: kuraldaki model yollarının kimlikleri. ruleDigest (isteğe
+// bağlı): koşunun kutuya bağladığı kuralın özeti (loadRules specDigest). Satırlar servisin uyguladığı kuralın özetini
+// taşır (rule_digest); verildiyse ya da bir satır özet taşıyorsa sonuç rule alanını taşır: { digests (özet -> satır
+// sayısı), missing (özetsiz satır) } ve ruleDigest verildiyse expected ile ok. ok yalnızca her satır çözülebiliyor ve
+// beklenen özeti taşıyorsa true'dur: özetsiz, başka bir özetli ya da çözülemeyen bir satır kuralın başka bir kural
+// olabileceğini gösterir (kapalı). Özetsiz eski kayıtlarda ve ruleDigest verilmeyince sonuç eskisiyle aynıdır. Dönen
+// nesne yerel yol taşımaz. found false ise problem alanı nedenini söyler (not_found, ambiguous, unreadable, too_large, too_many_files,
 // folder_changed). dirState (isteğe bağlı): recordDirState'in daha önce döndürdüğü kimlik; verilirse klasör yeniden
 // sınanır ve aynı klasör değilse kayıt okunmaz.
-function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
+function readRecord(dir, { id, name, modelRoutes = [], dirState, ruleDigest }) {
   if (dirState) {
     const now = recordDirState(dir);
     if (now.problem || now.dev !== dirState.dev || now.ino !== dirState.ino) return { found: false, problem: 'folder_changed' };
@@ -331,6 +346,8 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   const answered = new Map();
   const count = (map, key) => map.set(key, (map.get(key) || 0) + 1);
   let admittedTotal = 0;
+  const ruleDigests = {};
+  let ruleMissing = 0;
   const text = got.buf.toString('utf8');
   for (let from = 0; from < text.length;) {
     let to = text.indexOf('\n', from);
@@ -341,6 +358,8 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
     out.lines++;
     const j = parseLine(lineText);
     if (!j) { out.unparsed++; continue; }
+    if (typeof j.rule_digest === 'string' && /^[0-9a-f]{64}$/.test(j.rule_digest)) bump(ruleDigests, j.rule_digest);
+    else ruleMissing++;
     if (j.sandbox !== undefined && j.sandbox !== name) out.otherSandbox++;
     if (j.kind === 'request') {
       const q = out.requests;
@@ -377,6 +396,15 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   }
   out.responses.models.sort();
   out.modelRequests.admitted = admittedTotal;
+  const wantRule = typeof ruleDigest === 'string' && ruleDigest !== '';
+  if (wantRule || Object.keys(ruleDigests).length) {
+    out.rule = { digests: ruleDigests, missing: ruleMissing };
+    if (wantRule) {
+      const seen = Object.keys(ruleDigests);
+      out.rule.expected = ruleDigest;
+      out.rule.ok = out.lines > 0 && out.unparsed === 0 && ruleMissing === 0 && seen.length === 1 && seen[0] === ruleDigest;
+    }
+  }
   for (const [key, n] of admitted) out.modelRequests.unanswered += key === '' ? n : Math.max(0, n - (answered.get(key) || 0));
   // Eski biçim: kutu başına işaret dosyası (<kayıt>.dropped).
   const mark = readPlain(at.file.replace(/\.jsonl$/, '.dropped'), DROPPED_MAX, true);
@@ -391,4 +419,4 @@ function readRecord(dir, { id, name, modelRoutes = [], dirState }) {
   return out;
 }
 
-module.exports = { ENTRY, NAME_RE, loadRules, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, locate, listRecords, canon };
+module.exports = { ENTRY, NAME_RE, loadRules, pinEntry, profileHosts, policyEntry, attachedProblem, recordDirProblem, recordDirState, readRecord, locate, listRecords, canon };

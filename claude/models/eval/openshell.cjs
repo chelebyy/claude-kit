@@ -731,7 +731,7 @@ class OpenShellSession {
   // sonucunu düşürmez: kayıt okunamadı sayılır.
   recordFacts(box, final) {
     const read = () => {
-      try { return guardAttach.readRecord(this.guard.recordDir, { id: box.id, name: box.name, modelRoutes: this.guard.rules.modelRoutes, dirState: this.guardDir }); }
+      try { return guardAttach.readRecord(this.guard.recordDir, { id: box.id, name: box.name, modelRoutes: this.guard.rules.modelRoutes, dirState: this.guardDir, ruleDigest: this.guard.rules.specDigest }); }
       catch { return { found: false, problem: 'unreadable' }; }
     };
     let facts = read();
@@ -928,7 +928,7 @@ class OpenShellSession {
     // dosyası ya da profil uyuşmuyorsa çalıştırma burada, hiçbir aday sandbox'ı açılmadan durur.
     try { out.policies.candidate = sha256(policyText(this.candidatePolicy())); } catch (e) { fail(e.message); }
     // Denetim servisiyle ve servissiz ölçülen sonuçlar birbirine karışmaz: alan yalnızca servis bağlıyken vardır.
-    if (this.guard) out.guard = { middleware: this.guard.name, mode: this.guard.rules.mode, rulesDigest: this.guard.rules.digest };
+    if (this.guard) out.guard = { middleware: this.guard.name, mode: this.guard.rules.mode, rulesDigest: this.guard.rules.digest, ruleSpecDigest: this.guard.rules.specDigest };
     const box = this.create('check', false, 600);
     try {
       if (box.error) fail(box.error);

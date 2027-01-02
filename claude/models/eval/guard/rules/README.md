@@ -70,6 +70,7 @@ Eksiksiz gözlemin şartlarını sözleşme koyar (6. bölüm, 7. madde): kayıt
 - Hiçbir satır kısaltılmamıştır (`line_truncated` yok: satır sınırını aşan istek satırından ayrıntı alanları atılır: yol listesi, gözlenen alan ve başlık değerleri, başlık adları. Öteki kesilme işaretleri konmuşsa satırda kalır; konmamışsa atılan listenin kesilmemiş olduğu anlamına gelir, ama liste yine yoktur. Yanıt satırında önce yalnızca başlık adları atılır; yine sığmazsa öteki ayrıntılar ve son olarak yanıttan okunan alanlar da atılır).
 - Kayıt klasöründe o sandbox için işaret yoktur (ortak işaret dosyası `dropped.log` onun adını taşıyan satır ve taşma satırı taşımaz; eski biçimli `.dropped` dosyası da yoktur) ve karar verilmeden biten istek (`request_end` satırı) yoktur.
 - Her yan istekte gövde taşıyıp taşımadığı görünür.
+- Her satır koşunun kuralının özetini taşır (`requestRecord.rule.ok` true: özetsiz, başka özetli ya da çözülemeyen satır yok; servis `--rules-dir` ile sabitlenmiş kurallarla çalışır).
 
 Taslak dosyasının kendisi şunu göstermelidir (sözleşmenin (d) koşulu; kayıttan okunamaz, çünkü servis `opaque` diye yazılı bir alt ağacın yalnızca adını kaydeder, içine inmez ve kesilme işareti koymaz):
 

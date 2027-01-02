@@ -3828,7 +3828,8 @@ test('denetim servisi kapalıyken argümanlar ve ortam kaydı değişmez; açık
     assert.ok(!('guard' in idOff));
     assert.strictEqual(idOff.policies.candidate, sha256hex(osb.policyText(osb.POLICIES.candidate)));
     const idOn = on.openshell.identity();
-    assert.deepStrictEqual(idOn.guard, { middleware: 'eval-guard', mode: 'enforce', rulesDigest: g.guard.rules.digest });
+    assert.deepStrictEqual(idOn.guard, { middleware: 'eval-guard', mode: 'enforce', rulesDigest: g.guard.rules.digest, ruleSpecDigest: g.guard.rules.specDigest });
+    assert.match(g.guard.rules.specDigest, /^[0-9a-f]{64}$/);
     assert.notStrictEqual(idOn.policies.candidate, idOff.policies.candidate);
     assert.strictEqual(idOn.policies.candidate, sha256hex(osb.policyText(on.openshell.candidatePolicy())));
     assert.strictEqual(idOn.policies.check, idOff.policies.check);
@@ -3863,6 +3864,8 @@ test('denetim servisi: aday sandbox\'ı denetim girdisiyle, kontrol sandbox\'ı 
     assert.deepStrictEqual(made[1].policy, osb.POLICIES.check);
     const rec = r.requestRecord;
     assert.deepStrictEqual([rec.found, rec.locatedBy, rec.settled, rec.final, rec.lines], [true, 'id', true, true, 3]);
+    // Beklenen kural özeti kutuya bağlanan kuralın (politikadaki config) özetidir; bu sahte kaydın satırları özet taşımaz: kapalı.
+    assert.deepStrictEqual(rec.rule, { digests: {}, missing: 3, expected: require('./guard/rules.cjs').specDigest(entry.config), ok: false });
     assert.deepStrictEqual(rec.requests, { total: 2, allowed: 1, denied: 1, wouldDeny: 0, reasons: { route_not_allowed: 1 } });
     assert.deepStrictEqual(rec.modelRequests, { admitted: 1, unanswered: 0 });
     assert.deepStrictEqual([rec.responses.total, rec.responses.models, rec.responses.usage], [1, ['gpt-fake'], { input_tokens: 10, output_tokens: 5 }]);
@@ -4041,7 +4044,9 @@ test('denetim servisi: uçtan uca çalıştırma (main): seçenekler özete ve a
     const dirs = fs.readdirSync(resultsRoot).filter(d => d !== 'runs.jsonl');
     const out = path.join(resultsRoot, dirs[0]);
     const s = JSON.parse(fs.readFileSync(path.join(out, 'summary.json'), 'utf8'));
-    assert.deepStrictEqual(s.environment.openshell.guard, { middleware: 'eval-guard', mode: 'enforce', rulesDigest: g.guard.rules.digest });
+    // Doldurulmuş kuralın özeti koşunun modeliyle doldurulan kuraldır (kayıt satırlarındaki özetle karşılaştırılır).
+    assert.deepStrictEqual(s.environment.openshell.guard, { middleware: 'eval-guard', mode: 'enforce', rulesDigest: g.guard.rules.digest, ruleSpecDigest: given.guard.rules.specDigest });
+    assert.strictEqual(given.guard.rules.specDigest, require('./guard/rules.cjs').specDigest(given.guard.rules.spec));
     assert.deepStrictEqual(s.environment.isolation.args.slice(-2), ['--disable', 'enable_request_compression']);
     assert.strictEqual(s.tasks[0].pass, true, JSON.stringify(s.tasks[0]));
     assert.deepStrictEqual([s.tasks[0].requestRecord.found, s.tasks[0].requestRecord.modelRequests], [true, { admitted: 1, unanswered: 0 }]);

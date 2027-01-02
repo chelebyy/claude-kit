@@ -16,6 +16,7 @@ const { buildServer, handlers, parseArgs, MAX_PAYLOAD } = require('./service.cjs
 const { EventEmitter } = require('node:events');
 const { openRecord } = require('./record.cjs');
 const { verifier, TYP } = require('./jwt.cjs');
+const { compile, specDigest } = require('./rules.cjs');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'guard-svc-'));
 
@@ -47,7 +48,7 @@ async function start(t, opts = {}) {
   const dir = path.join(tmp(), 'rec');
   const record = opts.record || openRecord(dir);
   const logs = [];
-  const { server, pkg } = buildServer({ grpc, loader, record, verify: opts.verify || null, audience: opts.audience || '', log: m => logs.push(m) });
+  const { server, pkg } = buildServer({ grpc, loader, record, verify: opts.verify || null, pins: opts.pins || null, audience: opts.audience || '', log: m => logs.push(m) });
   const port = await new Promise((res, rej) => server.bindAsync('127.0.0.1:0', opts.serverCreds || grpc.ServerCredentials.createInsecure(), (e, p) => (e ? rej(e) : res(p))));
   const creds = opts.clientCreds || grpc.credentials.createInsecure();
   const target = (opts.clientHost || '127.0.0.1') + ':' + port;
@@ -463,13 +464,16 @@ test('TLS: sunucu sertifikasıyla bağlanılır, belirteç TLS üzerinden doğru
   assert.strictEqual(d.data.expected_audience, 'urn:guard');
 });
 
-test('komut satırı: yalnızca yerel adres; TLS ve belirteç seçenekleri eksikse başlamaz', () => {
-  const full = ['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--tls-cert', 'c', '--tls-key', 'k', '--jwt-public-key', 'p', '--gateway-id', 'g', '--audience', 'a'];
+test('komut satırı: yalnızca yerel adres; TLS ve belirteç seçenekleri ya da sabitlenmiş kural klasörü eksikse başlamaz', () => {
+  const full = ['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--tls-cert', 'c', '--tls-key', 'k', '--jwt-public-key', 'p', '--gateway-id', 'g', '--audience', 'a', '--rules-dir', '/r'];
   assert.strictEqual(parseArgs(full).insecure, false);
+  assert.strictEqual(parseArgs(full).rulesDir, '/r');
+  assert.throws(() => parseArgs(full.slice(0, -2)), /--rules-dir is required/);
+  assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--rules-dir', '/r', '--insecure-local']).rulesDir, '/r');
   assert.strictEqual(parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x', '--insecure-local']).insecure, true);
   assert.throws(() => parseArgs(['--listen', '0.0.0.0:5000', '--record-dir', '/x', '--insecure-local']), /--listen/);
   assert.throws(() => parseArgs(['--listen', '127.0.0.1:5000', '--record-dir', '/x']), /required/);
-  assert.throws(() => parseArgs(full.slice(0, -2)), /required/);
+  assert.throws(() => parseArgs(full.slice(0, -4)), /required/);
   assert.throws(() => parseArgs([...full, '--insecure-local']), /cannot be combined/);
   assert.throws(() => parseArgs(['--listen', '127.0.0.1:5000', '--insecure-local']), /record-dir/);
   assert.throws(() => parseArgs([...full, '--verbose']), /unknown/);
@@ -620,10 +624,10 @@ function fakeStream({ writeOk = () => true } = {}) {
     write(m) { st.out.push(m); return writeOk(m); }, end() { st.closed = true; }, pause() { st.paused++; }, resume() { st.resumed++; } });
   return st;
 }
-function direct(record) {
+function direct(record, pins = null) {
   const lines = [];
   const rec = record || { write(id, ev) { lines.push({ id, ...ev }); } };
-  return { h: handlers({ grpc, record: rec, verify: null, log: () => {} }), lines };
+  return { h: handlers({ grpc, record: rec, verify: null, pins, log: () => {} }), lines };
 }
 const pingPreflight = (cfg, over = {}) => reqPreflight({ request: { target: { host: 'api.example.test', method: 'GET', path: '/ping', query: '' }, headers: [] },
   permitted_body_modes: [], unavailable_body_modes: BODYLESS, ...over }, cfg);
@@ -895,4 +899,51 @@ test('kuralın özetini istediği değerler ve dize biçiminin görüldüğü yo
   st.emit('data', reqPreflight({}, plain));
   st.emit('data', { whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
   assert.deepStrictEqual(['digests' in lines[3], 'digests_truncated' in lines[3], 'string_forms' in lines[3]], [false, false, false]);
+});
+
+// Anahtarları her düzeyde ters sırada kurulmuş kopya: Struct alanları sırasızdır, özet sıraya bağlı olmamalı.
+const reversed = v => (Array.isArray(v) ? v.map(reversed) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).reverse().map(k => [k, reversed(v[k])])) : v);
+const pinsOf = (...specs) => new Map(specs.map(x => [specDigest(x), { spec: x, rules: compile(x) }]));
+
+test('sabitleme: özeti sabitlenmiş kural (anahtar sırası farklı da gelse) uygulanır; öteki geçerli kural reddedilir, ValidateConfig de reddeder; her satır gelen kuralın özetini taşır', async t => {
+  const pinned = spec();
+  const s = await start(t, { pins: pinsOf(pinned) });
+  assert.strictEqual((await unary(s.base, 'ValidateConfig', { config: struct(reversed(pinned)) })).data.valid, true);
+  const other = spec('record');
+  const v = (await unary(s.base, 'ValidateConfig', { config: struct(other) })).data;
+  assert.deepStrictEqual([v.valid, v.reason], [false, 'the rule is not pinned']);
+  const ok = session(s.hooks, 'EvaluateHttpRequestHook');
+  ok.send(reqPreflight({}, reversed(pinned)));
+  await ok.next();
+  ok.send({ whole_body: { data: Buffer.from(JSON.stringify(GOOD_BODY)) } });
+  assert.ok((await ok.next()).data.whole_body_result);
+  const no = session(s.hooks, 'EvaluateHttpRequestHook');
+  no.send(reqPreflight({ context: context({ request_id: 'req-2' }) }, other));
+  assert.strictEqual((await no.next()).data.deny.diagnostics.reason_code, 'rule_not_pinned');
+  await new Promise(r => setTimeout(r, 50));
+  const lines = s.records('sb-1');
+  const byId = id => lines.find(l => l.request_id === id && l.kind === 'request');
+  assert.deepStrictEqual([byId('req-1').decision, byId('req-1').rule_digest], ['allow', specDigest(pinned)]);
+  assert.deepStrictEqual([byId('req-2').decision, byId('req-2').reason, byId('req-2').rule_digest], ['deny', 'rule_not_pinned', specDigest(other)]);
+});
+
+test('istek, istek sonu ve yanıt satırları kuralın özetini taşır; çözülemeyen kuralın satırı özet taşımaz', () => {
+  const { h, lines } = direct(null, pinsOf(spec()));
+  const st = fakeStream();
+  h.requestHook(st);
+  st.emit('data', reqPreflight());
+  st.emit('end');
+  const rs = fakeStream();
+  h.responseHook(rs);
+  rs.emit('data', resPreflight());
+  rs.emit('end');
+  const { h: h2, lines: lines2 } = direct(null, pinsOf(spec()));
+  const deep = { a: 1 }; let cur = deep; for (let i = 0; i < 40; i++) { cur.n = { a: 1 }; cur = cur.n; }
+  const ds = fakeStream();
+  h2.requestHook(ds);
+  ds.emit('data', reqPreflight({}, deep));
+  const want = specDigest(spec());
+  assert.ok(lines.length >= 2);
+  for (const l of lines) assert.strictEqual(l.rule_digest, want, l.kind);
+  assert.deepStrictEqual(lines2.map(l => [l.reason, l.rule_digest]), [['config_invalid', undefined]]);
 });
